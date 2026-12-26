@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>convoke-engine</title>
+<meta name="description" content="An open-source rules server for Magic: The Gathering, with no user interface.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'%3E%3Cpath fill='%23fff' d='M0 0h8v8H0z'/%3E%3Cpath d='M0 0h2v8H0zM4 0h2v8H4z'/%3E%3C/svg%3E">
+<style>
+  :root {
+    color-scheme: light;
+    --felt: #1d6a50;
+    --felt-deep: #134a38;
+    --chalk: #dcefe6;
+    --marker: #ffd23f;
+    --stripes: repeating-linear-gradient(90deg, #000 0 14px, #fff 14px 28px);
+    --jersey: "Avenir Next Condensed", "Bahnschrift SemiCondensed", "Roboto Condensed", "Arial Narrow", "Liberation Sans Narrow", sans-serif;
+    --text: Charter, "Bitstream Charter", "Sitka Text", Cambria, "Noto Serif", serif;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body { font: 1.125rem/1.6 var(--text); color: #000; background: #fff; }
+  a { color: inherit; text-underline-offset: 0.18em; }
+  a:focus-visible, button:focus-visible { outline: 3px solid var(--marker); outline-offset: 3px; }
+  .wrap { width: min(72rem, 100% - 2.5rem); margin-inline: auto; }
+
+  .hero { color: #fff; background: var(--felt); padding-block: 1.5rem 4.5rem; }
+  .bar { display: flex; justify-content: space-between; align-items: baseline; font: 600 1.25rem var(--jersey); margin-bottom: 4rem; }
+  .split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 27rem); gap: 4rem; align-items: center; }
+  h1 { font: 700 clamp(2.75rem, 6.4vw, 5.25rem)/0.98 var(--jersey); letter-spacing: -0.01em; text-wrap: balance; }
+  .hero p.lead { margin-top: 1.75rem; max-width: 34rem; font-size: 1.3rem; line-height: 1.5; color: var(--chalk); }
+
+  .table { background: var(--felt-deep); border-radius: 14px; padding: 1.25rem; }
+  .table h2 { font: 600 1.05rem var(--jersey); color: var(--chalk); margin-bottom: 0.6rem; }
+  .bear { display: flex; justify-content: space-between; border: 2px solid var(--chalk); border-radius: 8px; padding: 0.45rem 0.8rem; margin-bottom: 1.25rem; }
+  .bear.gone { border-style: dashed; opacity: 0.65; }
+  .bear b { font-family: var(--jersey); font-size: 1.15rem; }
+  .pile { list-style: none; padding: 0; min-height: 10.4rem; display: flex; flex-direction: column; justify-content: flex-end; }
+  .pile li { background: #fff; color: #000; border: 5px solid #000; border-radius: 10px; padding: 0.4rem 0.75rem 0.7rem; }
+  .pile li + li { margin-top: -0.65rem; }
+  .pile li:last-child { padding-bottom: 0.55rem; }
+  .pile strong { display: block; font: 700 1.2rem/1.3 var(--jersey); }
+  .pile span { font-size: 0.95rem; line-height: 1.35; display: block; }
+  .pile .none { background: none; border: 2px dashed var(--chalk); color: var(--chalk); text-align: center; }
+  .asks { margin-top: 1rem; background: #fff; color: #000; border-radius: 10px; overflow: hidden; }
+  .asks::before { content: ""; display: block; height: 16px; background: var(--stripes); border-bottom: 2px solid #000; }
+  .asks > div { padding: 0.8rem 1rem 1rem; }
+  .asks p { font: 700 1.3rem var(--jersey); }
+  .choices { display: grid; gap: 0.5rem; margin-top: 0.6rem; }
+  button { font: 600 1.1rem var(--jersey); text-align: left; padding: 0.5rem 0.8rem; border: 2px solid #000; border-radius: 6px; background: #fff; color: #000; cursor: pointer; }
+  button:hover { background: var(--marker); }
+  .log { list-style: none; padding: 0; margin-top: 1rem; min-height: 6.4rem; font-size: 0.98rem; line-height: 1.45; color: var(--chalk); }
+  .log li:last-child { color: #fff; }
+
+  main { padding-block: 5rem; }
+  h2.plain { font: 700 2.1rem/1.1 var(--jersey); margin-bottom: 1.5rem; }
+  .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr)); gap: 2.25rem 4rem; }
+  .facts h3 { font: 700 1.4rem/1.25 var(--jersey); margin-bottom: 0.3rem; }
+  .facts p { max-width: 34rem; }
+  .status::before { content: ""; grid-column: 1 / -1; height: 20px; background: var(--stripes); border-block: 2px solid #000; margin-bottom: 1.25rem; }
+  .status { margin-top: 5rem; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1rem 4rem; }
+  .status p + p { margin-top: 0.9rem; }
+  footer { background: #ecf3ef; padding-block: 2rem; font-size: 1rem; }
+  footer p { max-width: 46rem; }
+  footer p + p { margin-top: 0.6rem; }
+
+  @media (max-width: 860px) {
+    .bar { margin-bottom: 2.5rem; }
+    .split, .status { grid-template-columns: minmax(0, 1fr); gap: 2.5rem; }
+    .status { gap: 0; }
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .pile li.new { animation: lands 220ms ease-out; }
+    @keyframes lands { from { transform: translateY(0.9rem); opacity: 0; } }
+  }
+</style>
+</head>
+<body>
+<header class="hero">
+  <div class="wrap">
+    <div class="bar"><span>convoke-engine</span><a href="https://github.com/poitch/convoke-engine">GitHub</a></div>
+    <div class="split">
+      <div>
+        <h1>It knows the rules of Magic and asks what you want to do</h1>
+        <p class="lead">convoke-engine is an open-source rules server for Magic: The Gathering. It runs the turns, the stack and the cards. It draws nothing: the table is yours to build.</p>
+      </div>
+      <section class="table" aria-label="A small example game">
+        <h2>Your opponent’s creature</h2>
+        <div class="bear" id="bear"><b>Grizzly Bears</b><span id="size">2/2</span></div>
+        <h2>The stack</h2>
+        <ol class="pile" id="pile">
+          <li><strong>Lightning Bolt</strong><span>Yours. 3 damage to Grizzly Bears.</span></li>
+          <li><strong>Giant Growth</strong><span>Your opponent’s. +3/+3 for Grizzly Bears.</span></li>
+        </ol>
+        <div class="asks"><div>
+          <p id="question">You have priority.</p>
+          <div class="choices" id="choices"><noscript>You could counter a spell, or pass and let the top one resolve.</noscript></div>
+        </div></div>
+        <ul class="log" id="log" aria-live="polite">
+          <li>You cast Lightning Bolt.</li>
+          <li>Your opponent answers with Giant Growth and passes.</li>
+        </ul>
+      </section>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <h2 class="plain">What it does</h2>
+  <div class="facts">
+    <div><h3>Plays nearly every card</h3><p>It runs the card scripts of <a href="https://github.com/magefree/mage">XMage</a>, some 32,900 cards, and passes 99% of XMage’s own tests. It adds cards that XMage lacks, such as those with stickers.</p></div>
+    <div><h3>Asks, and says what is allowed</h3><p>A client never has to know the rules. Each question comes with the choices there are, wise or not.</p></div>
+    <div><h3>Sends only what changed</h3><p>A client gets the table once and then the differences, as Protocol Buffers. Players see what their seat may see, and others can watch.</p></div>
+    <div><h3>Picks up where it stopped</h3><p>It can write down every move before it is made. If the server then goes down, its games come back as they were, down to the open question.</p></div>
+    <div><h3>Carries many games</h3><p>A Mac mini should hold about a thousand at once. That is reckoned from a test with 500. A router can spread more over several machines.</p></div>
+    <div><h3>Runs at home or on a server</h3><p>It is one program, written in Rust. It needs a copy of XMage’s source to read, and no Java.</p></div>
+  </div>
+
+  <section class="status">
+    <h2 class="plain">Where it stands</h2>
+    <div>
+      <p>It plays whole games. The code is being prepared and will be in <a href="https://github.com/poitch/convoke-engine">the repository</a> soon, under the MIT or Apache 2.0 licence, whichever you prefer.</p>
+      <p>Still missing: matches of more than one game, and computer players that are cheap to run.</p>
+    </div>
+  </section>
+</main>
+
+<footer><div class="wrap">
+  <p>convoke-engine is unofficial fan software. It is not produced by, endorsed by or affiliated with Wizards of the Coast or the XMage project.</p>
+  <p>It comes without card images. Clients bring their own.</p>
+</div></footer>
+
+<script>
+// The example at the top: a few moves with a Bolt, a Growth and a Counterspell in your hand.
+const $ = (id) => document.getElementById(id);
+const says = {
+  bolt: ["Lightning Bolt", "Yours. 3 damage to Grizzly Bears."],
+  growth: ["Giant Growth", "Your opponent’s. +3/+3 for Grizzly Bears."],
+  counterGrowth: ["Counterspell", "Yours. Counters Giant Growth."],
+  counterBolt: ["Counterspell", "Yours. Counters your own Lightning Bolt."],
+};
+let game;
+
+function start() {
+  game = { stack: ["bolt", "growth"], hand: true, size: 2, damage: 0, dead: false, log: ["You cast Lightning Bolt.", "Your opponent answers with Giant Growth and passes."] };
+}
+function counter(what) {
+  game.stack.push(what === "growth" ? "counterGrowth" : "counterBolt");
+  game.hand = false;
+  game.log.push(`You cast Counterspell on ${what === "growth" ? "Giant Growth" : "your own Lightning Bolt"}.`);
+}
+function pass() {
+  const top = game.stack.pop();
+  const lose = (what) => (game.stack = game.stack.filter((x) => x !== what));
+  if (top === "growth") {
+    game.size = 5;
+    game.log.push("Everybody passes. Giant Growth resolves, and Grizzly Bears is 5/5 this turn.");
+  } else if (top === "bolt") {
+    game.damage = 3;
+    game.dead = game.size <= 3;
+    game.log.push(game.dead ? "Lightning Bolt resolves. Grizzly Bears has 3 damage and dies." : "Lightning Bolt resolves. Grizzly Bears has 3 damage and lives.");
+  } else {
+    lose(top === "counterGrowth" ? "growth" : "bolt");
+    game.log.push(top === "counterGrowth" ? "Counterspell resolves. Giant Growth is countered." : "Counterspell resolves. Your Lightning Bolt is countered.");
+  }
+}
+function draw(moved, grew) {
+  $("bear").className = game.dead ? "bear gone" : "bear";
+  $("size").textContent = game.dead ? "in the graveyard" : `${game.size}/${game.size}${game.damage ? ", 3 damage" : ""}`;
+  $("pile").replaceChildren(...(game.stack.length ? game.stack : [null]).map((x, i, all) => {
+    const li = document.createElement("li");
+    if (!x) { li.className = "none"; li.textContent = "Empty"; return li; }
+    const name = document.createElement("strong"), text = document.createElement("span");
+    [name.textContent, text.textContent] = says[x];
+    li.append(name, text);
+    if (grew && i === all.length - 1) li.className = "new";
+    return li;
+  }));
+  $("log").replaceChildren(...game.log.slice(-3).map((t) => Object.assign(document.createElement("li"), { textContent: t })));
+  const choices = [];
+  const offer = (label, act) => choices.push([label, act]);
+  if (game.stack.length) {
+    if (game.hand && game.stack.includes("growth")) offer("Cast Counterspell on Giant Growth", () => counter("growth"));
+    if (game.hand && game.stack.includes("bolt")) offer("Cast Counterspell on your own Lightning Bolt", () => counter("bolt"));
+    offer("Pass priority", pass);
+  } else offer("Play it again", start);
+  $("question").textContent = game.stack.length ? "You have priority." : "The stack is empty.";
+  $("choices").replaceChildren(...choices.map(([label, act]) => {
+    const b = Object.assign(document.createElement("button"), { type: "button", textContent: label });
+    b.onclick = () => { const before = game.stack.length; act(); draw(true, game.stack.length > before); };
+    return b;
+  }));
+  // The button that was pressed is gone; whoever uses a keyboard goes on from the next question.
+  if (moved) $("choices").lastElementChild.focus({ preventScroll: true });
+}
+start();
+draw(false, false);
+</script>
+</body>
+</html>
