@@ -95,9 +95,10 @@ computers as long as they had to think.
 - While the disk cannot be written, games go on and what is missing is kept in memory.
   It is written as soon as that is possible, but would not survive a crash until then.
 
-The files hold the players' decks. One is deleted when everybody has left its game, or
-nobody has played it for 24 hours, not counting those the server was down. With `--keep`
-it is moved to `over`.
+The files hold the players' decks. One is deleted an hour after its game has ended, or when
+nobody has played it for 24 hours, not counting those the server was down. It goes at once when
+the game is stopped, its table is removed or everybody has left it. With `--keep` it is moved to
+`over` instead.
 
 `convoke-engine notate <diary>` writes a game down for people: who played, cast and attacked
 what, turn by turn. [docs/notation.md](docs/notation.md) says how to read it. It has no decks
@@ -131,12 +132,13 @@ goes to the engine that is least busy, and stays there.
   front of the ids of its tables and games (`east.5f3c0a9e-…`), which is how the router
   knows where a request belongs. Engines may share a directory for diaries.
 - **An engine goes down:** the others play on, and its own games go on when it is started
-  again. By the engine's own protocol, whoever had a game there loses the connection to the
-  router, dials again and follows their games again, as after any lost connection. By the
+  again. By the engine's own protocol, whoever follows a game there loses the connection to the
+  router, dials again and follows their games again, as after any lost connection. Everybody
+  else stays connected, and what they ask of that engine is refused until it is back. By the
   bridge's protocol nobody has to do anything. If the engine stays away for ten minutes
   (`--wait secs`), or comes back without a game, players hear that the game is lost.
-- **The router goes down:** it keeps nothing of its own, so start it again. That is also
-  how to add an engine.
+- **The router goes down:** start it again. That is also how to add an engine. All it forgets
+  is which engine it lately asked to begin a game, in case somebody asks for the same game again.
 - **Upgrading:** `convoke-engine drain --at east.lan:17200` has an engine take no new
   tables. When `status` says it has no games, stop it. `--undo` takes that back.
 - **Moving an engine:** start one with the same name and files at another address that

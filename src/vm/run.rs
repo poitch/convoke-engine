@@ -758,6 +758,14 @@ impl Vm {
         self.looking = was;
         r
     }
+    /// The same, for as long as this if there is a limit. What is left of the one for the last move says
+    /// nothing about it.
+    pub fn look_for(&mut self, limit: Option<std::time::Duration>, f: impl FnOnce(&mut Vm) -> R<V>) -> R<V> {
+        let was = std::mem::replace(&mut self.deadline, limit.map(|l| std::time::Instant::now() + l));
+        let r = self.look(f);
+        self.deadline = was;
+        r
+    }
     pub fn is_looking(&self) -> bool {
         self.looking
     }
@@ -2328,6 +2336,24 @@ mod tests {
         assert_eq!(uuid_text(uuid_parse(fixed).unwrap()), fixed);
         assert_ne!(uuid_text(1)[..3], uuid_text(2)[..3]);
         assert_eq!(uuid_parse("not an id"), None);
+    }
+
+    #[test]
+    fn a_look_has_a_time_of_its_own() {
+        use std::time::{Duration, Instant};
+        let mut vm = Vm::new(Program::new(&[]));
+        // The last move had until now.
+        let was = Some(Instant::now());
+        vm.deadline = was;
+        let mut seen = vec![];
+        for limit in [None, Some(Duration::from_secs(60))] {
+            let r = vm.look_for(limit, |vm| {
+                seen.push(vm.deadline.map(|d| d > Instant::now() + Duration::from_secs(30)));
+                Ok(V::Null)
+            });
+            assert!(r.is_ok() && vm.deadline == was);
+        }
+        assert_eq!(seen, [None, Some(true)]);
     }
 
     #[test]

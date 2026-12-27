@@ -1,9 +1,12 @@
 //! Kills a server with games on, over and over, and checks that the next one has them all as they
 //! were. The players here do what convoke's game server does: dial again, ask for each game, and go
 //! on with whatever question they are then shown.
-use crate::bots::{table_requests, Bot};
+use crate::bots::{open_table, Bot};
 use crate::game::Seat;
 use crate::ids;
+use crate::live::BROKEN;
+use crate::router;
+use crate::server::{self, CLOSED};
 use crate::tour::{of, question};
 use crate::vm::value::Heap;
 use crate::wire::Wire;
@@ -86,6 +89,10 @@ struct Game {
     trail: Vec<String>,
 }
 impl Game {
+    /// It has ended because somebody has won it, or everybody has left.
+    fn is_played(&self) -> bool {
+        self.end.as_ref().is_some_and(|e| ![router::LOST, server::LOST].contains(&e.as_str()) && !e.starts_with(BROKEN))
+    }
     fn note(&mut self, what: String) {
         if self.trail.len() > 400 {
             self.trail.drain(..200);
@@ -237,20 +244,28 @@ fn trip(hub: &mut Hub, server: &mut Server, what: &str, i: usize) -> Res<String>
                 if w.ask(json!({"op": "status"}))?["returning"] == json!(0) {
                     return Ok(w);
                 }
+                if Instant::now() > until {
+                    return Err("the games do not come back".into());
+                }
                 std::thread::sleep(Duration::from_millis(100));
             });
-            match back {
-                // The first dial may still have found the old one.
+            let why = match back {
                 Ok(w) if starts > 0 => {
                     hub.wire = w;
                     break;
                 }
-                _ if Instant::now() > until || starts > 5 => return Err(format!("it does not stay up after {starts} starts")),
-                _ => {}
+                // The first dial may still have found the old one.
+                Ok(_) => "it is still up".into(),
+                Err(e) => e,
+            };
+            if Instant::now() > until || starts > 5 {
+                return Err(format!("after {starts} starts: {why}"));
             }
-            let _ = server.child.wait();
-            server.again()?;
-            starts += 1;
+            if server.child.try_wait().is_ok_and(|x| x.is_some()) {
+                server.again()?;
+                starts += 1;
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
     let after = hub.look()?;
@@ -275,14 +290,8 @@ fn seat(wire: &mut Wire, tables: &[Vec<Seat>], what: &str) -> Res<Vec<Game>> {
     for (t, seats) in tables.iter().enumerate() {
         let names: Vec<String> = (0..seats.len()).map(|i| format!("{what}_{t}_{i}")).collect();
         let people: Vec<String> = seats.iter().zip(&names).filter(|x| x.0.skill.is_none()).map(|x| x.1.clone()).collect();
-        for n in &people {
-            wire.ask(json!({"op": "login", "user": n}))?;
-        }
-        let (mut create, joins) = table_requests(seats, &names, "a crash");
-        create["spectators"] = json!(false);
-        let table = wire.ask(create)?["tableId"].clone();
-        for mut j in joins {
-            j["tableId"] = table.clone();
+        let (table, joins) = open_table(wire, seats, &names, "a crash", false)?;
+        for j in joins {
             wire.ask(j)?;
         }
         games.push(Game { names: people, table: table.as_str().unwrap_or("").into(), ..Default::default() });
@@ -311,12 +320,8 @@ fn changed(before: &[Vec<Value>], after: &[Vec<Value>]) -> Vec<String> {
 
 /// Plays these tables and kills the server under them, `kills` times and once more at rest. Gives
 /// what went wrong.
-pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: PathBuf, more: &[String]) -> Res<Vec<String>> {
-    let at = address()?;
-    let mut args: Vec<String> = ["serve", "--name", "east", "--sleep", "1", "--diary"].map(String::from).into();
-    args.push(dir.display().to_string());
-    args.extend_from_slice(more);
-    let mut server = Server::start(&at, &args, None)?;
+pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: PathBuf, threads: u64) -> Res<Vec<String>> {
+    let mut server = Server::start(&address()?, &serve("east", &dir, threads), None)?;
     let mut hub = hub(server.dial()?, tables, seed)?;
     let mut faults = vec![];
     for k in 0..=kills {
@@ -430,22 +435,38 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
     Ok(faults)
 }
 
+/// How an engine is started whose games are written down in this directory.
+pub fn serve(name: &str, dir: &std::path::Path, threads: u64) -> [String; 9] {
+    ["serve", "--name", name, "--sleep", "1", "--threads", &threads.to_string(), "--diary", &dir.display().to_string()].map(String::from)
+}
+pub const NAMES: [&str; 3] = ["east", "west", "attic_2"];
+/// Starts an engine of each of these names, and a router that waits this many seconds for one that is
+/// gone. Gives them once it has heard of all three, and their key.
+pub fn behind_router(dir: &std::path::Path, threads: u64, wait: u64) -> Res<(Vec<Server>, Server, String)> {
+    let key = format!("{:x}{:x}", ids::random(), ids::random());
+    let mut engines = NAMES.iter().map(|n| Server::start(&address()?, &serve(n, dir, threads), Some(&key))).collect::<Res<Vec<_>>>()?;
+    let mut args = vec!["route".to_string()];
+    args.extend(engines.iter().map(|e| e.at.clone()));
+    args.extend(["--wait".into(), wait.to_string()]);
+    let mut router = Server::start(&address()?, &args, Some(&key))?;
+    for e in &mut engines {
+        e.dial()?;
+    }
+    let (mut w, start) = (router.dial()?, Instant::now());
+    while w.ask(json!({"op": "status"}))?["up"] != json!(NAMES.len()) {
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err("the router does not hear of every engine".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok((engines, router, key))
+}
+
 /// Plays these tables on three engines behind a router, and takes down each part of that in turn.
 /// The players hold one connection, to the router, and are never told of the rest.
 pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, threads: u64) -> Res<Vec<String>> {
     const WAIT: u64 = 12;
-    let names = ["east", "west", "attic_2"];
-    let key = format!("{:x}{:x}", ids::random(), ids::random());
-    let mut engines = vec![];
-    for n in names {
-        let args = ["serve", "--name", n, "--sleep", "1", "--threads", &threads.to_string(), "--diary", &dir.display().to_string()].map(String::from);
-        engines.push(Server::start(&address()?, &args, Some(&key))?);
-    }
-    let mut args = vec!["route".to_string()];
-    args.extend(engines.iter().map(|e| e.at.clone()));
-    args.extend(["--wait".into(), WAIT.to_string()]);
-    let mut router = Server::start(&address()?, &args, Some(&key))?;
-
+    let (mut engines, mut router, _) = behind_router(&dir, threads, WAIT)?;
     let mut faults: Vec<String> = vec![];
     let mut check = |ok: bool, what: String| {
         println!("{}  {what}", if ok { "ok  " } else { "FAIL" });
@@ -453,9 +474,6 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
             faults.push(what);
         }
     };
-    for e in &mut engines {
-        e.dial()?;
-    }
     let wire = router.dial()?;
     let refused = |at: &str| -> Res<bool> { Ok(Wire::with(at, Some("not the key"), true).is_err() && Wire::with(at, None, true)?.ask(json!({"op": "status"})).is_err()) };
     check(refused(&engines[0].at)?, "an engine with a key says nothing without it".into());
@@ -464,38 +482,39 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     let mut hub = hub(wire, tables, seed)?;
     hub.play(play)?;
     let on = |hub: &Hub, name: &str| -> Vec<usize> { (0..hub.games.len()).filter(|i| ids::engine(&hub.games[*i].id) == Some(name) && hub.games[*i].end.is_none()).collect() };
-    let spread: Vec<usize> = names.iter().map(|n| on(&hub, n).len()).collect();
+    let spread: Vec<usize> = NAMES.iter().map(|n| on(&hub, n).len()).collect();
     check(spread.iter().all(|n| *n > 0) && spread.iter().sum::<usize>() == tables.len(), format!("{} games are spread over the engines: {spread:?}", tables.len()));
 
     // In the middle of things, one after another.
-    for (i, n) in names.iter().enumerate() {
-        let count = |hub: &Hub, of: &[usize]| of.iter().map(|g| hub.games[*g].answers).sum::<usize>();
+    let answers = |hub: &Hub, of: &[usize]| of.iter().map(|g| hub.games[*g].answers).collect::<Vec<_>>();
+    // Plays until each of these games has gone on since it had so many answers, or has ended with the
+    // last of those, but not for ever. Gives how many have, and how long that took.
+    let go_on = |hub: &mut Hub, of: &[usize], before: &[usize]| -> Res<(usize, Duration)> {
+        let start = Instant::now();
+        loop {
+            let went = of.iter().zip(before).filter(|(g, b)| hub.games[**g].answers > **b || hub.games[**g].is_played()).count();
+            if went == of.len() || start.elapsed() > Duration::from_secs(90) {
+                return Ok((went, start.elapsed()));
+            }
+            hub.play(Duration::from_millis(50))?;
+        }
+    };
+    for (i, n) in NAMES.iter().enumerate() {
         let (its, others): (Vec<usize>, Vec<usize>) = (0..hub.games.len()).filter(|g| hub.games[*g].end.is_none()).partition(|g| ids::engine(&hub.games[*g].id) == Some(n));
         engines[i].kill();
         its.iter().for_each(|g| hub.games[*g].note("-- killed".into()));
-        let before = count(&hub, &others);
+        let before: usize = answers(&hub, &others).iter().sum();
         hub.play(Duration::from_millis(1000))?;
-        let meanwhile = count(&hub, &others) - before;
+        let meanwhile = answers(&hub, &others).iter().sum::<usize>() - before;
         engines[i].again()?;
-        let (down, before) = (Instant::now(), count(&hub, &its));
-        while its.iter().any(|g| hub.games[*g].asked.is_none() && hub.games[*g].end.is_none()) || count(&hub, &its) == before {
-            hub.play(Duration::from_millis(50))?;
-            if down.elapsed() > Duration::from_secs(30) {
-                break;
-            }
-            if count(&hub, &its) > before + 3 * its.len() {
-                break;
-            }
-        }
-        let back = down.elapsed();
+        let before = answers(&hub, &its);
+        let (on, back) = go_on(&mut hub, &its, &before)?;
         hub.play(play)?;
-        let since = its.iter().filter(|g| hub.games[**g].answers > 0).count();
-        check(meanwhile > 0 && since == its.len() && count(&hub, &its) > before, format!("{n} is killed: {meanwhile} answers in the other games meanwhile, and its own {} go on {back:.1?} after it starts again", its.len()));
+        check(meanwhile > 0 && on == its.len(), format!("{n} is killed: {meanwhile} answers in the other games meanwhile, and {on} of its own {} go on {back:.1?} after it starts again", its.len()));
     }
 
     // One hangs, which looks like a machine that lost its power, and then goes on.
     let its = on(&hub, "west");
-    let answers = |hub: &Hub| its.iter().map(|g| hub.games[*g].answers).collect::<Vec<_>>();
     let stopped = engines[1].signal("-STOP");
     let (start, mut seen) = (Instant::now(), false);
     while !seen && start.elapsed() < Duration::from_secs(14) {
@@ -504,16 +523,16 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     }
     let noticed = start.elapsed();
     // Meanwhile somebody asks for a game that is not for them, and nobody can say so yet.
-    if let Some(g) = its.first() {
-        hub.wire.ask(json!({"op": "login", "user": "a_stranger"}))?;
-        let s = hub.wire.ask(json!({"op": "snapshot", "user": "a_stranger", "gameId": hub.games[*g].id}))?;
-        check(s["view"].is_null(), "a stranger who asks for one of its games meanwhile is shown nothing".into());
-    }
+    let peek = |hub: &mut Hub| its.first().map(|g| hub.wire.ask(json!({"op": "snapshot", "user": "a_stranger", "gameId": hub.games[*g].id})));
+    hub.wire.ask(json!({"op": "login", "user": "a_stranger"}))?;
+    let meanwhile = peek(&mut hub);
     engines[1].signal("-CONT");
-    let before = answers(&hub);
+    let before = answers(&hub, &its);
     hub.whole()?;
+    let after = peek(&mut hub);
+    check(meanwhile.is_none_or(|s| s.is_ok_and(|s| s["view"].is_null())) && after.is_none_or(|s| s.is_err_and(|e| e.contains(CLOSED))), "a stranger who asks for one of its games meanwhile is told to wait, and then that it is not for them".into());
+    let (went, _) = go_on(&mut hub, &its, &before)?;
     hub.play(play)?;
-    let went = answers(&hub).iter().zip(&before).filter(|(a, b)| a > b).count();
     check(stopped && seen && went == its.len(), format!("west hangs, which is noticed after {noticed:.1?}, and {went} of its {} games go on when it does", its.len()));
 
     // At rest, so that what is shown can be compared.
@@ -530,7 +549,7 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
         format!("; in game {i} on {} nobody knows of the question, and its players are shown {shown:?} {open:?}", hub.games[i].id)
     }).collect();
     check(stuck.is_empty(), format!("every game that is on waits for somebody, and {} are over {ended:?}{}", ended.len(), stuck.concat()));
-    for (i, n) in names.iter().enumerate() {
+    for (i, n) in NAMES.iter().enumerate() {
         let its = on(&hub, n);
         its.iter().for_each(|g| hub.games[*g].asked = None);
         engines[i].kill();

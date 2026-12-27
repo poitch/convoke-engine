@@ -17,8 +17,9 @@ use crate::door;
 use crate::game::{self, Deck, Line, Rules, Seat};
 use crate::ids::{self, random};
 use crate::java::sym::intern;
+use crate::json::quoted;
 use crate::live::{self, Live};
-use crate::post::{admit, requests, sender};
+use crate::post::{admit, listen, requests, sender};
 use crate::vm::program::Program;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -54,6 +55,8 @@ const BEAT: Duration = Duration::from_secs(60);
 const COMING: &str = "this game is coming back after the server went down; try again in a moment";
 pub const CLOSED: &str = "this game is not open to spectators";
 const GONE: &str = "its table is gone";
+pub const LOST: &str = "This game could not be brought back after the server went down";
+pub const NAME: &str = "a player's name has up to 60 letters, and no <, > or &";
 /// The questions, and the two messages that say there is none.
 const PROMPTS: &[&str] = &[
     "GAME_ASK", "GAME_TARGET", "GAME_SELECT", "GAME_CHOOSE_ABILITY", "GAME_CHOOSE_PILE", "GAME_CHOOSE_CHOICE", "GAME_PLAY_MANA", "GAME_PLAY_XMANA",
@@ -297,6 +300,10 @@ impl Table {
     pub fn unfollow(&self, peer: u64, game: u32) {
         lock(&self.desk).unfollow(peer, game);
     }
+    /// Whether this user plays here. Somebody without a seat has nothing to say in the game.
+    fn sits(&self, user: &str) -> Result<(), String> {
+        if lock(&self.seats).iter().any(|s| s.2.is_none() && s.0 == user) { Ok(()) } else { Err("you do not sit at this table".into()) }
+    }
     /// Whether this user may see anything of the game.
     fn is_for(&self, user: &str) -> Result<(), String> {
         if self.watchable || lock(&self.seats).iter().any(|s| s.0 == user) { Ok(()) } else { Err(CLOSED.into()) }
@@ -424,6 +431,8 @@ pub struct Server {
     peers: Mutex<Vec<(u64, Out)>>,
     /// The number of the last connection.
     peer: AtomicU64,
+    /// How many connections there are by the new protocol.
+    pub clients: AtomicUsize,
     /// No new tables are taken, so that this engine can be stopped when the last game is over.
     closing: AtomicBool,
     users: Mutex<HashSet<String>>,
@@ -434,12 +443,10 @@ pub struct Server {
     room: String,
 }
 
-fn quoted(t: &str) -> String {
-    let mut out = String::new();
-    crate::json::text(t, &mut out);
-    out
+/// The table that a request to start a game has led to. One without a name may be any.
+fn asked_for(all: &HashMap<String, Arc<Table>>, token: &str) -> Option<Arc<Table>> {
+    all.values().find(|t| t.keys.as_ref().is_some_and(|k| !token.is_empty() && k.token == token)).cloned()
 }
-
 fn text<'a>(r: &'a Value, key: &str) -> Result<&'a str, String> {
     r.get(key).and_then(Value::as_str).ok_or_else(|| format!("missing {key}"))
 }
@@ -449,12 +456,16 @@ fn number(r: &Value, key: &str) -> Option<i64> {
 
 /// A deck as convoke sends it, and the names in it that no card has.
 fn deck(p: &Program, d: &Value) -> Result<(Deck, Vec<String>), String> {
+    let all = ["cards", "sideboard"].into_iter().filter_map(|k| d.get(k)?.as_array()).flatten();
+    if game::is_too_much(all.map(|c| number(c, "amount").unwrap_or(1).max(0) as u64)) {
+        return Err("that is too many cards".into());
+    }
     let mut missing = vec![];
     let mut read = |key: &str| -> Result<Vec<Line>, String> {
         let mut out = vec![];
         for c in d.get(key).and_then(Value::as_array).into_iter().flatten() {
             let some = |k: &str| c.get(k).and_then(Value::as_str).filter(|x| !x.is_empty()).map(str::to_string);
-            let l = Line { count: number(c, "amount").unwrap_or(1).clamp(0, 500) as u32, name: text(c, "name")?.to_string(), set: some("set").map(|s| s.to_uppercase()), number: some("number") };
+            let l = Line { count: number(c, "amount").unwrap_or(1).max(0) as u32, name: text(c, "name")?.to_string(), set: some("set").map(|s| s.to_uppercase()), number: some("number") };
             if game::printing(p, &l).is_none() {
                 missing.push(l.name.clone());
             }
@@ -485,7 +496,7 @@ impl Server {
             std::thread::Builder::new().name(format!("game-{i}")).stack_size(512 << 20).spawn(run).unwrap();
         }
         let s = Server {
-            prog, config, work, line: Mutex::new(tx), diaries, returning: Default::default(), peers: Default::default(), peer: Default::default(), users: Default::default(),
+            prog, config, work, line: Mutex::new(tx), diaries, returning: Default::default(), peers: Default::default(), peer: Default::default(), clients: Default::default(), users: Default::default(),
             tables: Default::default(), games: Default::default(), room: ids::new(""),
             closing: AtomicBool::new(false),
             // Still going up after a restart, as clients tell questions apart by it.
@@ -499,11 +510,12 @@ impl Server {
             std::thread::sleep(Duration::from_millis(500));
             let Some(s) = weak.upgrade() else { return };
             s.work.look();
+            let all: Vec<Arc<Table>> = lock(&s.tables).values().cloned().collect();
             if let Some(d) = s.diaries.as_ref().filter(|_| beat.elapsed() > BEAT) {
                 beat = Instant::now();
                 d.beat();
+                all.iter().for_each(|t| lock(&t.diary).iter_mut().for_each(Diary::catch_up));
             }
-            let all: Vec<Arc<Table>> = lock(&s.tables).values().cloned().collect();
             for t in all {
                 let still = lock(&t.touched).elapsed();
                 if t.away() {
@@ -511,7 +523,10 @@ impl Server {
                     let late = w.iter().take_while(|w| w.since.elapsed() >= PATIENCE).count();
                     w.drain(..late).for_each(|w| (w.reply)(Ok("{\"view\":null,\"prompt\":null,\"log\":[]}".into())));
                 } else if still > s.config.idle || still > AFTER && t.over.load(Ordering::Relaxed) {
-                    s.drop_table(&t);
+                    if lock(&t.game).is_some() && !t.over.load(Ordering::Relaxed) {
+                        s.stopped(&t, "Nobody has played this game for a long time");
+                    }
+                    s.close(&t);
                 } else if still >= s.config.sleep {
                     s.doze(&t);
                 }
@@ -655,7 +670,7 @@ impl Server {
         for w in std::mem::take(&mut *lock(&t.waiting)) {
             (w.reply)(Err("this game could not be brought back".into()));
         }
-        self.stopped(t, "This game could not be brought back after the server went down");
+        self.stopped(t, LOST);
         self.drop_table(t);
     }
     fn stopped(&self, t: &Table, why: &str) {
@@ -702,15 +717,15 @@ impl Server {
         *t.kept() = Kept::default();
         lock(&t.stand).made = 0;
         let mut l = self.deal(t, &past.start)?;
-        l.name = lock(&t.game).clone().unwrap_or_default();
+        l.call(lock(&t.game).clone().unwrap_or_default());
         l.quiet();
         l.at(Some(past.start.at));
         l.start();
         t.begun(&l);
         let mut marks = vec![l.mark()];
         for (i, x) in past.moves.into_iter().enumerate() {
-            if let Some((after, _)) = x.mark.filter(|m| marks.get(m.0).is_none_or(|was| *was != m.1)) {
-                return Err(format!("it comes out differently after move {after} of {n}; was it played on another version?"));
+            if let Some(why) = x.differs(&marks) {
+                return Err(format!("{why}; was it played on another version?"));
             }
             if let Some(d) = lock(&t.diary).as_mut().filter(|_| careful && i + BACK >= n) {
                 d.doing(i);
@@ -768,17 +783,19 @@ impl Server {
             aside(&d.path, "lost");
         }
         t.away.store(false, Ordering::SeqCst);
-        self.stopped(t, "Game stopped by an error in the rules engine");
+        self.stopped(t, &format!("{} in the rules engine", live::BROKEN));
         for w in std::mem::take(&mut *lock(&t.waiting)) {
             (w.reply)(self.shown(t, &w.user));
+        }
+        if lock(&t.game).is_none() {
+            // It never began, and never will.
+            self.drop_table(t);
         }
     }
 
     pub fn listen(self: &Arc<Server>, on: TcpListener) {
-        for socket in on.incoming().flatten() {
-            let s = self.clone();
-            std::thread::spawn(move || s.serve(socket));
-        }
+        let s = self.clone();
+        listen(on, move |socket| s.clone().serve(socket));
     }
     fn serve(self: Arc<Server>, socket: TcpStream) {
         let _ = socket.set_nodelay(true);
@@ -935,17 +952,26 @@ impl Server {
         if let Some(g) = lock(&t.game).as_ref() {
             lock(&self.games).remove(g);
         }
-        if t.keys.is_some() && !t.over.load(Ordering::Relaxed) && lock(&t.touched).elapsed() > self.config.idle {
-            lock(&t.desk).gone("Nobody has played this game for a long time");
-        }
         if let Some(d) = lock(&t.diary).take() {
             self.done_with(&d.path);
         }
     }
+    /// Takes a table away with whatever is at it. If its game is still in line to begin, it does, and
+    /// what comes of that is taken away as well.
+    pub fn close(self: &Arc<Server>, t: &Arc<Table>) {
+        self.drop_table(t);
+        let (s, it) = (self.clone(), t.clone());
+        self.at(t, move |live| {
+            *live = None;
+            s.drop_table(&it);
+        });
+    }
     fn done_with(&self, diary: &std::path::Path) {
         if self.config.keep {
-            aside(diary, "over");
-        } else if let Err(e) = std::fs::remove_file(diary) {
+            return aside(diary, "over");
+        }
+        // There is none if nothing could be written all the while.
+        if let Err(e) = std::fs::remove_file(diary).or_else(unless_missing) {
             eprintln!("[engine] {}: {e}", diary.display());
         }
     }
@@ -978,10 +1004,51 @@ impl Server {
                     Err(e) => reply(Ok(json!({"done": false, "error": e}).to_string())),
                 });
             }
+            "leaveTable" => match self.user(&r).and_then(|u| Ok((u, self.table(&r)?))) {
+                Ok((u, t)) => self.leave(u, t, false, reply),
+                Err(e) => reply(Err(e)),
+            },
             "snapshot" => self.snapshot(peer, &r, reply),
             "send" => reply(self.send(peer, &r).map(|v| v.to_string())),
             _ => reply(self.dispatch(&op, &r).map(|v| v.to_string())),
         }
+    }
+
+    /// Somebody gets up from a table, which is giving up once its match has started. `waited` if its
+    /// game was only just being dealt when they asked for it.
+    fn leave(self: &Arc<Server>, u: String, t: Arc<Table>, waited: bool, reply: Reply) {
+        let done = || Ok("{\"done\":true}".into());
+        {
+            let mut seats = lock(&t.seats);
+            if !t.started.load(Ordering::Relaxed) {
+                seats.retain(|s| s.0 != u);
+                drop(seats);
+                return reply(done());
+            }
+        }
+        if let Err(e) = t.sits(&u) {
+            return reply(Err(e));
+        }
+        if lock(&t.game).is_none() {
+            if waited {
+                return reply(Err(GONE.into()));
+            }
+            // It is about to begin, or fails to, and can be left after that.
+            let (s, it) = (self.clone(), t.clone());
+            return self.at(&t, move |_| s.leave(u, it, true, reply));
+        }
+        self.make(&t, u.clone(), Move::Leave, &json!({"kind": "leave"}));
+        self.make(&t, u.clone(), Move::Act(intern("CONCEDE"), None), &json!({"kind": "action", "value": "CONCEDE"}));
+        let (it, s) = (t.clone(), self.clone());
+        self.at(&t, move |live| {
+            let mut gone = lock(&it.gone);
+            gone.insert(u);
+            if live.as_ref().is_none_or(|l| l.over) && lock(&it.seats).iter().all(|x| x.2.is_some() || gone.contains(&x.0)) {
+                *live = None;
+                s.drop_table(&it);
+            }
+        });
+        reply(done())
     }
 
     fn dispatch(self: &Arc<Server>, op: &str, r: &Value) -> Res {
@@ -995,6 +1062,9 @@ impl Server {
             }
             "login" => {
                 let u = text(r, "user")?;
+                if !game::is_name(u) {
+                    return Err(NAME.into());
+                }
                 lock(&self.users).insert(u.into());
                 Ok(json!({"user": u, "roomId": self.room}))
             }
@@ -1008,32 +1078,12 @@ impl Server {
                 Ok(json!({"gameTypes": games, "deckTypes": game::DECKS.iter().map(|d| d.0).collect::<Vec<_>>()}))
             }
             "createTable" => self.create(r),
-            "leaveTable" => {
-                let (u, t) = (self.user(r)?, self.table(r)?);
-                if !t.started.load(Ordering::Relaxed) {
-                    lock(&t.seats).retain(|s| s.0 != u);
-                    return done();
-                }
-                let (who, it, s) = (u.clone(), t.clone(), self.clone());
-                self.make(&t, u.clone(), Move::Leave, &json!({"kind": "leave"}));
-                self.make(&t, u, Move::Act(intern("CONCEDE"), None), &json!({"kind": "action", "value": "CONCEDE"}));
-                self.at(&t, move |live| {
-                    let mut gone = lock(&it.gone);
-                    gone.insert(who);
-                    if live.as_ref().is_none_or(|l| l.over) && lock(&it.seats).iter().all(|x| x.2.is_some() || gone.contains(&x.0)) {
-                        *live = None;
-                        s.drop_table(&it);
-                    }
-                });
-                done()
-            }
             "removeTable" => {
                 let (u, t) = (self.user(r)?, self.table(r)?);
                 if t.owner != u {
                     return Ok(json!({"done": false, "error": "only the owner of a table can remove it"}));
                 }
-                self.drop_table(&t);
-                self.at(&t, |live| *live = None);
+                self.close(&t);
                 done()
             }
             "watch" | "stopWatching" => {
@@ -1084,7 +1134,7 @@ impl Server {
             "returning": on.iter().filter(|t| t.away()).count(),
             "players": on.iter().map(|t| t.size - t.computers).sum::<usize>(),
             "computers": on.iter().map(|t| t.computers).sum::<usize>(),
-            "connections": lock(&self.peers).len(),
+            "connections": lock(&self.peers).len() + self.clients.load(Ordering::Relaxed),
             "threads": self.config.threads,
             "load": (load * 1000.0).round() / 1000.0,
             "queued": self.work.queued.load(Ordering::Relaxed),
@@ -1151,6 +1201,9 @@ impl Server {
         };
         // The table's owner brings the computers, under names of their own.
         let name = if skill.is_some() { text(r, "seatName")?.to_string() } else { u.clone() };
+        if !game::is_name(&name) {
+            return Err(NAME.into());
+        }
         let refuse = |why: &str| {
             let data = json!(["Join Table", why]).to_string();
             self.callback(&t, &u, "SHOW_USERMESSAGE", &data);
@@ -1192,13 +1245,17 @@ impl Server {
 
     /// Deals the game and tells everyone it is on. It starts with the first question.
     pub fn start(self: &Arc<Server>, t: &Arc<Table>, live: &mut Option<Live>) -> Result<(), String> {
-        let seats = lock(&t.seats).clone();
-        if seats.len() < t.size {
-            return Err(format!("{} of {} seats are taken", seats.len(), t.size));
-        }
-        if t.started.swap(true, Ordering::Relaxed) {
-            return Err("this match has already started".into());
-        }
+        let seats = {
+            // Nobody sits down or gets up from here on.
+            let seats = lock(&t.seats);
+            if seats.len() < t.size {
+                return Err(format!("{} of {} seats are taken", seats.len(), t.size));
+            }
+            if t.started.swap(true, Ordering::Relaxed) {
+                return Err("this match has already started".into());
+            }
+            seats.clone()
+        };
         let users: Vec<String> = seats.iter().filter(|s| s.2.is_none()).map(|s| s.0.clone()).collect();
         let start = Start {
             rules: t.rules.clone(),
@@ -1211,17 +1268,16 @@ impl Server {
         };
         let mut l = self.deal(t, &start).inspect_err(|_| t.started.store(false, Ordering::Relaxed))?;
         let id = ids::new(&self.config.name);
-        l.name = id.clone();
+        l.call(id.clone());
         t.told.store(self.newest(), Ordering::SeqCst);
         l.at(Some(start.at));
         if let Some(Diaries { dir, .. }) = &self.diaries {
-            let d = Diary::begin(dir.join(format!("{id}.jsonl")), &t.place(&id), &start).inspect_err(|e| eprintln!("[engine] game {id} is not written down: {e}"));
-            *lock(&t.diary) = d.ok();
+            *lock(&t.diary) = Some(Diary::begin(dir.join(format!("{id}.jsonl")), &t.place(&id), &start));
         }
         // The game has the cards now.
         lock(&t.seats).iter_mut().for_each(|s| s.1 = Deck::default());
-        *lock(&t.game) = Some(id.clone());
         lock(&self.games).insert(id.clone(), t.clone());
+        *lock(&t.game) = Some(id.clone());
         for u in users.iter().filter(|_| t.keys.is_none()) {
             let data = json!({"currentTableId": t.id, "gameId": id, "playerId": l.player(u), "time": 0, "flag": false}).to_string();
             self.callback(t, u, "START_GAME", &data);
@@ -1273,16 +1329,25 @@ impl Server {
             ready.push_front(t);
         }
     }
-    /// A table where everyone sits already.
-    pub fn table_for(&self, rules: Rules, seats: Vec<Seat>, keys: Keys) -> Arc<Table> {
+    /// The table of a request to start a game, by what its host called it, if there was one.
+    pub fn table_of(&self, token: &str) -> Option<Arc<Table>> {
+        asked_for(&lock(&self.tables), token)
+    }
+    /// A table where everyone sits already. If there is one for the same request, it is that one, and
+    /// not new.
+    pub fn table_for(&self, rules: Rules, seats: Vec<Seat>, keys: Keys) -> (Arc<Table>, bool) {
         let new = || ids::new(&self.config.name);
         let place = Place { table: new(), game: String::new(), chat: String::new(), owner: String::new(), watchable: false, keys: Some(keys) };
         let computers = seats.iter().filter(|s| s.skill.is_some()).count();
         let t = Table::new(place, rules, seats.len(), computers, String::new());
         *lock(&t.seats) = seats.into_iter().map(|s| (s.name, s.deck, s.skill)).collect();
+        let mut all = lock(&self.tables);
+        if let Some(t) = t.keys.as_ref().and_then(|k| asked_for(&all, &k.token)) {
+            return (t, false);
+        }
         let t = Arc::new(t);
-        lock(&self.tables).insert(t.id.clone(), t.clone());
-        t
+        all.insert(t.id.clone(), t.clone());
+        (t, true)
     }
 
     /// Where a game sends its messages.
@@ -1335,6 +1400,7 @@ impl Server {
 
     fn send(self: &Arc<Server>, peer: u64, r: &Value) -> Res {
         let (u, t) = (self.user(r)?, self.game(r)?);
+        t.sits(&u)?;
         let m = Move::read(r)?;
         if t.away() {
             return Err(COMING.into());
@@ -1453,9 +1519,12 @@ impl Diaries {
 fn aside(diary: &std::path::Path, to: &str) {
     let dir = diary.with_file_name(to);
     let r = diary::enclose(&dir).and_then(|_| std::fs::rename(diary, dir.join(diary.file_name().unwrap_or_default())));
-    if let Err(e) = r {
+    if let Err(e) = r.or_else(unless_missing) {
         eprintln!("[engine] {}: {e}", diary.display());
     }
+}
+fn unless_missing(e: std::io::Error) -> std::io::Result<()> {
+    if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }
 }
 
 /// The view inside a question that was sent.

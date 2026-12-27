@@ -8,7 +8,7 @@ use crate::proto::{ask::Kind, choice::Act, Ask, Choice, Pick, Zone};
 use crate::see::{plain, Extra, Reader};
 use crate::vm::host;
 use crate::vm::ours;
-use crate::vm::run::{uuid_parse, Answer, R};
+use crate::vm::run::{uuid_parse, Answer, Vm, R};
 use crate::vm::value::{Base, V};
 use std::collections::VecDeque;
 
@@ -114,10 +114,10 @@ pub enum Next {
 }
 
 /// What came with a question under a name.
-fn option(r: &mut Reader, q: &Question, name: &str) -> R<V> {
-    let map = q.args.iter().rev().find(|a| matches!(a, V::Obj(h) if matches!(r.vm.heap.get(*h).base, Base::Map(..)))).cloned();
+pub fn option(vm: &mut Vm, q: &Question, name: &str) -> R<V> {
+    let map = q.args.iter().rev().find(|a| matches!(a, V::Obj(h) if matches!(vm.heap.get(*h).base, Base::Map(..)))).cloned();
     match map {
-        Some(m) => r.vm.call_str(&m, "get", &[V::str(name)]),
+        Some(m) => vm.call_str(&m, "get", &[V::str(name)]),
         None => Ok(V::Null),
     }
 }
@@ -358,7 +358,7 @@ pub fn read(r: &mut Reader, q: &Question) -> R<(Open, Vec<Extra>)> {
             ask.kind = if block { Kind::KIND_BLOCK } else { Kind::KIND_ATTACK }.into();
             (ask.min, ask.may_pass) = (0, true);
             let now = fights(r, block)?;
-            let can = option(r, q, if block { "possibleBlockers" } else { "possibleAttackers" })?;
+            let can = option(r.vm, q, if block { "possibleBlockers" } else { "possibleAttackers" })?;
             let mut all = r.ids(&can)?;
             let who = q.player;
             for (a, _) in &now {
@@ -434,7 +434,7 @@ pub fn read(r: &mut Reader, q: &Question) -> R<(Open, Vec<Extra>)> {
         What::Target | What::Attacked | What::Blocked => {
             ask.kind = Kind::KIND_CHOOSE.into();
             ask.text = uncounted(&ask.text);
-            let from_cards = option(r, q, "possibleTargets")?;
+            let from_cards = option(r.vm, q, "possibleTargets")?;
             let mut ids = vec![];
             let mut shown = vec![];
             for x in r.list(&q.args[2])? {
@@ -453,7 +453,7 @@ pub fn read(r: &mut Reader, q: &Question) -> R<(Open, Vec<Extra>)> {
             } else if !from_cards.is_null() {
                 ids = r.ids(&from_cards)?;
             }
-            let chosen = option(r, q, "chosenTargets")?;
+            let chosen = option(r.vm, q, "chosenTargets")?;
             let chosen = r.ids(&chosen)?;
             ids.extend(chosen.iter().filter(|c| !ids.contains(c)).copied().collect::<Vec<_>>());
             let mut must = q.args.get(3).is_some_and(V::truthy);
@@ -610,14 +610,14 @@ pub fn read(r: &mut Reader, q: &Question) -> R<(Open, Vec<Extra>)> {
         What::Split => {
             ask.kind = Kind::KIND_SPLIT.into();
             for (name, at) in [("title", 0), ("header", 1)] {
-                let t = option(r, q, name)?;
+                let t = option(r.vm, q, name)?;
                 if let V::Str(t) = t {
                     let t = plain(&t);
                     ask.text = if at == 0 || ask.text.is_empty() { t } else { format!("{}\n{t}", ask.text) };
                 }
             }
             (ask.min, ask.max) = (r.vm.int(&q.args[2])?, r.vm.int(&q.args[3])?);
-            ask.may_pass = option(r, q, "canCancel")?.truthy();
+            ask.may_pass = option(r.vm, q, "canCancel")?.truthy();
             for m in r.list(&q.args[1])? {
                 let text = r.vm.field_str(&m, "message")?;
                 let text = r.vm.str(&text)?;
@@ -640,7 +640,7 @@ pub fn read(r: &mut Reader, q: &Question) -> R<(Open, Vec<Extra>)> {
         What::Ask | What::Else => {
             ask.kind = Kind::KIND_CHOOSE.into();
             for (name, act) in [("UI.left.btn.text", Act::ACT_YES), ("UI.right.btn.text", Act::ACT_NO)] {
-                let t = option(r, q, name)?;
+                let t = option(r.vm, q, name)?;
                 let text = if let V::Str(t) = t { plain(&t) } else if act == Act::ACT_YES { "Yes".into() } else { "No".into() };
                 ask.choices.push(Choice { act: act.into(), text, ..Default::default() });
             }
@@ -983,7 +983,7 @@ impl Goal {
                     return Ok(Next::Over);
                 }
                 *of = t;
-                let chosen = option(r, q, "chosenTargets")?;
+                let chosen = option(r.vm, q, "chosenTargets")?;
                 let chosen = r.ids(&chosen)?;
                 let off = chosen.iter().find(|c| !want.contains(c));
                 let next = off.or_else(|| want.iter().find(|w| !chosen.contains(w))).copied();

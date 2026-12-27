@@ -9,7 +9,7 @@ use crate::game::Question;
 use crate::ids::random;
 use crate::proto::{event::Kind, Ask, Event, Object, Over, State, Until, Update, Words, Zone};
 use crate::see::{self, Eyes, Known, Moment, Reader, Seen, WATCH};
-use crate::squash::{squash, unsquash};
+use crate::squash::{num, squash, unsquash};
 use crate::state;
 use crate::vm::run::{id_parse, Vm, R};
 use crate::vm::value::V;
@@ -88,6 +88,8 @@ struct Eye {
     now: State,
     /// Not told yet.
     news: Vec<Event>,
+    /// How many of the last lines of the log are still in there.
+    behind: usize,
     asked: Option<Ask>,
     /// The same question in the game's terms. It can be read again.
     open: Option<Open>,
@@ -101,6 +103,8 @@ struct Eye {
 
 #[derive(Default)]
 pub struct Desk {
+    /// What the server calls this game.
+    pub name: String,
     /// The players in the order they sit, and their names.
     seats: Vec<u32>,
     names: Vec<String>,
@@ -149,13 +153,6 @@ pub fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn varint(out: &mut Vec<u8>, mut n: usize) {
-    while n > 127 {
-        out.push(n as u8 | 128);
-        n >>= 7;
-    }
-    out.push(n as u8);
-}
 /// A packet with its length in front.
 pub fn framed(body: &[u8]) -> Arc<[u8]> {
     [&(body.len() as u32).to_be_bytes()[..], body].concat().into()
@@ -163,10 +160,10 @@ pub fn framed(body: &[u8]) -> Arc<[u8]> {
 /// The packet for an update that is written already, but for what the follower calls the game.
 fn packet(game: u32, update: &[u8]) -> Arc<[u8]> {
     let mut head = vec![8];
-    varint(&mut head, game as usize);
+    num(&mut head, game as usize);
     let mut body = Vec::with_capacity(update.len() + 16);
     body.push(18);
-    varint(&mut body, head.len() + update.len());
+    num(&mut body, head.len() + update.len());
     body.extend(head);
     body.extend(update);
     framed(&body)
@@ -232,8 +229,10 @@ impl Desk {
             state.whole = true;
             state.cards = e.cards.iter().filter_map(|(look, n)| self.known.look(*look).map(|c| crate::proto::Card { id: *n, ..c })).collect();
             state.cards.sort_by_key(|c| c.id);
+            // What nobody here has been told yet comes with the next update, to this one as well.
+            let told = self.log.len().saturating_sub(e.behind);
             let u = Update {
-                stream: e.stream, n: e.n, state: state.into(), events: self.log.iter().map(|x| numbered(x, &e.numbers)).collect(),
+                stream: e.stream, n: e.n, state: state.into(), events: self.log.iter().take(told).map(|x| numbered(x, &e.numbers)).collect(),
                 ask: e.asked.clone().map_or(Default::default(), Into::into),
                 over: self.over.as_ref().filter(|_| e.over).map_or(Default::default(), |o| over(o, &e.numbers).into()),
                 passing: (e.passing != Until::UNTIL_UNSPECIFIED).then(|| e.passing.into()), ..Default::default()
@@ -325,6 +324,7 @@ impl Desk {
         for (i, eye) in self.eyes.iter_mut().enumerate() {
             if eye.stream != 0 && to.is_none_or(|p| self.seats.get(i) == Some(&p)) {
                 eye.news.push(e.clone());
+                eye.behind += to.is_none() as usize;
             }
         }
         if to.is_none() {
@@ -370,6 +370,11 @@ impl Desk {
         Some((e.asked.clone()?, e.open.clone()?))
     }
 
+    /// The run of updates that this seat is sent, which everything it was told by number is from.
+    pub fn stream(&self, seat: usize) -> u32 {
+        self.eyes.get(seat).map_or(0, |e| e.stream)
+    }
+
     /// Has the open question sent again, although it is the same.
     pub fn ask_again(&mut self, seat: usize) {
         if let Some(e) = self.eyes.get_mut(seat) {
@@ -383,9 +388,11 @@ impl Desk {
     pub fn show(&mut self, vm: &mut Vm, game: &V, q: Option<(&Question, u32, u32)>, odd: bool, say: Option<Say>) -> R<Option<Said>> {
         self.wake();
         self.tick(vm, game)?;
+        let to = q.and_then(|q| self.seats.iter().position(|p| *p == q.1));
         let mut need = 0;
         for i in 0..self.eyes.len() {
-            if !self.eyes[i].followers.is_empty() {
+            // Whoever is asked may have answered already, or comes back to do so.
+            if !self.eyes[i].followers.is_empty() || to == Some(i) && self.eyes[i].stream != 0 {
                 need |= self.bit(i);
             } else if self.eyes[i].stream != 0 {
                 self.eyes[i] = Eye::default();
@@ -395,7 +402,6 @@ impl Desk {
             return Ok(None);
         }
         let mut at = std::time::Instant::now();
-        let to = q.and_then(|q| self.seats.iter().position(|p| *p == q.1));
         let asked = to.map_or(0, |i| 1 << i);
         let (moment, mut open, shown) = {
             let mut r = Reader::new(vm, game, &mut self.known, &self.seats, self.open, need)?;
@@ -518,6 +524,7 @@ impl Desk {
             u.events = e.news.iter().map(|x| numbered(x, numbers)).collect();
         }
         e.news.clear();
+        e.behind = 0;
         let ask = open.map(|(o, q)| {
             let mut a = Ask { q, ..o.ask.clone() };
             state::renumber_ask(&mut a, &mut number);
@@ -702,6 +709,38 @@ mod tests {
         };
         assert_eq!(seen(1), [["Zuran Orb", "Mox Ruby", "Ankh of Mishra"]; 4]);
         assert_eq!(seen(0), [["Ankh of Mishra", "Mox Ruby", "Zuran Orb"]; 4]);
+    }
+
+    #[test]
+    fn whoever_joins_hears_each_line_once() {
+        let mut d = Desk::new(false);
+        d.begin(&[1, 2], &["ann".into(), "bob".into()], 0);
+        let m = Moment::of(Default::default(), vec![]);
+        let heard: [Arc<Mutex<Vec<String>>>; 3] = Default::default();
+        let join = |d: &mut Desk, i: usize| {
+            let to = heard[i].clone();
+            let out: Out = Arc::new(move |p| {
+                let Some(What::Update(u)) = Packet::decode_from_slice(&p[4..]).unwrap().what else { panic!("not an update") };
+                lock(&to).extend(u.events.iter().flat_map(|e| &e.words).map(|w| w.text.clone()));
+            });
+            d.follow(0, Follower { peer: i as u64, game: 1, out }, 0, 0);
+        };
+        d.tell(Kind::KIND_LOG, "one", None);
+        join(&mut d, 0);
+        d.look(0, 1, &m, None);
+        // Said since they were last shown anything, one of them to this seat alone.
+        for (text, to) in [("two", None), ("a word", Some(1)), ("three", None)] {
+            d.tell(Kind::KIND_LOG, text, to);
+        }
+        join(&mut d, 1);
+        d.look(0, 1, &m, None);
+        d.tell(Kind::KIND_LOG, "four", None);
+        d.look(0, 1, &m, None);
+        join(&mut d, 2);
+        for h in &heard[..2] {
+            assert_eq!(*lock(h), ["one", "two", "a word", "three", "four"]);
+        }
+        assert_eq!(*lock(&heard[2]), ["one", "two", "three", "four"]);
     }
 
     #[test]

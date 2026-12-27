@@ -90,6 +90,10 @@ something in front of it.
 One request, `Start`, in place of ten (four logins, a table, four joins, a start). If a deck cannot
 be played, the reply names everything that is wrong with it. `Check` does the same without a game.
 
+If the connection is lost before the reply, nobody knows the game's keys. So a host gives the request a
+`token` of its own, and sends the same again: it gets the game that began, or else one begins now. The
+same goes for `CODE_AWAY`, which a router says also when the request may have got there.
+
 A game is over when somebody has won it, and also when the last person has left and only computers would go
 on playing. Then `over` names no winner.
 
@@ -123,7 +127,7 @@ First comes the whole state, and after that only what is different, numbered.
   zone: its cards are in the command zone, as the rules have it.
 - **`turn`**: whose, which step, who has priority, the storm count, and the number people use
   ("3.2": third round, second player) next to XMage's.
-- **Ids** are small numbers and belong to one game. A card that goes through a hidden zone comes
+- **Ids** are small numbers and belong to one `stream`. A card that goes through a hidden zone comes
   out with a new one, so an id never gives away which card was shuffled in.
 
 ### Questions
@@ -140,7 +144,8 @@ that changes that. An `Answer` picks any of them by number.
   comes up that they were not asked.
 - **`PAY`** says what is left to pay, for what, and lists only sources that help, one choice for each
   ability and colour. No second and third question. What was picked and is not needed any more is not used.
-- An answer to a question that has gone by is refused by its number.
+- An answer to a question that has gone by is refused by its number. After a crash the same question comes
+  again with other ids, so an answer also says in which `stream` it was read.
 - **Taking back** what was done last, such as making mana, is a choice like the others, for as long as
   XMage can undo it.
 

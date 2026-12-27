@@ -3,11 +3,11 @@
 use crate::bots::{table_requests, Bot};
 use crate::game::Seat;
 use crate::vm::value::Heap;
+use crate::wire::dial_in;
 use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
 use std::process::Command;
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -85,8 +85,7 @@ struct Table {
 }
 
 pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> std::io::Result<Found> {
-    let mut socket = TcpStream::connect(addr)?;
-    socket.set_nodelay(true)?;
+    let mut socket = dial_in(addr)?;
     let from = BufReader::with_capacity(1 << 20, socket.try_clone()?);
     let (tx, rx) = channel::<(Instant, String)>();
     // Lines are timed as they arrive, whatever the players are busy with. Only questions and what

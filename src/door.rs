@@ -7,11 +7,12 @@ use crate::ids::random;
 use crate::live::Live;
 use crate::post::{same, sender};
 use crate::proto::{self, packet, reply, request::What, Code, Deck, Packet, Reply, Request};
-use crate::server::{Server, Table};
+use crate::server::{Server, Table, NAME};
 use buffa::Message;
 use std::collections::HashMap;
 use std::io::{BufReader, Read};
 use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,10 +22,12 @@ pub const VERSION: u32 = 1;
 /// The longest request before it has said who it is, from a player, and from a host with its decks.
 const LONGEST: [usize; 3] = [4 << 10, 256 << 10, 8 << 20];
 /// How many games a client that is not a host can follow at once.
-const FOLLOWS: usize = 32;
+pub const FOLLOWS: usize = 32;
+const GONE: &str = "this game is gone";
+pub const HOSTS: &str = "only a host can do that";
 
 /// Why a request came to nothing.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Refused {
     pub code: Code,
     pub text: String,
@@ -64,34 +67,92 @@ struct Client {
     out: Out,
     follows: Arc<Mutex<Follows>>,
 }
-#[derive(Default)]
-struct Follows {
-    /// The games it follows by its numbers for them.
-    by: HashMap<u32, Follow>,
+/// What it follows by its numbers for them: tables, and from which eye.
+struct Follows<T = (Arc<Table>, usize)> {
+    by: HashMap<u32, Follow<T>>,
     asked: u64,
 }
-#[derive(Clone)]
-struct Follow {
-    table: Arc<Table>,
-    /// From which eye.
-    eye: usize,
+impl<T> Default for Follows<T> {
+    fn default() -> Self {
+        Follows { by: HashMap::new(), asked: 0 }
+    }
+}
+struct Follow<T> {
+    it: T,
     /// Which of its requests this is. The same number may stand for another by the time this one is
     /// seen to.
     which: u64,
+    /// Held while the first of it is shown. Whoever ends it waits for that.
+    on: Arc<Mutex<()>>,
+    /// It has been seen to.
+    begun: bool,
+    /// What the number stood for until now, which goes on until this one is seen to.
+    was: Option<Box<Follow<T>>>,
 }
-/// Answers one request.
+impl<T> Follows<T> {
+    fn ask(&mut self, game: u32, it: T) -> u64 {
+        self.asked += 1;
+        let was = self.by.remove(&game).and_then(|f| if f.begun { Some(Box::new(f)) } else { f.was });
+        self.by.insert(game, Follow { it, which: self.asked, on: Default::default(), begun: false, was });
+        self.asked
+    }
+    /// It can be followed, if that is still wanted. What the number stood for has to end first.
+    fn begin(&mut self, game: u32, which: u64) -> Option<(Arc<Mutex<()>>, Option<Follow<T>>)> {
+        let f = self.by.get_mut(&game).filter(|f| f.which == which)?;
+        f.begun = true;
+        Some((f.on.clone(), f.was.take().map(|f| *f)))
+    }
+    /// It cannot, and the number stands for what it did before.
+    fn refuse(&mut self, game: u32, which: u64) {
+        if self.by.get(&game).is_some_and(|f| f.which == which) {
+            let was = self.by.remove(&game).and_then(|f| f.was);
+            self.by.extend(was.map(|f| (game, *f)));
+        }
+    }
+    /// Takes out all that the number stands for, which has to end.
+    fn end(&mut self, game: u32) -> Vec<Follow<T>> {
+        let Some(mut f) = self.by.remove(&game) else { return vec![] };
+        let was = f.was.take().map(|f| *f);
+        [f].into_iter().chain(was).collect()
+    }
+}
+impl Follow<(Arc<Table>, usize)> {
+    fn end(self, peer: u64, game: u32) {
+        let _shown = lock(&self.on);
+        self.it.0.unfollow(peer, game);
+    }
+}
+/// Answers the request with this number.
+pub fn say(out: &Out, id: u32, r: Result<Option<reply::What>, Refused>) {
+    let r = match r {
+        Ok(what) => Reply { id, what, ..Default::default() },
+        Err(e) => Reply { id, error: proto::Error { code: e.code.into(), text: e.text, words: e.words, ..Default::default() }.into(), ..Default::default() },
+    };
+    out(framed(&Packet { what: Some(packet::What::from(r)), ..Default::default() }.encode_to_vec()));
+}
+/// The answer that is due to one request.
 #[derive(Clone)]
-pub struct Answer {
-    pub id: u32,
-    pub out: Out,
+struct Answer(Arc<Due>);
+struct Due {
+    id: u32,
+    out: Out,
+    said: AtomicBool,
 }
 impl Answer {
-    pub fn say(&self, r: Result<Option<reply::What>, Refused>) {
-        let r = match r {
-            Ok(what) => Reply { id: self.id, what, ..Default::default() },
-            Err(e) => Reply { id: self.id, error: proto::Error { code: e.code.into(), text: e.text, words: e.words, ..Default::default() }.into(), ..Default::default() },
-        };
-        (self.out)(framed(&Packet { what: Some(packet::What::from(r)), ..Default::default() }.encode_to_vec()));
+    fn new(out: &Out, id: u32) -> Answer {
+        Answer(Arc::new(Due { id, out: out.clone(), said: AtomicBool::new(false) }))
+    }
+    fn say(&self, r: Result<Option<reply::What>, Refused>) {
+        self.0.said.store(true, Ordering::Relaxed);
+        say(&self.0.out, self.0.id, r);
+    }
+}
+impl Drop for Due {
+    /// Whoever was to answer has gone down over it.
+    fn drop(&mut self) {
+        if !*self.said.get_mut() {
+            say(&self.out, self.id, no(Code::CODE_FAILED, "the engine could not carry that out"));
+        }
     }
 }
 
@@ -127,11 +188,11 @@ pub fn serve(server: Arc<Server>, mut from: BufReader<TcpStream>, socket: TcpStr
         let (id, what) = match request(&b) {
             Ok(r) => (r.id, r.what),
             Err(e) => {
-                Answer { id: 0, out: c.out.clone() }.say(no(Code::CODE_BAD_REQUEST, e));
+                say(&c.out, 0, no(Code::CODE_BAD_REQUEST, e));
                 break;
             }
         };
-        let answer = Answer { id, out: c.out.clone() };
+        let answer = Answer::new(&c.out, id);
         if known {
             c.handle(what, answer);
             continue;
@@ -139,6 +200,7 @@ pub fn serve(server: Arc<Server>, mut from: BufReader<TcpStream>, socket: TcpStr
         match c.hello(what) {
             Ok(w) => {
                 known = true;
+                c.server.clients.fetch_add(1, Ordering::Relaxed);
                 let _ = socket.set_read_timeout(None);
                 answer.say(Ok(Some(w.into())));
             }
@@ -149,8 +211,11 @@ pub fn serve(server: Arc<Server>, mut from: BufReader<TcpStream>, socket: TcpStr
         }
     }
     // One that is still to be seen to finds itself gone from here.
-    let all = std::mem::take(&mut lock(&c.follows).by);
-    all.into_iter().for_each(|(game, f)| f.table.unfollow(c.peer, game));
+    let all: Vec<u32> = lock(&c.follows).by.keys().copied().collect();
+    all.into_iter().for_each(|game| c.unfollow(game));
+    if known {
+        c.server.clients.fetch_sub(1, Ordering::Relaxed);
+    }
     // What was said last is still to be sent, and then this end is closed as well.
     drop(c);
     std::thread::sleep(Duration::from_millis(200));
@@ -185,7 +250,7 @@ impl Client {
         }
     }
     fn go(&self, what: Option<What>, a: &Answer) -> Result<Option<Option<reply::What>>, Refused> {
-        let hosts = || if self.host { Ok(()) } else { no(Code::CODE_NOT_ALLOWED, "only a host can do that") };
+        let hosts = || if self.host { Ok(()) } else { no(Code::CODE_NOT_ALLOWED, HOSTS) };
         let s = &self.server;
         match what {
             None => no(Code::CODE_BAD_REQUEST, "nothing in it that this version knows"),
@@ -230,43 +295,30 @@ impl Client {
                         None => return no(Code::CODE_NOT_ALLOWED, "that is not one of this game's keys"),
                     },
                 };
-                self.unfollow(f.r#as);
-                let mut all = lock(&self.follows);
-                if !self.host && all.by.len() >= FOLLOWS {
-                    return no(Code::CODE_FULL, format!("you follow {FOLLOWS} games already"));
-                }
-                all.asked += 1;
-                let which = all.asked;
-                all.by.insert(f.r#as, Follow { table: t.clone(), eye, which });
-                drop(all);
+                let which = {
+                    let mut all = lock(&self.follows);
+                    if !self.host && all.by.len() >= FOLLOWS && !all.by.contains_key(&f.r#as) {
+                        return no(Code::CODE_FULL, format!("you follow {FOLLOWS} games already"));
+                    }
+                    all.ask(f.r#as, (t.clone(), eye))
+                };
                 let (a, by) = (a.clone(), Follower { peer: self.peer, game: f.r#as, out: self.out.clone() });
                 s.wanted(&t);
                 // The computers may be long at it. Meanwhile the desk has what was shown last, or shows
                 // it with the next thing that happens.
-                if s.at_work(&t) {
-                    let mut desk = lock(&t.desk);
-                    if desk.has_begun() {
-                        a.say(Ok(None));
-                        let shown = desk.follow(eye, by, f.stream, f.n);
-                        drop(desk);
+                if s.at_work(&t) && lock(&t.desk).has_begun() {
+                    begin(&self.follows, self.peer, f.r#as, which, &a, || {
+                        let shown = lock(&t.desk).follow(eye, by, f.stream, f.n);
                         s.at(&t, move |live| if let Some(l) = live.as_mut().filter(|_| !shown) { l.joined() });
-                        return Ok(None);
-                    }
+                    });
+                    return Ok(None);
                 }
-                let follows = self.follows.clone();
-                s.at(&t, move |live| {
-                    // By now it may not want that any more, or not be there. Held until it is done, so
-                    // that whoever ends it finds something to end.
-                    let all = lock(&follows);
-                    if all.by.get(&f.r#as).is_none_or(|x| x.which != which) {
-                        return a.say(no(Code::CODE_NO_GAME, "you do not follow it any more"));
-                    }
-                    match live {
-                        Some(l) => {
-                            a.say(Ok(None));
-                            l.follow(eye, by, f.stream, f.n);
-                        }
-                        None => a.say(no(Code::CODE_NO_GAME, "this game is gone")),
+                let (follows, peer) = (self.follows.clone(), self.peer);
+                s.at(&t, move |live| match live {
+                    Some(l) => begin(&follows, peer, f.r#as, which, &a, || l.follow(eye, by, f.stream, f.n)),
+                    None => {
+                        lock(&follows).refuse(f.r#as, which);
+                        a.say(no(Code::CODE_NO_GAME, GONE));
                     }
                 });
                 Ok(None)
@@ -281,7 +333,7 @@ impl Client {
                 s.at(&t, move |live| {
                     let r = match live {
                         Some(l) => l.pick(seat, &x, || a.say(Ok(None))),
-                        None => no(Code::CODE_NO_GAME, "this game is gone"),
+                        None => no(Code::CODE_NO_GAME, GONE),
                     };
                     if let Err(e) = r {
                         a.say(Err(e));
@@ -302,13 +354,8 @@ impl Client {
             Some(What::Stop(x)) => {
                 hosts()?;
                 let t = s.played(&x.game).ok_or_else(|| (Code::CODE_NO_GAME, s.none("game", &x.game)))?;
-                s.drop_table(&t);
-                s.at(&t, move |live| {
-                    if let Some(l) = live {
-                        l.stop("The game was stopped");
-                    }
-                    *live = None;
-                });
+                s.at(&t, |live| if let Some(l) = live { l.stop("The game was stopped") });
+                s.close(&t);
                 Ok(Some(None))
             }
         }
@@ -319,24 +366,37 @@ impl Client {
         let ((t, seat), a) = (self.seat(game)?, a.clone());
         self.server.at(&t, move |live| match live {
             Some(l) => f(l, seat, &|| a.say(Ok(None))),
-            None => a.say(no(Code::CODE_NO_GAME, "this game is gone")),
+            None => a.say(no(Code::CODE_NO_GAME, GONE)),
         });
         Ok(None)
     }
     fn unfollow(&self, game: u32) {
-        let was = lock(&self.follows).by.remove(&game);
-        if let Some(f) = was {
-            f.table.unfollow(self.peer, game);
-        }
+        let all = lock(&self.follows).end(game);
+        all.into_iter().for_each(|f| f.end(self.peer, game));
     }
     /// Which seat it plays in the game it knows by this number.
     fn seat(&self, game: u32) -> Result<(Arc<Table>, usize), Refused> {
-        let Some(f) = lock(&self.follows).by.get(&game).cloned() else { return no(Code::CODE_NO_GAME, format!("you follow no game as {game}")) };
-        if f.eye >= f.table.keys.as_ref().unwrap().seats.len() {
+        let Some((t, eye)) = lock(&self.follows).by.get(&game).map(|f| f.it.clone()) else { return no(Code::CODE_NO_GAME, format!("you follow no game as {game}")) };
+        if eye >= t.keys.as_ref().unwrap().seats.len() {
             return no(Code::CODE_NOT_ALLOWED, "you only watch this game");
         }
-        Ok((f.table, f.eye))
+        Ok((t, eye))
     }
+}
+/// Says that a game is followed and shows it, unless that is not wanted any more. What the number
+/// stood for ends before. Nothing but this one is held meanwhile, as it can take long.
+fn begin(follows: &Mutex<Follows>, peer: u64, game: u32, which: u64, a: &Answer, show: impl FnOnce()) {
+    let mut all = lock(follows);
+    let Some((on, was)) = all.begin(game, which) else { return a.say(no(Code::CODE_NO_GAME, "you do not follow it any more")) };
+    // Whoever ends it takes it out of there first, and then waits for this, so that there is something
+    // to end.
+    let _on = lock(&on);
+    drop(all);
+    if let Some(f) = was {
+        f.end(peer, game);
+    }
+    a.say(Ok(None));
+    show();
 }
 /// What somebody calls something, as one line of the log.
 fn said(name: &str) -> String {
@@ -375,7 +435,7 @@ fn look_at(s: &Server, d: &Deck, kind: &str) -> Result<(game::Deck, proto::Check
         }
         Ok(out)
     };
-    if d.cards.iter().chain(&d.commanders).map(|l| l.count as u64).sum::<u64>() > 2000 || d.cards.len() + d.commanders.len() + d.stickers.len() > 2000 {
+    if game::is_too_much(d.cards.iter().chain(&d.commanders).map(|l| l.count as u64)) || d.stickers.len() > 2000 {
         return no(Code::CODE_BAD_REQUEST, "that is too many cards");
     }
     let deck = game::Deck { cards: read(&d.cards)?, commanders: read(&d.commanders)?, stickers: d.stickers.clone() };
@@ -385,6 +445,13 @@ fn look_at(s: &Server, d: &Deck, kind: &str) -> Result<(game::Deck, proto::Check
 
 /// Deals a game. It says so itself, before the game goes on.
 fn start(s: &Arc<Server>, x: proto::Start, a: &Answer) -> Result<(), Refused> {
+    if x.token.chars().count() > 100 {
+        return no(Code::CODE_BAD_REQUEST, "a token has up to 100 letters");
+    }
+    if let Some(t) = s.table_of(&x.token) {
+        started(s, &t, a);
+        return Ok(());
+    }
     if s.is_closing() {
         return no(Code::CODE_FULL, "this engine takes no new games");
     }
@@ -400,8 +467,11 @@ fn start(s: &Arc<Server>, x: proto::Start, a: &Answer) -> Result<(), Refused> {
     let mut seats: Vec<Seat> = vec![];
     let mut wrong: Vec<String> = vec![];
     for p in &x.seats {
-        if p.name.trim().is_empty() || p.name.chars().count() > 60 || p.name.contains(['<', '>', '&']) || seats.iter().any(|s| s.name == p.name) {
-            return no(Code::CODE_BAD_REQUEST, "every seat needs a name of its own, of up to 60 letters and without <, > or &");
+        if !game::is_name(&p.name) {
+            return no(Code::CODE_BAD_REQUEST, NAME);
+        }
+        if seats.iter().any(|s| s.name == p.name) {
+            return no(Code::CODE_BAD_REQUEST, "every seat needs a name of its own");
         }
         let (deck, found) = look_at(s, &p.deck, &rules.deck)?;
         if !found.unknown.is_empty() || !found.faults.is_empty() {
@@ -415,16 +485,20 @@ fn start(s: &Arc<Server>, x: proto::Start, a: &Answer) -> Result<(), Refused> {
         return no(Code::CODE_BAD_DECK, wrong.join("\n"));
     }
     let key = || format!("{:016x}{:016x}", random(), random());
-    let keys = Keys { open: x.open, seats: seats.iter().map(|_| key()).collect(), watch: key() };
-    let t = s.table_for(rules, seats, keys.clone());
+    let keys = Keys { open: x.open, seats: seats.iter().map(|_| key()).collect(), watch: key(), token: x.token };
+    let (t, new) = s.table_for(rules, seats, keys);
+    if !new {
+        // The same request came twice at once.
+        started(s, &t, a);
+        return Ok(());
+    }
     let (s, it, a) = (s.clone(), t.clone(), a.clone());
     s.clone().at(&t, move |live| match s.start(&it, live) {
         Ok(()) => {
-            let game = lock(&it.game).clone().unwrap_or_default();
             if !x.name.is_empty() {
-                eprintln!("[engine] game {game} is {}", said(&x.name));
+                eprintln!("[engine] game {} is {}", lock(&it.game).as_deref().unwrap_or(""), said(&x.name));
             }
-            a.say(Ok(Some(proto::Started { game, keys: keys.seats, watch_key: keys.watch, ..Default::default() }.into())));
+            a.say(said_started(&s, &it));
             let l = live.as_mut().unwrap();
             l.start();
             l.at(None);
@@ -436,6 +510,23 @@ fn start(s: &Arc<Server>, x: proto::Start, a: &Answer) -> Result<(), Refused> {
         }
     });
     Ok(())
+}
+/// Says that this game was started, once it is. Nobody waits for more than that, such as for what the
+/// computers in it are thinking about.
+fn started(s: &Arc<Server>, t: &Arc<Table>, a: &Answer) {
+    if lock(&t.game).is_some() {
+        return a.say(said_started(s, t));
+    }
+    let (it, to, a) = (s.clone(), t.clone(), a.clone());
+    s.at(t, move |_| a.say(said_started(&it, &to)));
+}
+fn said_started(s: &Server, t: &Table) -> Result<Option<reply::What>, Refused> {
+    let game = lock(&t.game).clone();
+    let (Some(game), Some(k)) = (game, &t.keys) else { return no(Code::CODE_FAILED, "this game could not be dealt") };
+    if s.played(&game).is_none() {
+        return no(Code::CODE_FAILED, GONE);
+    }
+    Ok(Some(proto::Started { game, keys: k.seats.clone(), watch_key: k.watch.clone(), ..Default::default() }.into()))
 }
 
 #[cfg(test)]
@@ -468,6 +559,53 @@ mod tests {
         assert!(request(&nested(8)).is_ok());
         assert!(request(&nested(40)).is_err());
         assert!(request(&[0x7B; 5000]).is_err());
+    }
+
+    #[test]
+    fn every_request_is_answered() {
+        let all = Arc::new(Mutex::new(vec![]));
+        let to = all.clone();
+        let out: Out = Arc::new(move |b| {
+            let Some(packet::What::Reply(r)) = Packet::decode_from_slice(&b[4..]).unwrap().what else { panic!("no reply") };
+            lock(&to).push((r.id, r.error.code.as_known().unwrap()));
+        });
+        let a = Answer::new(&out, 7);
+        a.clone().say(Ok(None));
+        drop(a);
+        assert_eq!(*lock(&all), [(7, Code::default())]);
+        // Whoever was to answer the next one has gone down.
+        let b = Answer::new(&out, 8);
+        let _ = std::thread::spawn(move || {
+            let _b = b;
+            std::panic::resume_unwind(Box::new(()));
+        })
+        .join();
+        assert_eq!(lock(&all)[1..], [(8, Code::CODE_FAILED)]);
+    }
+
+    #[test]
+    fn a_number_stands_for_the_game_before_until_the_next_can_be_followed() {
+        let mut f = Follows::default();
+        let is = |f: &Follows<&'static str>| f.by.get(&7).map(|f| f.it);
+        let first = f.ask(7, "first");
+        assert!(f.begin(7, first).is_some_and(|b| b.1.is_none()));
+        // The next one is not there, so the first goes on.
+        let next = f.ask(7, "next");
+        f.refuse(7, next);
+        assert_eq!(is(&f), Some("first"));
+        // Two at once, of which only the last is wanted. What ends is what had begun.
+        let (a, b) = (f.ask(7, "a"), f.ask(7, "b"));
+        assert!(f.begin(7, a).is_none());
+        f.refuse(7, a);
+        assert_eq!(is(&f), Some("b"));
+        assert_eq!(f.begin(7, b).unwrap().1.map(|w| w.it), Some("first"));
+        // Whoever ends it before the next is there ends both.
+        let c = f.ask(7, "c");
+        assert_eq!(f.end(7).iter().map(|f| f.it).collect::<Vec<_>>(), ["c", "b"]);
+        assert!(f.begin(7, c).is_none() && f.end(7).is_empty() && is(&f).is_none());
+        let one = f.ask(7, "one");
+        f.refuse(7, one);
+        assert!(is(&f).is_none());
     }
 
     #[test]

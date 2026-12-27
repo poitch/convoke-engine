@@ -54,7 +54,9 @@ fn request(what: impl Into<What>) -> Vec<u8> {
 pub fn run(seats: &[Seat], seed: u64) -> Vec<String> {
     let mut faults = vec![];
     let key = format!("{:x}{:x}", crate::ids::random(), crate::ids::random());
-    // For the servers started here.
+    // This one has no key, so it would not let in players beside its hosts.
+    let bare = address().and_then(|a| Server::start(&a, &["serve", "--threads", "2"].map(String::from), None));
+    // For the other servers started here.
     std::env::set_var("ENGINE_PLAYERS", "1");
     let start = || -> Res<(Server, Server)> {
         let mut engine = Server::start(&address()?, &["serve", "--name", "east", "--threads", "3"].map(String::from), Some(&key))?;
@@ -67,6 +69,14 @@ pub fn run(seats: &[Seat], seed: u64) -> Vec<String> {
         Ok(s) => s,
         Err(e) => return vec![e],
     };
+    let what = "a router with a key asks for it, also in front of an engine that has none";
+    match bare.and_then(|e| keyless(e, &key)) {
+        Ok(true) => println!("ok    {what}"),
+        r => {
+            println!("FAIL  {what}: {r:?}");
+            faults.push(what.into());
+        }
+    }
     for (who, at) in [("the engine", &engine.at), ("the router", &router.at)] {
         println!("== {who}");
         let mut check = |ok: bool, what: &str| {
@@ -80,6 +90,15 @@ pub fn run(seats: &[Seat], seed: u64) -> Vec<String> {
         }
     }
     faults
+}
+
+/// Whether a router lets in those with its key and nobody else, if its engine would let in anybody.
+fn keyless(mut engine: Server, key: &str) -> Res<bool> {
+    engine.dial()?;
+    let mut router = Server::start(&address()?, &["route".to_string(), engine.at.clone()], Some(key))?;
+    router.dial()?;
+    let gets_in = |key: &str| Caller::with(&router.at, key).is_ok_and(|c| c.welcome.host);
+    Ok(gets_in(key) && !gets_in("") && !gets_in("nonsense") && Caller::with(&engine.at, "").is_ok())
 }
 
 fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
@@ -140,8 +159,17 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
         let got = code(&mut host, x)?;
         check(got == want, &format!("no game with {what}: {got:?}"));
     }
-    let Some(reply::What::Started(game)) = host.ask(fine.clone())? else { return Err("no game".into()) };
+    // A host that never heard the answer asks again, perhaps on another connection.
+    let named = with(&|x| x.token = format!("manners {seed}"));
+    let Some(reply::What::Started(game)) = host.ask(named.clone())? else { return Err("no game".into()) };
     let id = game.game.clone();
+    let again = match Caller::with(at, key)?.ask(named)? {
+        Some(reply::What::Started(g)) => *g,
+        _ => return Err("no game the second time".into()),
+    };
+    check(again == *game, "whoever asks for the same game again is given the one that has begun");
+    let long = code(&mut host, with(&|x| x.token = "x".repeat(101)))?;
+    check(long == Code::CODE_BAD_REQUEST, "a request is not called something very long");
     check(game.keys.len() == seats.len() && game.keys.iter().chain([&game.watch_key]).all(|k| k.len() == 32), "a game is started, with a key for every seat");
 
     // A player, who has nothing but the key of a seat.
@@ -165,6 +193,7 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
         check(code(&mut player, follow(i as u32 + 1, k))? == FINE, &format!("they can follow it from seat {} with its key", i + 1));
     }
     check(code(&mut player, follow(90, &game.watch_key))? == FINE, "and watch it");
+    check(code(&mut player, follow(90, "nonsense"))? == not, "and goes on watching it when another is not theirs to follow by that number");
     check(code(&mut player, proto::Answer { game: 90, q: 1, ..Default::default() })? == not && code(&mut player, proto::Concede { game: 90, ..Default::default() })? == not, "whoever watches cannot answer or give up");
     check(code(&mut player, proto::Answer { game: 77, q: 1, ..Default::default() })? == Code::CODE_NO_GAME, "nobody answers in a game they do not follow");
     let mut wish = |game: u32| -> Res<[Code; 2]> { Ok([code(&mut player, proto::Settings { game, ask_all: true, ..Default::default() })?, code(&mut player, proto::Attend { game, ..Default::default() })?]) };
@@ -186,12 +215,14 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
     let pick = |n: u32| vec![Pick { choice: n, ..Default::default() }];
     check(code(&mut player, proto::Answer { game: other, q: ask.q, picks: pick(1), ..Default::default() })? == Code::CODE_TOO_LATE, "nobody answers for another seat");
     check(code(&mut player, proto::Answer { game: seat, q: ask.q + 1, picks: pick(1), ..Default::default() })? == Code::CODE_TOO_LATE, "or a question that was not asked");
+    let stream = views[&seat].stream;
+    check(code(&mut player, proto::Answer { game: seat, q: ask.q, picks: pick(1), stream: stream ^ 2, ..Default::default() })? == Code::CODE_TOO_LATE, "or one that was read before the ids were others");
     let odd = [vec![], pick(0), pick(99), pick(u32::MAX), [pick(1), pick(1)].concat(), vec![Pick { number: 7, text: "yes".into(), ..Default::default() }]];
     let codes = odd.into_iter().filter(|p| !p.is_empty() || !ask.may_pass).map(|p| code(&mut player, proto::Answer { game: seat, q: ask.q, picks: p, ..Default::default() })).collect::<Res<Vec<_>>>()?;
     check(codes.iter().all(|c| *c == Code::CODE_BAD_ANSWER), &format!("or with what was not offered: {codes:?}"));
     let still = hear(&mut views, &mut player, 300)?;
     check(still.iter().any(|x| x.0 == seat && x.1 == ask), "after all that the question is open as it was");
-    check(code(&mut player, proto::Answer { game: seat, q: ask.q, picks: pick(1), ..Default::default() })? == FINE, "and can be answered");
+    check(code(&mut player, proto::Answer { game: seat, q: ask.q, picks: pick(1), stream, ..Default::default() })? == FINE, "and can be answered");
     check(code(&mut player, proto::Answer { game: seat, q: ask.q, picks: pick(1), ..Default::default() })? == Code::CODE_TOO_LATE, "once");
 
     // The first question comes before anybody has drawn.
@@ -283,12 +314,16 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
     two[1].skill = Some(1);
     let mut c = Crowd::sit(at, key, &[two], seed)?;
     let began = Instant::now();
-    while c.views.get(&1).is_none_or(|v| v.state.turn.number < 5) && !c.is_over() && began.elapsed() < Duration::from_secs(40) {
+    let did = ["plays", "casts"].map(|w| format!("{} 2 {w}", seats[1].name));
+    // It can be some turns before it draws a land.
+    let (turn, theirs) = loop {
         c.play(Duration::from_millis(200), true)?;
-    }
-    let v = &c.views[&1];
-    let theirs = v.log.iter().filter(|l| l.contains(&format!("{} 2 plays", seats[1].name)) || l.contains(&format!("{} 2 casts", seats[1].name))).count();
-    check(theirs > 0 && (v.state.turn.number >= 5 || c.is_over()), &format!("the computer plays a seat: turn {} after {:.0?}, {theirs} things done by it", v.state.turn.number, began.elapsed()));
+        let (turn, theirs) = c.views.get(&1).map_or((0, 0), |v| (v.state.turn.number, v.log.iter().filter(|l| did.iter().any(|d| l.contains(d))).count()));
+        if turn >= 5 && theirs > 0 || turn > 20 || c.is_over() || began.elapsed() > Duration::from_secs(40) {
+            break (turn, theirs);
+        }
+    };
+    check(theirs > 0 && (turn >= 5 || c.is_over()), &format!("the computer plays a seat: turn {turn} after {:.0?}, {theirs} things done by it", began.elapsed()));
     check(c.report.errors.is_empty(), &format!("nothing went wrong in that {:?}", c.report.errors));
     for t in &c.tables {
         code(&mut host, proto::Stop { game: t.id.clone(), ..Default::default() })?;

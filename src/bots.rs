@@ -2,6 +2,7 @@
 //! without thinking; what they check is that whole games can be played through the protocol.
 use crate::game::Seat;
 use crate::vm::value::Heap;
+use crate::wire::{dial_in, Wire};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
@@ -157,10 +158,22 @@ pub fn table_requests(seats: &[Seat], names: &[String], title: &str) -> (Value, 
     (create, seats.iter().zip(names).map(join).collect())
 }
 
+/// Opens a table for people who are logged in here. Gives its id, and what is asked for each seat to
+/// be taken.
+pub fn open_table(w: &mut Wire, seats: &[Seat], names: &[String], title: &str, watchable: bool) -> Result<(Value, Vec<Value>), String> {
+    for n in seats.iter().zip(names).filter(|s| s.0.skill.is_none()).map(|s| s.1) {
+        w.ask(json!({"op": "login", "user": n}))?;
+    }
+    let (mut create, mut joins) = table_requests(seats, names, title);
+    create["spectators"] = json!(watchable);
+    let id = w.ask(create)?["tableId"].clone();
+    joins.iter_mut().for_each(|j| j["tableId"] = id.clone());
+    Ok((id, joins))
+}
+
 /// Plays these tables at once over one connection until they end or time runs out.
 pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> std::io::Result<Report> {
-    let mut socket = TcpStream::connect(addr)?;
-    socket.set_nodelay(true)?;
+    let mut socket = dial_in(addr)?;
     socket.set_read_timeout(Some(Duration::from_millis(500)))?;
     let mut from = BufReader::with_capacity(1 << 20, socket.try_clone()?);
     let mut out = Report { games: tables.len(), ..Default::default() };

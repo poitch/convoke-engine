@@ -1,5 +1,6 @@
 //! Plays without thinking: casts what it can at whatever it can, attacks with everything. It checks the machinery, and
 //! says nothing about how good a deck is.
+use crate::ask::option;
 use crate::game::{Game, Question};
 use crate::java::sym::intern;
 use crate::vm::jdk::items;
@@ -18,15 +19,6 @@ pub struct Autopilot {
 
 fn ids(g: &mut Game, v: &V) -> R<Vec<u32>> {
     Ok(items(&mut g.vm, v)?.iter().filter_map(|x| if let V::Id(n) = x { Some(*n) } else { None }).collect())
-}
-fn option(g: &mut Game, q: &Question, name: &str) -> R<V> {
-    match q.args.iter().rev().find(|a| matches!(a, V::Obj(h) if matches!(g.vm.heap.get(*h).base, crate::vm::value::Base::Map(..)))) {
-        Some(m) => {
-            let m = m.clone();
-            g.call(&m, "get", &[V::str(name)])
-        }
-        None => Ok(V::Null),
-    }
 }
 
 impl Autopilot {
@@ -81,7 +73,7 @@ impl Autopilot {
             }
             "select" => {
                 // Attackers and blockers.
-                let special = option(g, q, "specialButton")?;
+                let special = option(&mut g.vm, q, "specialButton")?;
                 let first = self.tried.entry((q.player, q.text.clone())).or_default();
                 *first += 1;
                 if !special.is_null() && *first == 1 {
@@ -112,14 +104,14 @@ impl Autopilot {
                         }
                     }
                 }
-                let possible = option(g, q, "possibleTargets")?;
+                let possible = option(&mut g.vm, q, "possibleTargets")?;
                 if !possible.is_null() {
                     let p = ids(g, &possible)?;
                     if !p.is_empty() {
                         from = p;
                     }
                 }
-                let chosen = option(g, q, "chosenTargets")?;
+                let chosen = option(&mut g.vm, q, "chosenTargets")?;
                 if !chosen.is_null() {
                     let c = ids(g, &chosen)?;
                     from.retain(|x| !c.contains(x));

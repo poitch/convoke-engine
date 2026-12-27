@@ -18,6 +18,22 @@ pub fn dial(addr: &str) -> std::io::Result<TcpStream> {
     }
     Err(why)
 }
+/// What the environment says about this. One that is there and empty says nothing: that is how Docker
+/// Compose passes on what was not set.
+pub fn setting(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+/// Connects by the old protocol and says the key first, if the environment has one. That request has
+/// the number 0.
+pub fn dial_in(addr: &str) -> std::io::Result<TcpStream> {
+    let mut s = dial(addr)?;
+    if let Some(key) = setting("ENGINE_KEY") {
+        let mut first = hello(Some(&key), true);
+        first["id"] = json!(0);
+        s.write_all(format!("{first}\n").as_bytes())?;
+    }
+    Ok(s)
+}
 /// What a connection may start with.
 pub fn hello(key: Option<&str>, events: bool) -> Value {
     json!({"op": "hello", "key": key, "events": events})
@@ -36,7 +52,7 @@ pub struct Wire {
 impl Wire {
     /// The key, where the engine wants one, is taken from the environment.
     pub fn open(addr: &str) -> Res<Wire> {
-        Wire::with(addr, std::env::var("ENGINE_KEY").ok().filter(|k| !k.is_empty()).as_deref(), true)
+        Wire::with(addr, setting("ENGINE_KEY").as_deref(), true)
     }
     /// Without `events` it only hears the answers to what it asks.
     pub fn with(addr: &str, key: Option<&str>, events: bool) -> Res<Wire> {
@@ -109,6 +125,5 @@ impl Wire {
 
 /// Asks a server one thing that needs no login.
 pub fn ask(addr: &str, op: Value) -> Res<Value> {
-    let key = std::env::var("ENGINE_KEY").ok().filter(|k| !k.is_empty());
-    Wire::with(addr, key.as_deref(), false)?.ask(op)
+    Wire::with(addr, setting("ENGINE_KEY").as_deref(), false)?.ask(op)
 }

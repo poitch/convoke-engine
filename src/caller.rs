@@ -7,7 +7,7 @@ use crate::game::{self, Seat};
 use crate::proto::{self, ask::Kind, choice::Act, packet, reply, request::What, Ask, Code, Object, Packet, Pick, Request, State, Update};
 use crate::state;
 use crate::vm::value::Heap;
-use crate::wire::dial;
+use crate::wire::{dial, setting};
 use buffa::Message;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -29,7 +29,7 @@ pub struct Caller {
 impl Caller {
     /// The key, where the engine wants one, is taken from the environment.
     pub fn open(addr: &str) -> Res<Caller> {
-        Caller::with(addr, &std::env::var("ENGINE_KEY").unwrap_or_default())
+        Caller::with(addr, &setting("ENGINE_KEY").unwrap_or_default())
     }
     pub fn with(addr: &str, key: &str) -> Res<Caller> {
         let e = |e: std::io::Error| e.to_string();
@@ -369,6 +369,8 @@ pub struct Place {
     /// For every seat, and one to watch.
     pub keys: Vec<String>,
     pub over: Option<String>,
+    /// That is because no engine knows the game any more.
+    pub gone: bool,
     pub answers: usize,
     /// How often the engine said that it could not do something.
     pub errors: usize,
@@ -387,7 +389,7 @@ pub struct Crowd {
     /// Who has a question they have not answered, by the numbers of their games.
     open: BTreeSet<u32>,
     /// What was answered: the game's number, the question and the picks.
-    said: FxHashMap<u32, (u32, Ask, Vec<Pick>)>,
+    said: FxHashMap<u32, Said>,
     last: FxHashMap<u32, (Ask, Vec<Pick>)>,
     /// Follows that have no reply yet, and those that have to be tried again.
     asked: FxHashMap<u32, u32>,
@@ -560,16 +562,25 @@ impl Crowd {
     pub fn send(&mut self, n: u32, a: Ask, picks: Vec<Pick>) -> Res<()> {
         self.say(n, a, picks, 0, 0, 0)
     }
+    /// Answers the question this seat has, and is gone at once.
+    pub fn answer_and_go(&mut self, n: u32) -> Res<()> {
+        self.answer(n)?;
+        self.wire.tell(proto::Unfollow { game: n, ..Default::default() }).map(|_| ())
+    }
     fn say(&mut self, n: u32, a: Ask, picks: Vec<Pick>, until: u32, always: u32, times: u32) -> Res<()> {
         let t = &mut self.tables[Crowd::place(n).0];
         t.answers += 1;
         t.answered = Some(Instant::now());
         self.report.answers += 1;
         self.open.remove(&n);
-        let id = self.wire.tell(proto::Answer { game: n, q: a.q, picks: picks.clone(), until: (until as i32).into(), always: (always as i32).into(), times, ..Default::default() })?;
+        let stream = self.stream(n);
+        let id = self.wire.tell(proto::Answer { game: n, q: a.q, picks: picks.clone(), until: (until as i32).into(), always: (always as i32).into(), times, stream, ..Default::default() })?;
         self.last.insert(n, (a.clone(), picks.clone()));
-        self.said.insert(id, (n, a, picks));
+        self.said.insert(id, Said { n, ask: a, picks, stream });
         Ok(())
+    }
+    fn stream(&self, n: u32) -> u32 {
+        self.views.get(&n).map_or(0, |v| v.stream)
     }
     fn reply(&mut self, r: proto::Reply) -> Res<()> {
         let code = r.error.code.as_known().unwrap_or_default();
@@ -583,7 +594,7 @@ impl Crowd {
                     }
                 }
                 Code::CODE_AWAY => self.away.push((Instant::now() + Duration::from_millis(200), n)),
-                Code::CODE_NO_GAME => self.tables[t].over = Some(r.error.text.clone()),
+                Code::CODE_NO_GAME => (self.tables[t].over, self.tables[t].gone) = (Some(r.error.text.clone()), true),
                 _ => self.wrong(format!("cannot follow: {}", r.error.text)),
             }
             return Ok(());
@@ -594,7 +605,7 @@ impl Crowd {
         }
         match was {
             // Not every word can be chosen, so one of those that can is said next.
-            Some((n, ask, _)) if ask.kind == Kind::KIND_WORD && code == Code::CODE_BAD_ANSWER => {
+            Some(Said { n, ask, .. }) if ask.kind == Kind::KIND_WORD && code == Code::CODE_BAD_ANSWER => {
                 if r.error.words.is_empty() {
                     self.wrong(format!("no word can be chosen: {}", ask.text));
                 }
@@ -603,7 +614,9 @@ impl Crowd {
             }
             // It was answered before the connection was gone.
             Some(_) if code == Code::CODE_TOO_LATE && self.report.redialled + self.report.resumed as u32 > 0 => {}
-            Some((_, ask, picks)) => self.wrong(format!("{code:?} for {:?} {} with {picks:?}: {}", ask.kind, ask.text, r.error.text)),
+            // It was on its way when the game was made again.
+            Some(x) if code == Code::CODE_TOO_LATE && x.stream != self.stream(x.n) => {}
+            Some(Said { ask, picks, .. }) => self.wrong(format!("{code:?} for {:?} {} with {picks:?}: {}", ask.kind, ask.text, r.error.text)),
             None => self.wrong(format!("{code:?}: {}", r.error.text)),
         }
         Ok(())
@@ -702,6 +715,13 @@ impl Crowd {
         Ok(())
     }
 }
+/// An answer that was sent: from which seat, to what, and in which run of updates that was read.
+struct Said {
+    n: u32,
+    ask: Ask,
+    picks: Vec<Pick>,
+    stream: u32,
+}
 /// A line of the log as text.
 pub fn said(e: &proto::Event) -> String {
     e.words.iter().map(|w| w.text.as_str()).collect()
@@ -709,7 +729,7 @@ pub fn said(e: &proto::Event) -> String {
 
 /// Plays these tables at once over one connection until they end or time runs out.
 pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> Res<Report> {
-    let mut c = Crowd::sit(addr, &std::env::var("ENGINE_KEY").unwrap_or_default(), tables, seed)?;
+    let mut c = Crowd::sit(addr, &setting("ENGINE_KEY").unwrap_or_default(), tables, seed)?;
     c.restless = true;
     c.play(until.saturating_duration_since(Instant::now()), true)?;
     let mut out = c.report;

@@ -126,6 +126,8 @@ pub const PATCHES: &[Patch] = &[
     patch("mage.game.match.MatchImpl", 1, "sb.append(\"<br/><b>Match score:</b><br/>\");", "if (convoke.Fixes.seated()) return \"Game has started\"; sb.append(\"<br/><b>Match score:</b><br/>\");"),
     patch("mage.player.ai.ComputerPlayer7", 1, "root = root.children.get(0);", "root = convoke.Fixes.chosen(root.children.get(0));"),
     patch("mage.player.ai.ComputerPlayer7", 1, "logger.info(\"AI player can't find next action: \" + getName());", "root = null;"),
+    // It may have exiled nothing as it entered.
+    patch("mage.cards.d.Dermotaxi", 1, "game.getCard(sourcePermanent.getImprinted().get(0));", "sourcePermanent.getImprinted().isEmpty() ? null : game.getCard(sourcePermanent.getImprinted().get(0));"),
     patch("mage.game.GameImpl", 1, "Map<Player, Card> playerCompanionMap = new HashMap<>();", "convoke.stickers.Stickers.deal(this); convoke.attractions.Attractions.deal(this); convoke.rules.CircledColorsAbility.circle(this); Map<Player, Card> playerCompanionMap = new HashMap<>();"),
     patch("mage.game.ZonesHandler", 1, "game.setZone(event.getTargetId(), event.getToZone());", "game.setZone(event.getTargetId(), event.getToZone()); convoke.stickers.Stickers.moved(event.getTargetId(), event.getToZone(), game);"),
     patch("mage.players.PlayerImpl", 1, "int min = dieResults.stream().map(Integer.class::cast).mapToInt(Integer::intValue).min().orElse(0);", "int min = convoke.stickers.Dice.ignored(rollDiceEvent, dieResults, i, game);"),

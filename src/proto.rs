@@ -12,7 +12,7 @@ pub enum Code {
     CODE_NOT_ALLOWED = 2i32,
     /// There is no such game here.
     CODE_NO_GAME = 3i32,
-    /// The question is no longer open. A newer one is on its way or has come.
+    /// The question is no longer open. A newer one, or the same with other ids, is on its way or has come.
     CODE_TOO_LATE = 4i32,
     /// The answer does not fit the question, which is still open.
     CODE_BAD_ANSWER = 5i32,
@@ -22,7 +22,8 @@ pub enum Code {
     CODE_FULL = 7i32,
     /// Something went wrong in the engine.
     CODE_FAILED = 8i32,
-    /// The engine the game is on cannot be reached just now. Only a router says this; try again.
+    /// The engine the game is on cannot be reached just now. Only a router says this; try again. The
+    /// request may have got there before, so send a `Start` again with the same `token`.
     CODE_AWAY = 9i32,
 }
 impl Code {
@@ -1510,7 +1511,7 @@ pub mod packet {
 pub struct Reply {
     /// Field 1: `id`
     pub id: u32,
-    /// Set if the request was refused. Nothing has happened then.
+    /// Set if the request was refused. Nothing has happened then, except that with CODE_AWAY nobody knows.
     ///
     /// Field 2: `error`
     pub error: ::buffa::MessageField<Error, ::buffa::Inline<Error>>,
@@ -3332,6 +3333,12 @@ pub struct Start {
     ///
     /// Field 6: `open`
     pub open: bool,
+    /// What you call this request, in up to 100 letters that nobody else would come up with. If no answer
+    /// comes, or CODE_AWAY, send it again as it is: a game that has begun because of it is not started
+    /// twice. Without it, the game would be there with nobody to know its keys.
+    ///
+    /// Field 7: `token`
+    pub token: ::buffa::alloc::string::String,
 }
 impl ::core::fmt::Debug for Start {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
@@ -3342,6 +3349,7 @@ impl ::core::fmt::Debug for Start {
             .field("deck_type", &self.deck_type)
             .field("free_mulligans", &self.free_mulligans)
             .field("open", &self.open)
+            .field("token", &self.token)
             .finish()
     }
 }
@@ -3394,6 +3402,9 @@ impl ::buffa::Message for Start {
         if self.open {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
+        if !self.token.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.token) as u64;
+        }
         ::buffa::saturate_size(size)
     }
     fn write_to(&self, __cache: &mut ::buffa::SizeCache, buf: &mut impl ::buffa::EncodeSink) {
@@ -3417,6 +3428,9 @@ impl ::buffa::Message for Start {
         }
         if self.open {
             ::buffa::types::put_bool_field(6u32, self.open, buf);
+        }
+        if !self.token.is_empty() {
+            ::buffa::types::put_string_field(7u32, &self.token, buf);
         }
     }
     fn merge_field(
@@ -3470,6 +3484,13 @@ impl ::buffa::Message for Start {
                 ::buffa::encoding::check_wire_type(tag, ::buffa::encoding::WireType::Varint)?;
                 self.open = ::buffa::types::decode_bool(buf)?;
             }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.token, buf)?;
+            }
             _ => {
                 ::buffa::encoding::skip_field_depth(tag, buf, ctx.depth())?;
             }
@@ -3483,6 +3504,7 @@ impl ::buffa::Message for Start {
         self.deck_type.clear();
         self.free_mulligans = ::core::option::Option::None;
         self.open = false;
+        self.token.clear();
     }
 }
 impl ::buffa::text::TextFormat for Start {
@@ -3509,6 +3531,10 @@ impl ::buffa::text::TextFormat for Start {
             enc.write_field_name("open")?;
             enc.write_bool(self.open)?;
         }
+        if !self.token.is_empty() {
+            enc.write_field_name("token")?;
+            enc.write_string(&self.token)?;
+        }
         for __v in &self.seats {
             enc.write_field_name("seats")?;
             enc.write_message(__v)?;
@@ -3530,6 +3556,7 @@ impl ::buffa::text::TextFormat for Start {
                     self.free_mulligans = ::core::option::Option::Some(dec.read_u32()?);
                 }
                 "open" => self.open = dec.read_bool()?,
+                "token" => self.token = dec.read_string()?.into_owned(),
                 "seats" => dec.read_repeated_into(&mut self.seats, |__d| {
                     let mut __m = ::core::default::Default::default();
                     __d.merge_message(&mut __m)?;
@@ -3881,7 +3908,7 @@ pub const __STARTED_TEXT_ANY: ::buffa::type_registry::TextAnyEntry =
 #[derive(Clone, PartialEq, Default)]
 pub struct Follow {
     /// Yours to choose, not 0. Everything about this game has this number from now on. Following another
-    /// game by a number in use ends the first.
+    /// game by a number in use ends the first, once you may follow that one.
     ///
     /// Field 1: `as`
     pub r#as: u32,
@@ -6199,10 +6226,10 @@ pub struct Card {
     pub loyalty: ::buffa::alloc::string::String,
     /// Field 17: `defense`
     pub defense: ::buffa::alloc::string::String,
-    /// The rest of the card, whose id is 0: the other side or the Adventure. For something face down that
-    /// you may look at, what it really is. A split card has its right half here; it goes by the names of
-    /// both, "Fire // Ice", and has the cost and the rules of the left one. Of a flip card only the name
-    /// is known until it flips.
+    /// The rest of the card, whose id is 0: the other side or the Adventure. For something face down on
+    /// the battlefield or the stack that you may look at, what it really is; in exile the card itself is
+    /// that. A split card has its right half here; it goes by the names of both, "Fire // Ice", and has
+    /// the cost and the rules of the left one. Of a flip card only the name is known until it flips.
     ///
     /// Field 18: `other`
     pub other: ::buffa::MessageField<Self>,
@@ -10744,6 +10771,12 @@ pub struct Answer {
     ///
     /// Field 6: `times`
     pub times: u32,
+    /// The `stream` of the Update that you read the question in. After a crash the same question comes again
+    /// in another one, with other ids and maybe another order, and this answer is too late. Without `stream`
+    /// that is not noticed.
+    ///
+    /// Field 7: `stream`
+    pub stream: u32,
 }
 impl ::core::fmt::Debug for Answer {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
@@ -10754,6 +10787,7 @@ impl ::core::fmt::Debug for Answer {
             .field("until", &self.until)
             .field("always", &self.always)
             .field("times", &self.times)
+            .field("stream", &self.stream)
             .finish()
     }
 }
@@ -10812,6 +10846,9 @@ impl ::buffa::Message for Answer {
         if self.times != 0u32 {
             size += 1u64 + ::buffa::types::uint32_encoded_len(self.times) as u64;
         }
+        if self.stream != 0u32 {
+            size += 1u64 + ::buffa::types::uint32_encoded_len(self.stream) as u64;
+        }
         ::buffa::saturate_size(size)
     }
     fn write_to(&self, __cache: &mut ::buffa::SizeCache, buf: &mut impl ::buffa::EncodeSink) {
@@ -10841,6 +10878,9 @@ impl ::buffa::Message for Answer {
         }
         if self.times != 0u32 {
             ::buffa::types::put_uint32_field(6u32, self.times, buf);
+        }
+        if self.stream != 0u32 {
+            ::buffa::types::put_uint32_field(7u32, self.stream, buf);
         }
     }
     fn merge_field(
@@ -10884,6 +10924,10 @@ impl ::buffa::Message for Answer {
                 ::buffa::encoding::check_wire_type(tag, ::buffa::encoding::WireType::Varint)?;
                 self.times = ::buffa::types::decode_uint32(buf)?;
             }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(tag, ::buffa::encoding::WireType::Varint)?;
+                self.stream = ::buffa::types::decode_uint32(buf)?;
+            }
             _ => {
                 ::buffa::encoding::skip_field_depth(tag, buf, ctx.depth())?;
             }
@@ -10897,6 +10941,7 @@ impl ::buffa::Message for Answer {
         self.until = ::buffa::EnumValue::from(0);
         self.always = ::buffa::EnumValue::from(0);
         self.times = 0u32;
+        self.stream = 0u32;
     }
 }
 impl ::buffa::text::TextFormat for Answer {
@@ -10929,6 +10974,10 @@ impl ::buffa::text::TextFormat for Answer {
             enc.write_field_name("times")?;
             enc.write_u32(self.times)?;
         }
+        if self.stream != 0u32 {
+            enc.write_field_name("stream")?;
+            enc.write_u32(self.stream)?;
+        }
         for __v in &self.picks {
             enc.write_field_name("picks")?;
             enc.write_message(__v)?;
@@ -10956,6 +11005,7 @@ impl ::buffa::text::TextFormat for Answer {
                         .map(::buffa::EnumValue::from)?;
                 }
                 "times" => self.times = dec.read_u32()?,
+                "stream" => self.stream = dec.read_u32()?,
                 "picks" => dec.read_repeated_into(&mut self.picks, |__d| {
                     let mut __m = ::core::default::Default::default();
                     __d.merge_message(&mut __m)?;

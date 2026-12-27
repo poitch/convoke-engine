@@ -3,15 +3,16 @@
 //!
 //! A new table goes to the engine with the most to spare. Everything about a table or a game goes
 //! where its id says it is. Nothing is kept here that is not also with an engine or the client, so
-//! a router can be stopped and started at any time.
+//! a router can be stopped and started at any time. The one exception is where a game was started
+//! last, for a host that has to ask again.
 //!
-//! Each client has its own connection to each engine. When an engine goes down the client is not
-//! cut off: the router waits for the engine, has it show every open question again, and says so if
-//! a game did not come back.
+//! Each client has its own connection to each engine. By the first protocol, a client is not cut
+//! off when an engine goes down: the router waits for the engine, has it show every open question
+//! again, and says so if a game did not come back. For the new one see `relay`.
 use crate::desk::{lock, Out};
 use crate::door;
 use crate::ids;
-use crate::post::{admit, requests, sender};
+use crate::post::{admit, listen, requests, sender};
 use crate::relay;
 use crate::server::{CLOSED, PATIENCE};
 use crate::wire::{dial, hello, Wire};
@@ -27,7 +28,10 @@ use std::time::{Duration, Instant};
 pub const SILENT: u64 = 8;
 /// Games one thread can carry with people at them, for weighing tables against load. Measured.
 const PER_THREAD: f64 = 100.0;
+/// How long it is known which engine a game was started on.
+const STARTED: Duration = Duration::from_secs(3600);
 const AWAY: &str = "the engine this game is on went down; try again in a moment";
+pub const LOST: &str = "The game server went down and this game was lost";
 
 /// What is known of an engine.
 struct Seen {
@@ -47,6 +51,14 @@ struct Engine {
     given: AtomicUsize,
 }
 
+/// Where a request to start a game went.
+struct Given {
+    to: usize,
+    at: Instant,
+    /// It may have got there, so that a game may have begun.
+    sent: bool,
+}
+
 pub struct Router {
     engines: Vec<Engine>,
     key: Option<String>,
@@ -54,6 +66,8 @@ pub struct Router {
     wait: Duration,
     /// Held while an engine's name is compared with the others'.
     naming: Mutex<()>,
+    /// The requests to start a game, by what their hosts call them.
+    started: Mutex<HashMap<String, Given>>,
     clients: AtomicUsize,
     began: Instant,
     messages: AtomicU64,
@@ -104,11 +118,12 @@ impl Router {
         }
         r
     }
-    fn of(engines: Vec<String>, key: Option<String>, wait: Duration) -> Router {
+    /// Without following any of them yet.
+    pub fn of(engines: Vec<String>, key: Option<String>, wait: Duration) -> Router {
         let seen = || Mutex::new(Seen { name: None, up: false, silent: false, since: Instant::now(), status: Value::Null });
         let engines = engines.into_iter().map(|at| Engine { at, seen: seen(), given: AtomicUsize::new(0) }).collect();
         let messages = AtomicU64::new(crate::live::now() * 1_000_000);
-        Router { engines, key, wait, naming: Mutex::new(()), clients: AtomicUsize::new(0), began: Instant::now(), messages }
+        Router { engines, key, wait, naming: Mutex::new(()), started: Default::default(), clients: AtomicUsize::new(0), began: Instant::now(), messages }
     }
     /// Asks an engine how it is doing, every second for as long as it answers.
     fn follow(&self, i: usize) -> End {
@@ -223,9 +238,41 @@ impl Router {
     pub fn client(&self, n: isize) {
         self.clients.fetch_add(n as usize, Ordering::Relaxed);
     }
-    /// This engine was given a game.
-    pub fn gave(&self, i: usize) {
-        self.engines[i].given.fetch_add(1, Ordering::SeqCst);
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
+    }
+    pub fn is_up(&self, i: usize) -> bool {
+        lock(&self.engines[i].seen).up
+    }
+    /// The engine to start a game on. If the same was asked for before, that is where it may have begun,
+    /// and no other will do until that one is given up.
+    pub fn start(&self, token: &str) -> Place {
+        let mut all = lock(&self.started);
+        all.retain(|_, s| s.at.elapsed() < STARTED);
+        if let Some(s) = all.get(token).filter(|s| !self.has_lost(s.to)) {
+            return Place::At(s.to);
+        }
+        let place = self.choose(true, |_| true);
+        if let Place::At(i) = place {
+            self.engines[i].given.fetch_add(1, Ordering::SeqCst);
+            if !token.is_empty() {
+                all.insert(token.into(), Given { to: i, at: Instant::now(), sent: false });
+            }
+        }
+        place
+    }
+    /// This request is sent to that engine now. Whatever is heard of it, a game may begin there.
+    pub fn sent(&self, token: &str, to: usize) {
+        if !token.is_empty() {
+            lock(&self.started).insert(token.into(), Given { to, at: Instant::now(), sent: true });
+        }
+    }
+    /// No game began because of this request: the engine says so, or else it was never sent to one.
+    pub fn forget(&self, token: &str, refused: bool) {
+        let mut all = lock(&self.started);
+        if all.get(token).is_some_and(|s| refused || !s.sent) {
+            all.remove(token);
+        }
     }
     /// Whether an engine has been away for so long that its games will not come back.
     pub fn has_lost(&self, i: usize) -> bool {
@@ -241,10 +288,8 @@ impl Router {
     /// Answers clients once it has tried every engine, as it would send them away for nothing.
     pub fn listen(self: &Arc<Router>, on: TcpListener) {
         soon(|| self.engines.iter().all(|e| !e.seen.lock().unwrap().status.is_null()));
-        for socket in on.incoming().flatten() {
-            let r = self.clone();
-            std::thread::spawn(move || r.serve(socket));
-        }
+        let r = self.clone();
+        listen(on, move |socket| r.clone().serve(socket));
     }
     fn serve(self: Arc<Router>, socket: TcpStream) {
         let _ = socket.set_nodelay(true);
@@ -263,22 +308,25 @@ impl Router {
             lines: self.engines.iter().map(|_| Default::default()).collect(),
             router: self.clone(), out, users: Default::default(), games: Default::default(), waiting: Default::default(), own: Default::default(), done: Default::default(),
         });
-        for i in 0..self.engines.len() {
+        let starts = |f: Box<dyn FnOnce() + std::marker::Send>| std::thread::Builder::new().spawn(f).map_err(|e| eprintln!("[router] a client is turned away: {e}")).is_ok();
+        let holds = (0..self.engines.len()).all(|i| {
             let s = s.clone();
-            std::thread::spawn(move || s.hold(i));
-        }
+            starts(Box::new(move || s.hold(i)))
+        });
         let it = s.clone();
-        std::thread::spawn(move || {
+        let ticks = Box::new(move || {
             while !it.done.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(50));
                 it.tick();
             }
         });
-        // What a client says first is often about a game it knows.
-        soon(|| (0..s.lines.len()).all(|i| !self.engines[i].seen.lock().unwrap().up || s.lines[i].lock().unwrap().out.is_some()));
-        first.into_iter().chain(requests(from)).for_each(|r| s.handle(r));
-        // It may have said its last and still be listening.
-        soon(|| s.waiting.lock().unwrap().is_empty() && s.lines.iter().all(|l| l.lock().unwrap().asked.is_empty()));
+        if holds && starts(ticks) {
+            // What a client says first is often about a game it knows.
+            soon(|| (0..s.lines.len()).all(|i| !self.engines[i].seen.lock().unwrap().up || s.lines[i].lock().unwrap().out.is_some()));
+            first.into_iter().chain(requests(from)).for_each(|r| s.handle(r));
+            // It may have said its last and still be listening.
+            soon(|| s.waiting.lock().unwrap().is_empty() && s.lines.iter().all(|l| l.lock().unwrap().asked.is_empty()));
+        }
         s.done.store(true, Ordering::SeqCst);
         (0..s.lines.len()).for_each(|i| s.cut(i));
         self.clients.fetch_sub(1, Ordering::Relaxed);
@@ -573,7 +621,7 @@ impl Client {
         let Some(g) = self.games.lock().unwrap().remove(game) else { return };
         for u in g.users {
             let n = self.router.messages.fetch_add(1, Ordering::Relaxed);
-            let data = json!({"message": "The game server went down and this game was lost"});
+            let data = json!({"message": LOST});
             self.say(json!({"event": "callback", "user": u, "method": "GAME_OVER", "objectId": game, "messageId": n, "data": data}));
         }
     }
@@ -642,6 +690,41 @@ mod tests {
         assert_eq!(r.choose(false, |_| true), Place::At(1));
         r.engines[0].seen.lock().unwrap().status["closing"] = json!(true);
         assert!(matches!(r.choose(true, |_| true), Place::Nowhere(_)));
+    }
+
+    #[test]
+    fn a_game_that_is_asked_for_again_goes_where_it_may_have_begun() {
+        let on = |tables: u64| json!({"tables": tables, "load": 0.1, "threads": 4, "closing": false});
+        let r = router(&[("a", true, on(5)), ("b", true, on(60))]);
+        assert_eq!(r.start("one"), Place::At(0));
+        r.engines[0].seen.lock().unwrap().status["tables"] = json!(500);
+        assert_eq!((r.start("one"), r.start("two"), r.start("")), (Place::At(0), Place::At(1), Place::At(1)));
+        // Although it is away, for as long as it may come back.
+        r.engines[0].seen.lock().unwrap().up = false;
+        assert_eq!(r.start("one"), Place::At(0));
+        r.engines[0].seen.lock().unwrap().since = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+        assert_eq!(r.start("one"), Place::At(1));
+        // It was refused, so that any will do.
+        r.forget("one", true);
+        r.engines[1].seen.lock().unwrap().up = false;
+        assert_eq!(r.start("one"), Place::Unknown);
+    }
+
+    #[test]
+    fn a_game_is_only_waited_for_where_it_may_have_begun() {
+        let on = |tables: u64| json!({"tables": tables, "load": 0.1, "threads": 4, "closing": false});
+        let r = router(&[("a", true, on(5)), ("b", true, on(60))]);
+        let to = |token: &str| (r.start(token), r.start(token));
+        assert_eq!((to("one"), to("two")), ((Place::At(0), Place::At(0)), (Place::At(0), Place::At(0))));
+        r.sent("one", 0);
+        r.engines[0].seen.lock().unwrap().up = false;
+        // There is no connection to it now. One had been sent there.
+        r.forget("one", false);
+        r.forget("two", false);
+        assert_eq!((to("one"), to("two")), ((Place::At(0), Place::At(0)), (Place::At(1), Place::At(1))));
+        // The engine said no after all.
+        r.forget("one", true);
+        assert_eq!(r.start("one"), Place::At(1));
     }
 
     #[test]

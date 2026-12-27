@@ -392,9 +392,9 @@ impl<'a> Reader<'a> {
         let (mut card, notes) = self.look(c)?;
         if self.vm.is_a(c, self.c.split)? {
             let (left, right) = (self.get(c, "getLeftHalfCard")?, self.get(c, "getRightHalfCard")?);
-            let (left, right) = (self.look(&left)?.0, self.look(&right)?.0);
             // XMage has the costs of both in one, and the rules of the right half after the left's.
-            card.cost = left.cost;
+            card.cost = self.symbols(&left)?;
+            let right = self.look(&right)?.0;
             for r in right.rules.iter().rev() {
                 if let Some(i) = card.rules.iter().rposition(|x| x == r) {
                     card.rules.remove(i);

@@ -36,7 +36,7 @@ message Packet {
 
 message Reply {
   uint32 id = 1;
-  // Set if the request was refused. Nothing has happened then.
+  // Set if the request was refused. Nothing has happened then, except that with CODE_AWAY nobody knows.
   Error error = 2;
   oneof what {
     Welcome welcome = 3;
@@ -63,7 +63,7 @@ enum Code {
   CODE_NOT_ALLOWED = 2;
   // There is no such game here.
   CODE_NO_GAME = 3;
-  // The question is no longer open. A newer one is on its way or has come.
+  // The question is no longer open. A newer one, or the same with other ids, is on its way or has come.
   CODE_TOO_LATE = 4;
   // The answer does not fit the question, which is still open.
   CODE_BAD_ANSWER = 5;
@@ -73,7 +73,8 @@ enum Code {
   CODE_FULL = 7;
   // Something went wrong in the engine.
   CODE_FAILED = 8;
-  // The engine the game is on cannot be reached just now. Only a router says this; try again.
+  // The engine the game is on cannot be reached just now. Only a router says this; try again. The
+  // request may have got there before, so send a `Start` again with the same `token`.
   CODE_AWAY = 9;
 }
 
@@ -156,6 +157,10 @@ message Start {
   optional uint32 free_mulligans = 5;
   // Whoever watches sees every hand, as for a recording. Otherwise they see none.
   bool open = 6;
+  // What you call this request, in up to 100 letters that nobody else would come up with. If no answer
+  // comes, or CODE_AWAY, send it again as it is: a game that has begun because of it is not started
+  // twice. Without it, the game would be there with nobody to know its keys.
+  string token = 7;
 }
 
 message Seat {
@@ -178,7 +183,7 @@ message Started {
 // same one from several seats.
 message Follow {
   // Yours to choose, not 0. Everything about this game has this number from now on. Following another
-  // game by a number in use ends the first.
+  // game by a number in use ends the first, once you may follow that one.
   uint32 as = 1;
   string game = 2;
   // From Started.
@@ -332,10 +337,10 @@ message Card {
   string toughness = 15;
   string loyalty = 16;
   string defense = 17;
-  // The rest of the card, whose id is 0: the other side or the Adventure. For something face down that
-  // you may look at, what it really is. A split card has its right half here; it goes by the names of
-  // both, "Fire // Ice", and has the cost and the rules of the left one. Of a flip card only the name
-  // is known until it flips.
+  // The rest of the card, whose id is 0: the other side or the Adventure. For something face down on
+  // the battlefield or the stack that you may look at, what it really is; in exile the card itself is
+  // that. A split card has its right half here; it goes by the names of both, "Fire // Ice", and has
+  // the cost and the rules of the left one. Of a flip card only the name is known until it flips.
   Card other = 18;
 }
 
@@ -619,6 +624,10 @@ message Answer {
   // question comes that none of those answers fits, or somebody does something about it. If you are asked
   // about a loop of somebody else, how many rounds to let go by.
   uint32 times = 6;
+  // The `stream` of the Update that you read the question in. After a crash the same question comes again
+  // in another one, with other ids and maybe another order, and this answer is too late. Without `stream`
+  // that is not noticed.
+  uint32 stream = 7;
 }
 
 enum Until {

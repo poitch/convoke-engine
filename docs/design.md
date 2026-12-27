@@ -86,16 +86,21 @@ the same machine runs them, and each replacement has to keep them passing.
 
 - An engine knows nothing of the others. What they would have to agree on is only where
   a table is, and that is in its id.
-- The router is a relay with no memory worth keeping. Which engine is least busy it asks
-  them every second, and which games a client has it hears in passing. So there can be
-  more than one, and losing one costs a client no more than dialling again.
+- The router is a relay that keeps next to nothing. Which engine is least busy it asks
+  them every second, and which games a client has it hears in passing. Losing one costs a
+  client no more than dialling again. It remembers for an hour where it sent a request to
+  begin a game, as whoever never heard the answer asks again and must not get a second game.
 - A client has a connection of its own to each engine, so an engine sees the same as
   without a router, and what it sends is passed on without reading more of it than what
   game it is about.
-- An engine that goes down is the router's to deal with, as a client that is cut off
-  would ask for all its games again, on every engine. It asks for that engine's only.
-- An engine shows its open questions again to every connection that is new to a game,
-  the first time that asks for it. A question is never lost with the connection it was
-  sent on.
+- When an engine goes down, a client of the bridge's protocol is told nothing: the router
+  asks for the games it had there once the engine is back. A client of the engine's own
+  protocol is cut off if it follows a game there, since going on from what it has is what it
+  can do anyway. One that follows none there stays, and what it asks of that engine is
+  refused with `CODE_AWAY`.
+- By the bridge's protocol an engine shows its open questions again to every connection
+  that is new to a game, the first time that asks for it. A question is never lost with the
+  connection it was sent on.
 - `crash --routed` kills, freezes, empties and removes engines under their games, and
-  the router too, with players who are told nothing of it.
+  the router too. With `--new` its players follow their games again when they are cut off, and
+  without it they are told nothing.

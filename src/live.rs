@@ -6,7 +6,7 @@ use crate::desk::{lock, Desk, Follower};
 use crate::door::Refused;
 use crate::game::{Game, Question, Status};
 use crate::java::sym::{intern, Sym};
-use crate::json;
+use crate::json::{self, quoted};
 use crate::proto::{self, ask::Kind as Asks, event::Kind, Always, Code, Until};
 use crate::round::{Looked, Round, Trail};
 use crate::see::{Known, Moment, Reader, ALL};
@@ -72,7 +72,7 @@ pub enum Pace {
 
 pub struct Live {
     /// What its server calls this game, for messages about it.
-    pub name: String,
+    name: String,
     game: Game,
     room: Arc<Mutex<Room>>,
     send: Send,
@@ -107,12 +107,6 @@ pub struct Live {
     more: bool,
     /// Moves made so far, so that a question can have a number.
     moves: u32,
-}
-
-fn quoted(t: &str) -> String {
-    let mut out = String::new();
-    json::text(t, &mut out);
-    out
 }
 
 /// Seconds since 1970.
@@ -338,17 +332,22 @@ fn hear(vm: &mut Vm, game: &V, room: &Mutex<Room>, send: &Send, kind: Sym, a: &[
             let line = chat("", &t, if k == "INFO" { "BLACK" } else { "ORANGE" }, "GAME", turn.as_deref(), timed.then(|| clock.unwrap_or_else(now)));
             viewers.iter().for_each(|w| send(&w.user, "CHATMESSAGE", &line));
         }
+        // With where in XMage's source it was, as XMage's own server tells them.
         ("ERROR", t) => {
-            let mut t = t.map_or(String::new(), |t| t.to_string());
-            if let Some(x @ V::Obj(_)) = a.get(2) {
-                t += &format!("\n\n{}", vm.describe(&crate::vm::run::Exc::Throw(x.clone())));
-            }
-            let data = quoted(&t);
+            let data = quoted(&format!("{}{}", t.map_or(String::new(), |t| t.to_string()), cause(vm, a)));
             viewers.iter().for_each(|w| send(&w.user, "GAME_ERROR", &data));
         }
         _ => {}
     }
     Ok(())
+}
+
+/// What XMage says that an error of its own came from.
+fn cause(vm: &mut Vm, a: &[V]) -> String {
+    match a.get(2) {
+        Some(x @ V::Obj(_)) => format!("\n\n{}", vm.describe(&Exc::Throw(x.clone()))),
+        _ => String::new(),
+    }
 }
 
 /// The same for those who follow it at a desk.
@@ -365,12 +364,21 @@ fn show(vm: &mut Vm, game: &V, desk: &Mutex<Desk>, kind: Sym, a: &[V]) -> R<()> 
         ("UPDATE", _) if d.is_going() => {}
         ("UPDATE", _) => drop(d.show(vm, game, None, false, None)?),
         ("INFO" | "STATUS", Some(t)) => d.tell(Kind::KIND_LOG, &t, None),
-        ("ERROR", t) => d.tell(Kind::KIND_ERROR, &t.map_or_else(|| "Something went wrong".to_string(), |t| t.to_string()), None),
+        ("ERROR", t) => {
+            let t = t.map_or_else(|| "Something went wrong".to_string(), |t| t.to_string());
+            // Where in XMage's source is nothing for players. It was said before if the past is made again.
+            if !d.quiet {
+                eprintln!("[engine] {}: {t}{}", d.name, cause(vm, a));
+            }
+            d.tell(Kind::KIND_ERROR, &t, None)
+        }
         _ => {}
     }
     Ok(())
 }
 
+/// How a game ends that the engine cannot go on with.
+pub const BROKEN: &str = "Game stopped by an error";
 /// Why a game ends that nobody is left in to answer anything. The computers would go on for a long time.
 pub const DESERTED: &str = "Only computers were left in the game";
 /// Whether that is so. With one of them left, the game is about to end with a winner.
@@ -390,23 +398,29 @@ fn deserted(vm: &mut Vm, game: &V, seats: &[u32], people: &[u32]) -> R<bool> {
     }
     Ok(left > 1)
 }
+/// Ends a game like that. It is looked at whenever there is something new to show.
+fn unless_deserted(vm: &mut Vm, game: &V, told: &[V], seats: &[u32], people: &[u32]) -> R<()> {
+    let new = matches!(told, [V::Enum(c, i), ..] if vm.class(*c).consts[*i as usize].str() == "UPDATE");
+    if new && deserted(vm, game, seats, people)? { Err(Exc::Deserted) } else { Ok(()) }
+}
+/// All players of a game, and those of them who are no computers.
+fn sitting(game: &Game, users: &[Option<String>]) -> (Vec<u32>, Vec<u32>) {
+    let people = users.iter().zip(&game.players).filter(|u| u.0.is_some()).map(|u| *u.1).collect();
+    (game.players.clone(), people)
+}
 
 impl Live {
     /// A game that is shown at a desk, which keeps those who follow it already.
     pub fn at_desk(game: Game, users: &[Option<String>], desk: Arc<Mutex<Desk>>) -> Live {
         lock(&desk).begin(&game.players, &game.names, game.vm.secret);
-        let seats = game.players.clone();
-        let people: Vec<u32> = users.iter().zip(&seats).filter(|u| u.0.is_some()).map(|u| *u.1).collect();
+        let (seats, people) = sitting(&game, users);
         let mut l = Live::new(game, users, Arc::new(|_, _, _| {}));
         let (to, it) = (desk.clone(), l.game.game.clone());
         l.game.vm.tap = Some(Arc::new(move |vm, kind, a| {
             if let Err(e) = show(vm, &it, &to, kind, a) {
                 eprintln!("[engine] could not show {kind}: {}", vm.describe(&e));
             }
-            if matches!(a, [V::Enum(c, i), ..] if vm.class(*c).consts[*i as usize].str() == "UPDATE") && deserted(vm, &it, &seats, &people)? {
-                return Err(Exc::Deserted);
-            }
-            Ok(())
+            unless_deserted(vm, &it, a, &seats, &people)
         }));
         let n = l.game.players.len();
         (l.goals, l.manners, l.skips, l.always, l.trails) = (vec![vec![]; n], vec![Manner::default(); n], vec![None; n], vec![vec![]; n], vec![Trail::default(); n]);
@@ -426,12 +440,13 @@ impl Live {
             .collect();
         let room = Arc::new(Mutex::new(Room { viewers, ..Default::default() }));
         let (who, to, it) = (room.clone(), send.clone(), game.game.clone());
+        let (seats, people) = sitting(&game, users);
         game.vm.tap = Some(Arc::new(move |vm, kind, a| {
             // A view that cannot be made is not the game's trouble.
             if let Err(e) = hear(vm, &it, &who, &to, kind, a) {
                 eprintln!("[engine] could not tell of {kind}: {}", vm.describe(&e));
             }
-            Ok(())
+            unless_deserted(vm, &it, a, &seats, &people)
         }));
         let longest = if users.contains(&None) { LONGEST * 15 } else { LONGEST };
         Live { name: String::new(), game, room, send, longest, pace: None, late: false, asked: None, failures: 0, over: false, ended: None, desk: None, scribe: None, goals: vec![], manners: vec![], skips: vec![], always: vec![], trails: vec![], looked: None, round: None, free: (0, Instant::now()), began: None, more: false, moves: 0 }
@@ -455,6 +470,13 @@ impl Live {
     }
     fn seat(&self, user: &str) -> Option<u32> {
         self.room.lock().unwrap().viewers.iter().find(|w| w.user == user).and_then(|w| w.player)
+    }
+    /// What its server calls this game.
+    pub fn call(&mut self, name: String) {
+        if let Some(d) = &self.desk {
+            lock(d).name = name.clone();
+        }
+        self.name = name;
     }
     /// Shows nobody anything from here on, while the past is made again. `loud` is the way back.
     pub fn quiet(&mut self) {
@@ -500,9 +522,11 @@ impl Live {
     }
     /// Does something with the game that leaves no trace in it.
     fn aside<T>(&mut self, f: impl FnOnce(&mut Vm, &V) -> R<T>) -> Result<T, String> {
+        // None while a diary is played again, as who is asked next has to come out as it did.
+        let limit = self.pace.is_none().then_some(LONGEST);
         let (vm, game) = (&mut self.game.vm, self.game.game.clone());
         let mut out = None;
-        match vm.look(|vm| {
+        match vm.look_for(limit, |vm| {
             out = Some(f(vm, &game)?);
             Ok(V::Null)
         }) {
@@ -559,8 +583,7 @@ impl Live {
             self.say("", &format!("{} has joined the game", name.unwrap_or(w.user)), "ORANGE", "GAME");
         }
         self.tell("GAME_INIT", |v| v);
-        self.hurry_up();
-        let s = self.game.start();
+        let s = self.timed(Game::start);
         self.settle(s);
         self.show();
         self.game.rest();
@@ -700,8 +723,9 @@ impl Live {
         self.make(a);
     }
     fn make(&mut self, a: Answer) {
-        self.hurry_up();
-        let s = if self.pace == Some(Pace::Late) { self.game.late(a) } else { self.game.answer(a) };
+        self.late = false;
+        let late = self.pace == Some(Pace::Late);
+        let s = self.timed(|g| if late { g.late(a) } else { g.answer(a) });
         self.settle(s);
     }
     /// Says how the next move went the first time, if it is one from a diary.
@@ -713,9 +737,11 @@ impl Live {
         self.late
     }
     /// Gives the game as long as a move may take, unless it is known how that went.
-    fn hurry_up(&mut self) {
-        self.late = false;
+    fn timed(&mut self, f: impl FnOnce(&mut Game) -> Status) -> Status {
         self.game.vm.deadline = self.pace.is_none().then(|| Instant::now() + self.longest);
+        let s = f(&mut self.game);
+        self.game.vm.deadline = None;
+        s
     }
 
     /// Someone follows the game from this seat, or watches it if there is none of that number.
@@ -807,7 +833,7 @@ impl Live {
         let Some(d) = self.desk.clone() else { return };
         lock(&d).tell(Kind::KIND_NOTICE, &format!("The loop ended in round {} of {}.", r.now, r.times), self.game.players.get(r.seat).copied());
     }
-    /// The words of the open question, and how many objects the game is made of.
+    /// The open question in words, and whose it is.
     pub fn about(&self) -> String {
         format!("{:?}", self.game.status.as_ref().map(|q| (q.kind, &q.text, q.player)))
     }
@@ -832,6 +858,10 @@ impl Live {
             asked = lock(&d).asked(seat);
         }
         let (sent, open) = asked.ok_or((Code::CODE_FAILED, "the question cannot be read".to_string()))?;
+        // It was read when everything had another number, such as before a crash.
+        if x.stream != 0 && x.stream != lock(&d).stream(seat) {
+            return Err(late().into());
+        }
         let test = picks.first().filter(|p| p.text.starts_with("trip ") && std::env::var_os("TRIP").is_some());
         let (first, goal) = match test {
             Some(p) => (Some(Do::Text(Some(p.text.clone()))), None),
@@ -1237,16 +1267,15 @@ impl Live {
                         self.everyone().iter().for_each(|w| (self.send)(&w.user, "GAME_ERROR", &told));
                     }
                     if self.failures >= TRIES {
-                        return self.finish(&format!("Game stopped by an error: {}", e.lines().next().unwrap_or("")));
+                        return self.finish(&format!("{BROKEN}: {}", e.lines().next().unwrap_or("")));
                     }
-                    self.game.vm.deadline = self.pace.is_none().then(|| Instant::now() + self.longest);
-                    s = self.game.retreat();
+                    s = self.timed(Game::retreat);
                     match &s {
                         Status::Asking(q) => {
                             let q = q.clone();
                             return self.ask(&q);
                         }
-                        Status::Failed(_) | Status::Late(_) => return self.finish("Game stopped by an error"),
+                        Status::Failed(_) | Status::Late(_) => return self.finish(BROKEN),
                         Status::Over | Status::Deserted => {}
                     }
                 }

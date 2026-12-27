@@ -6,7 +6,8 @@
 const LEAST: usize = 6;
 const BITS: u32 = 15;
 
-fn num(out: &mut Vec<u8>, mut n: usize) {
+/// Writes a number in as few bytes as it needs, the way Protocol Buffers do.
+pub fn num(out: &mut Vec<u8>, mut n: usize) {
     while n > 127 {
         out.push(n as u8 | 128);
         n >>= 7;

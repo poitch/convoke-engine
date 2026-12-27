@@ -92,6 +92,15 @@ pub struct Seat {
     pub skill: Option<i32>,
 }
 
+/// Whether a player can be called this. The log marks up names in it, and is read by them.
+pub fn is_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.chars().count() <= 60 && !name.contains(['<', '>', '&'])
+}
+/// Whether there are more cards here than anybody has a use for, by what is said of each line. A deck
+/// is looked up and made card by card.
+pub fn is_too_much(counts: impl Iterator<Item = u64>) -> bool {
+    counts.enumerate().try_fold(0u64, |sum, (i, n)| Some(sum.saturating_add(n)).filter(|s| *s <= 2000 && i < 2000)).is_none()
+}
 /// A name the way XMage spells them: no accents, plain quotes.
 pub fn plain_name(name: &str) -> String {
     let mut out = String::new();
@@ -393,22 +402,24 @@ pub fn faults(prog: &Arc<Program>, kind: &str, deck: &Deck) -> Result<Vec<String
     // A deck of any kind may have any number of them.
     if !kind.contains("Freeform") {
         out.extend(sticker_faults(&deck.stickers));
-        let attractions = deck.cards.iter().filter_map(|l| printing(prog, l).filter(|&i| attraction(prog, i)).map(|i| (prog.data.cards().cards[i as usize].name.as_str(), l.count)));
-        out.extend(attraction_faults(&attractions.collect::<Vec<_>>()));
+        out.extend(attraction_faults(deck, |l| printing(prog, l).filter(|&i| attraction(prog, i)).map(|i| prog.data.cards().cards[i as usize].name.as_str())));
     }
     Ok(out)
 }
-/// An Attraction deck of a constructed deck has at least ten cards, no two with the same name.
-fn attraction_faults(attractions: &[(&str, u32)]) -> Vec<String> {
+/// An Attraction deck of a constructed deck has at least ten cards, no two with the same name. It is
+/// made of all the Attractions a deck has, wherever they are in it: `name` is what one is called.
+fn attraction_faults<'n>(deck: &Deck, name: impl Fn(&Line) -> Option<&'n str>) -> Vec<String> {
     let mut out = vec![];
     let mut names: Vec<&str> = vec![];
-    for &(name, count) in attractions {
-        if count > 1 || names.contains(&name) {
+    let mut count = 0;
+    for l in deck.cards.iter().chain(&deck.commanders) {
+        let Some(name) = name(l) else { continue };
+        if l.count > 1 || names.contains(&name) {
             out.push(format!("Attractions: only one {name}"));
         }
         names.push(name);
+        count += l.count;
     }
-    let count: u32 = attractions.iter().map(|a| a.1).sum();
     if (1..10).contains(&count) {
         out.push(format!("Attractions: at least 10, not {count}"));
     }
@@ -499,6 +510,20 @@ mod tests {
     }
 
     #[test]
+    fn a_name_can_be_read_in_the_log() {
+        assert!(["ann", "Éowyn 2", &"x".repeat(60)].iter().all(|n| is_name(n)));
+        assert!(["", "  ", "<b>x</b>", "a&b", &"x".repeat(61)].iter().all(|n| !is_name(n)));
+    }
+
+    #[test]
+    fn a_deck_has_an_end() {
+        assert!(!is_too_much([1500, 500].into_iter()) && !is_too_much([0; 2000].into_iter()));
+        for much in [&[1500, 501][..], &[u64::MAX, u64::MAX], &[0; 2001]] {
+            assert!(is_too_much(much.iter().copied()));
+        }
+    }
+
+    #[test]
     fn sticker_sheets_are_ten_that_differ() {
         let all = crate::vm::ours::sheets();
         assert_eq!(sticker_faults(&[]), [""; 0]);
@@ -510,10 +535,14 @@ mod tests {
 
     #[test]
     fn an_attraction_deck_is_ten_that_differ() {
-        assert_eq!(attraction_faults(&[]), [""; 0]);
-        let ten: Vec<_> = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"].iter().map(|n| (*n, 1)).collect();
-        assert_eq!(attraction_faults(&ten), [""; 0]);
-        assert_eq!(attraction_faults(&[("Trash Bin", 1), ("Drop Tower", 2), ("Trash Bin", 1)]), ["Attractions: only one Drop Tower", "Attractions: only one Trash Bin", "Attractions: at least 10, not 4"]);
+        let all = ["Balloon Stand", "Bumper Cars", "Concession Stand", "Costume Shop", "Drop Tower", "Ferris Wheel", "Fortune Teller", "Garbage Fire", "Hall of Mirrors", "Trash Bin"];
+        let faults = |text: &str| attraction_faults(&Deck::parse(text), |l| all.iter().copied().find(|n| *n == l.name));
+        assert_eq!(faults("99 Forest"), [""; 0]);
+        let ten = all.map(|n| format!("1 {n}\n")).concat();
+        assert_eq!(faults(&format!("{ten}90 Forest")), [""; 0]);
+        assert_eq!(faults("1 Trash Bin\n2 Drop Tower\n1 Trash Bin"), ["Attractions: only one Drop Tower", "Attractions: only one Trash Bin", "Attractions: at least 10, not 4"]);
+        // Wherever they are in it.
+        assert_eq!(faults(&format!("{ten}\nCommander\n1 Trash Bin")), ["Attractions: only one Trash Bin"]);
     }
 
     #[test]

@@ -34,6 +34,13 @@ pub fn text(s: &str, out: &mut String) {
     out.push('"');
 }
 
+/// A text as JSON has it.
+pub fn quoted(s: &str) -> String {
+    let mut out = String::new();
+    text(s, &mut out);
+    out
+}
+
 pub fn of(vm: &mut Vm, v: &V) -> R<String> {
     let mut out = String::new();
     write(vm, v, &mut out, 0)?;

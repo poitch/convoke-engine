@@ -3,7 +3,7 @@
 use crate::desk::Out;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::Arc;
@@ -14,13 +14,29 @@ const BEHIND: usize = 64 << 20;
 /// The longest request by the old protocol, which has a deck in it.
 const LONGEST: u64 = 8 << 20;
 
+/// Gives everyone who connects a thread of their own. Where there is none to be had, whoever has just
+/// come is sent away and the others stay.
+pub fn listen(on: TcpListener, serve: impl Fn(TcpStream) + Clone + Send + 'static) {
+    for socket in on.incoming() {
+        let Ok(socket) = socket else {
+            // There are too many open files, for one, which takes a moment to pass.
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        let serve = serve.clone();
+        if let Err(e) = std::thread::Builder::new().spawn(move || serve(socket)) {
+            eprintln!("[engine] a connection is turned away: {e}");
+        }
+    }
+}
+
 /// Sends what it is given to this socket, with `end` after each, and hangs up on whoever does not
 /// read it.
 pub fn sender(socket: &TcpStream, end: &'static [u8]) -> Option<Out> {
     let (tx, rx) = channel::<Arc<[u8]>>();
     let held = Arc::new(AtomicUsize::new(0));
     let (to, own, sent) = (socket.try_clone().ok()?, socket.try_clone().ok()?, held.clone());
-    std::thread::spawn(move || {
+    let send = move || {
         let mut w = BufWriter::with_capacity(1 << 16, to);
         while let Ok(b) = rx.recv() {
             let mut next = Some(b);
@@ -36,7 +52,8 @@ pub fn sender(socket: &TcpStream, end: &'static [u8]) -> Option<Out> {
                 return;
             }
         }
-    });
+    };
+    std::thread::Builder::new().spawn(send).ok()?;
     Some(Arc::new(move |b| {
         if held.fetch_add(b.len(), Ordering::Relaxed) > BEHIND {
             let _ = own.shutdown(Shutdown::Both);
@@ -85,7 +102,6 @@ pub fn requests(mut from: impl BufRead) -> impl Iterator<Item = Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
     use std::time::Instant;
 
     fn pair() -> (TcpStream, TcpStream) {
