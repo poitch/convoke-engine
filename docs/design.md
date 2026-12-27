@@ -1,0 +1,94 @@
+# Design
+
+## Run XMage's scripts, replace its engine
+
+Measured on XMage 1.4.63V2:
+
+- 32,832 card files. About 24,000 only combine shared parts; 8,700 carry code of
+  their own.
+- Writing the shared parts by hand reaches 12,648 cards after the 300 most used
+  parts, then slows down, and never reaches the 8,700.
+- 200 method names cover what 29,500 of the card files call themselves.
+- Neither the cards nor the core use much of the Java library: collections,
+  streams, optionals, strings.
+
+So the engine is a small virtual machine that runs XMage's Java source for cards,
+abilities, effects, filters and targets. The parts every game leans on are
+replaced one method at a time by native Rust. XMage's 8,000 tests are Java too, so
+the same machine runs them, and each replacement has to keep them passing.
+
+## A game is data
+
+- Everything in a game lives in one heap of plain values, split into pages.
+- A snapshot copies page pointers, not pages. A page is copied when it is next
+  written, so snapshots are cheap and games share what they have in common.
+- When a player must decide, the current step stops and the heap returns to where
+  the step began. The answer is recorded and the step runs again with it. No
+  thread waits for a player, and a game can be saved, copied or resumed at any
+  question.
+- Randomness lives in the heap, so running a step again gives the same result.
+
+## Native code answers to the Java
+
+- `vm/fast.rs` does small methods natively, only for speed. Each gives what its
+  Java gives; `CHECK=1` runs both and stops where they differ, and XMage's tests
+  are run that way before a change to them is kept.
+- `vm/ours.rs` changes lines of XMage's Java as they are read. Each change names
+  the exact text it replaces and how often it is there.
+- `natives.txt` holds a mark for every method that native code stands in for,
+  made from its Java without comments or spacing. When XMage changes one, the
+  mark differs, and a person compares the two before the version is moved.
+
+## Many games
+
+- A table is a game and an inbox. A few threads take turns on the tables that have
+  something to do, so a thousand games waiting for their players use no thread.
+- While a game waits, its objects are moved together, and the turns it could be
+  taken back to are written down as bytes. After ten seconds the whole game is, with
+  every object keeping its number, and is read back when somebody does something.
+  That takes a few milliseconds and a sleeping game about 1 MB.
+- XMage copies the whole game before nearly everything a player does, to take it back
+  if they cannot pay, and a long turn keeps hundreds of those. All but the last two are
+  written down as bytes too, some 60 KB each.
+- The most objects a game may hold is fixed, so a loop that never ends stops that
+  game and not the server.
+- Views for everyone at a table are made together and share the cards that look
+  the same to all. Anything made for a view is taken back afterwards, with ids of
+  its own, so watching a game cannot change it.
+
+## A game outlives its server
+
+- The same start and the same moves make the same game. With `--diary` a table writes
+  both down, some 100 bytes for each move, and that is all there is to save. A copy of
+  the game's memory would come back sooner, but it is full of numbers that only mean
+  something to the process that made it.
+- A move is written before it is made and before its sender hears that it was taken.
+  What has been acknowledged is there after a crash.
+- To have the game again its moves are made with nobody watching. Views are most of
+  the work of a move, so that takes about a third of the time.
+- With each move goes a checksum of where the game stood: its random numbers, the ids
+  it has given out, and what was asked of whom. One that does not match means another
+  game, which is not passed off as the old one.
+- If the thread goes down with a move, the game is made again without it, at once. If
+  the whole server does, the next one tries once in good faith. Games that were coming
+  back when that failed too are tried last and one at a time, noting each of their
+  last moves first, so that the third start knows which to leave out.
+- `crash` checks all of this from outside, with a server that is killed and players
+  that compare what they are shown before and after.
+
+## Many machines
+
+- An engine knows nothing of the others. What they would have to agree on is only where
+  a table is, and that is in its id.
+- The router is a relay with no memory worth keeping. Which engine is least busy it asks
+  them every second, and which games a client has it hears in passing. So there can be
+  more than one, and losing one costs a client no more than dialling again.
+- A client has a connection of its own to each engine, so an engine sees the same as
+  without a router, and lines are passed on without reading more than their first words.
+- An engine that goes down is the router's to deal with, as a client that is cut off
+  would ask for all its games again, on every engine. It asks for that engine's only.
+- An engine shows its open questions again to every connection that is new to a game,
+  the first time that asks for it. A question is never lost with the connection it was
+  sent on.
+- `crash --routed` kills, freezes, empties and removes engines under their games, and
+  the router too, with players who are told nothing of it.

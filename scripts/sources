@@ -1,0 +1,19 @@
+#!/bin/sh
+# Fetch the parts of XMage this engine reads, at one version, into a directory of its own.
+#   scripts/sources <directory> <tag or whole commit>
+set -e
+AT="${1:?where to}" WHICH="${2:?which version}"
+git init -q "$AT"
+cd "$AT"
+git remote add origin https://github.com/magefree/mage.git
+git config extensions.partialClone origin
+git sparse-checkout set --no-cone \
+    /LICENSE.txt \
+    /Mage/src/main/ \
+    /Mage.Common/src/main/java/mage/ \
+    /Mage.Server/src/main/ \
+    /Mage.Server.Plugins/ \
+    /Mage.Sets/src/ \
+    /Mage.Tests/src/ /Mage.Tests/piperDecks/
+git fetch -q --depth 1 --filter=blob:none origin "$WHICH"
+git checkout -q --detach FETCH_HEAD

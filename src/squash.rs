@@ -1,0 +1,110 @@
+//! Text that repeats itself, written small. What the four players of a game were last shown is mostly
+//! the same table four times over.
+//!
+//! It is a row of pairs: some bytes as they are, then so many bytes again from so far back.
+
+const LEAST: usize = 6;
+const BITS: u32 = 15;
+
+fn num(out: &mut Vec<u8>, mut n: usize) {
+    while n > 127 {
+        out.push(n as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+fn take(b: &mut &[u8]) -> usize {
+    let (mut n, mut at) = (0, 0);
+    loop {
+        let x = b[0];
+        *b = &b[1..];
+        n |= (x as usize & 127) << at;
+        at += 7;
+        if x < 128 {
+            return n;
+        }
+    }
+}
+
+pub fn squash(b: &[u8]) -> Box<[u8]> {
+    let mut out = vec![];
+    num(&mut out, b.len());
+    // Where the bytes that begin like these were last seen, and one.
+    let mut last = vec![0u32; 1 << BITS];
+    let (mut done, mut i) = (0, 0);
+    while i + 8 <= b.len() {
+        let x = u64::from_le_bytes(b[i..i + 8].try_into().unwrap()) << (64 - 8 * LEAST);
+        let was = std::mem::replace(&mut last[(x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BITS)) as usize], i as u32 + 1) as usize;
+        if was == 0 || b[was - 1..was - 1 + LEAST] != b[i..i + LEAST] {
+            // The longer nothing is found, the bigger the steps.
+            i += 1 + (i - done) / 64;
+            continue;
+        }
+        let from = was - 1;
+        let n = LEAST + b[i + LEAST..].iter().zip(&b[from + LEAST..]).take_while(|(x, y)| x == y).count();
+        num(&mut out, i - done);
+        out.extend(&b[done..i]);
+        num(&mut out, n);
+        num(&mut out, i - from);
+        i += n;
+        done = i;
+    }
+    num(&mut out, b.len() - done);
+    out.extend(&b[done..]);
+    out.into()
+}
+
+pub fn unsquash(mut b: &[u8]) -> Vec<u8> {
+    let b = &mut b;
+    let len = take(b);
+    let mut out = Vec::with_capacity(len);
+    loop {
+        let n = take(b);
+        out.extend(&b[..n]);
+        *b = &b[n..];
+        if out.len() >= len {
+            return out;
+        }
+        let (n, back) = (take(b), take(b));
+        let from = out.len() - back;
+        if back >= n {
+            out.extend_from_within(from..from + n);
+        } else {
+            // It runs into what it is itself writing.
+            (from..from + n).for_each(|i| out.push(out[i]));
+        }
+        if out.len() >= len && b.is_empty() {
+            return out;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comes_back_as_it_was() {
+        let mut rng = crate::vm::value::Heap::default();
+        let words = ["\"name\":\"Island\",", "{\"id\":", "é", "a", "", "0000000000000", "\"tapped\":false,"];
+        for size in [0, 1, 5, 6, 7, 8, 9, 13, 14, 15, 100, 5000] {
+            for many in [1, 3, words.len() as u64, 200] {
+                let mut b: Vec<u8> = vec![];
+                while b.len() < size {
+                    match words.get((rng.random() % many) as usize) {
+                        Some(w) => b.extend(w.as_bytes()),
+                        None => b.push(rng.random() as u8),
+                    }
+                    if many == 1 && size < 20 {
+                        b.push(b'x');
+                    }
+                }
+                b.truncate(size);
+                assert_eq!(unsquash(&squash(&b)), b, "{size} {many}");
+            }
+        }
+        let same = vec![7u8; 100_000];
+        assert!(squash(&same).len() < 20);
+        assert_eq!(unsquash(&squash(&same)), same);
+    }
+}

@@ -1,0 +1,38 @@
+convoke-engine runs card scripts and rules classes from XMage
+(https://github.com/magefree/mage). They are read from an XMage source tree and
+are not part of this repository. Some of its code is: `src/vm/ours.rs` quotes the
+lines of XMage that it changes, and some of `cards/` began as cards that XMage has
+switched off. XMage is distributed under the MIT License, reproduced here as that
+licence requires:
+
+    MIT License
+
+    Copyright (c) 2010 betasteward@gmail.com
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+The engine's program contains Rust packages by others, which `Cargo.toml` and `Cargo.lock`
+name. They are under the MIT License, the Apache License 2.0 or both, and one (foldhash)
+under the zlib License. buffa, for Protocol Buffers, is by Anthropic and under the Apache
+License 2.0.
+
+convoke-engine is unofficial fan software. It is not produced by, endorsed by or
+affiliated with Wizards of the Coast or the XMage project. It contains no card
+images; clients bring their own. The names and texts of cards are the property of
+Wizards of the Coast.

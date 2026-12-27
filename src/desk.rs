@@ -1,0 +1,649 @@
+//! What everyone at a game has been shown, and what each is sent to get from there to how it is now.
+//!
+//! There is an eye for every seat and one for all who only watch. Whoever follows the game looks
+//! through one of them, and all who share it are sent the same bytes. An eye has its own numbers
+//! for things and for cards, so that nothing can be learned from a number about what others see.
+use crate::ask::{self, Open, Said};
+use crate::auto::Cards;
+use crate::game::Question;
+use crate::ids::random;
+use crate::proto::{event::Kind, Ask, Event, Object, Over, State, Until, Update, Words, Zone};
+use crate::see::{self, Eyes, Known, Moment, Reader, WATCH};
+use crate::squash::{squash, unsquash};
+use crate::state;
+use crate::vm::run::{id_parse, Vm, R};
+use crate::vm::value::V;
+use buffa::Message;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+/// How much of the log somebody who comes later is sent.
+const LOG: usize = 200;
+/// How many updates back somebody who was cut off can go on from.
+const RECENT: usize = 20;
+
+/// Looks at the open question before anybody is shown it, and may have the answer.
+pub type Say<'a> = &'a mut dyn FnMut(&mut Open, &Moment, Cards, bool) -> Option<Said>;
+
+/// Somebody goes round a loop. The log says that once, and how often.
+#[derive(Default)]
+struct Going {
+    who: String,
+    /// The rounds that have not been told of.
+    rounds: u32,
+    /// What was said in this one, which is dropped if it was all said before.
+    held: Vec<Event>,
+    known: FxHashSet<String>,
+}
+/// Which loop a move was a part of, the first being 1, and in which round of it, as the diary says it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lap {
+    pub who: String,
+    pub which: u32,
+    pub round: u32,
+}
+impl Lap {
+    pub fn write(&self) -> serde_json::Value {
+        serde_json::json!([self.who, self.which, self.round])
+    }
+    pub fn read(v: &serde_json::Value) -> Option<Lap> {
+        let n = |i: usize| v[i].as_u64().and_then(|n| u32::try_from(n).ok());
+        Some(Lap { who: v[0].as_str()?.into(), which: n(1)?, round: n(2).filter(|n| *n <= crate::round::MOST)? })
+    }
+}
+/// What a line says, but for the numbers in it.
+fn gist(e: &Event) -> String {
+    e.words.iter().flat_map(|w| w.text.chars()).filter(|c| !c.is_ascii_digit()).collect()
+}
+
+/// Where a follower's packets go.
+pub type Out = Arc<dyn Fn(Arc<[u8]>) + Send + Sync>;
+pub struct Follower {
+    /// Its connection.
+    pub peer: u64,
+    /// What it calls this game.
+    pub game: u32,
+    pub out: Out,
+}
+
+#[derive(Default)]
+struct Eye {
+    followers: Vec<Follower>,
+    /// 0 until something is sent, and again once nobody has kept up with it.
+    stream: u32,
+    n: u32,
+    /// What things are called here, and the last number given out.
+    numbers: FxHashMap<u32, u32>,
+    last: u32,
+    /// The same for the ways a card reads.
+    cards: FxHashMap<u32, u32>,
+    last_card: u32,
+    /// What they have, without the cards.
+    now: State,
+    /// Not told yet.
+    news: Vec<Event>,
+    asked: Option<Ask>,
+    /// The same question in the game's terms. It can be read again.
+    open: Option<Open>,
+    over: bool,
+    /// Until when they pass, as they have been told.
+    passing: Until,
+    recent: VecDeque<(u32, Arc<[u8]>)>,
+    /// What a client makes of all that. Only when checking.
+    mirror: Option<State>,
+}
+
+#[derive(Default)]
+pub struct Desk {
+    /// The players in the order they sit, and their names.
+    seats: Vec<u32>,
+    names: Vec<String>,
+    /// Whoever watches sees every hand.
+    open: bool,
+    /// What the game's ids are hidden with.
+    secret: u64,
+    /// Nobody is shown anything, because the past is being made again.
+    pub quiet: bool,
+    /// When this happened, if that was not just now.
+    pub clock: Option<u64>,
+    known: Known,
+    log: VecDeque<Event>,
+    /// Where each thing is and when it came there, counted.
+    came: FxHashMap<u32, (i32, u32)>,
+    last: u32,
+    eyes: Vec<Eye>,
+    /// Until when each seat passes.
+    pub passing: Vec<Until>,
+    going: Option<Going>,
+    /// How many loops there have been.
+    loops: u32,
+    over: Option<Over>,
+    /// Most of this as bytes, while the game sleeps.
+    small: Option<Box<[u8]>>,
+    checking: bool,
+}
+
+/// Time spent on reading questions, on reading the game, and on what to send, and how often. For the
+/// benchmark, in nanoseconds.
+static SPENT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The same in milliseconds.
+pub fn spent() -> [u64; 4] {
+    let n = |i: usize| SPENT[i].load(Ordering::Relaxed);
+    [n(0) / 1_000_000, n(1) / 1_000_000, n(2) / 1_000_000, n(3)]
+}
+fn spend(on: usize, since: &mut std::time::Instant) {
+    let now = std::time::Instant::now();
+    SPENT[on].fetch_add((now - *since).as_nanos() as u64, Ordering::Relaxed);
+    *since = now;
+}
+
+pub fn lock(d: &Mutex<Desk>) -> MutexGuard<'_, Desk> {
+    d.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn varint(out: &mut Vec<u8>, mut n: usize) {
+    while n > 127 {
+        out.push(n as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+/// A packet with its length in front.
+pub fn framed(body: &[u8]) -> Arc<[u8]> {
+    [&(body.len() as u32).to_be_bytes()[..], body].concat().into()
+}
+/// The packet for an update that is written already, but for what the follower calls the game.
+fn packet(game: u32, update: &[u8]) -> Arc<[u8]> {
+    let mut head = vec![8];
+    varint(&mut head, game as usize);
+    let mut body = Vec::with_capacity(update.len() + 16);
+    body.push(18);
+    varint(&mut body, head.len() + update.len());
+    body.extend(head);
+    body.extend(update);
+    framed(&body)
+}
+
+/// Splits a line of XMage's log into its words and what they name. `id` reads the game's ids.
+fn words(t: &str, id: impl Fn(&str) -> Option<u32>, player: impl Fn(&str) -> u32) -> Vec<Words> {
+    let mut out: Vec<Words> = vec![];
+    let mut add = |text: String, object: u32| match out.last_mut() {
+        _ if text.is_empty() => {}
+        Some(w) if w.object == 0 && object == 0 => w.text += &text,
+        _ => out.push(Words { text, object, ..Default::default() }),
+    };
+    let mut rest = t;
+    while let Some(i) = rest.find("<font") {
+        add(see::unmarked(&rest[..i]), 0);
+        let (Some(a), Some(b)) = (rest[i..].find('>'), rest[i..].find("</font>")) else { break };
+        let (tag, name) = (&rest[i..i + a], see::unmarked(&rest[i + a + 1..(i + b).max(i + a + 1)]));
+        let object = tag.split_once("object_id='").and_then(|x| id(x.1.get(..36)?));
+        let object = object.unwrap_or_else(|| player(&name));
+        rest = &rest[i + b + 7..];
+        if see::short_id(rest) {
+            rest = &rest[6..];
+        }
+        add(name, object);
+    }
+    add(see::unmarked(rest), 0);
+    out
+}
+
+impl Desk {
+    pub fn new(open: bool) -> Desk {
+        Desk { open, checking: std::env::var_os("CHECK").is_some(), ..Default::default() }
+    }
+    /// Begins the game, or begins it again. Whoever follows it goes on following.
+    pub fn begin(&mut self, seats: &[u32], names: &[String], secret: u64) {
+        let mut eyes: Vec<Eye> = std::mem::take(&mut self.eyes).into_iter().map(|e| Eye { followers: e.followers, ..Default::default() }).collect();
+        eyes.resize_with(seats.len() + 1, Eye::default);
+        *self = Desk { seats: seats.into(), names: names.into(), passing: vec![Until::default(); seats.len()], eyes, open: self.open, secret, checking: self.checking, ..Default::default() };
+    }
+    /// Whether there is a game to be followed here yet.
+    pub fn has_begun(&self) -> bool {
+        !self.seats.is_empty()
+    }
+    fn bit(&self, eye: usize) -> Eyes {
+        if eye < self.seats.len() { 1 << eye } else { WATCH }
+    }
+    /// The eye for those who watch is the one after the last seat's.
+    pub fn follow(&mut self, eye: usize, f: Follower, stream: u32, n: u32) -> bool {
+        self.wake();
+        if self.eyes.len() <= eye {
+            self.eyes.resize_with(eye + 1, Eye::default);
+        }
+        let e = &mut self.eyes[eye];
+        let current = e.stream != 0;
+        if current && stream == e.stream && n <= e.n && (n == e.n || e.recent.front().is_some_and(|r| r.0 <= n + 1)) {
+            e.recent.iter().filter(|r| r.0 > n).for_each(|r| (f.out)(packet(f.game, &r.1)));
+        } else if current {
+            // Cards that nothing has now will get a new number if they come back.
+            let used: FxHashSet<u32> = e.now.objects.iter().filter_map(|o| o.card).collect();
+            e.cards.retain(|_, n| used.contains(n));
+            let mut state = e.now.clone();
+            state.whole = true;
+            state.cards = e.cards.iter().filter_map(|(look, n)| self.known.look(*look).map(|c| crate::proto::Card { id: *n, ..c })).collect();
+            state.cards.sort_by_key(|c| c.id);
+            let u = Update {
+                stream: e.stream, n: e.n, state: state.into(), events: self.log.iter().map(|x| numbered(x, &e.numbers)).collect(),
+                ask: e.asked.clone().map_or(Default::default(), Into::into),
+                over: self.over.as_ref().filter(|_| e.over).map_or(Default::default(), |o| over(o, &e.numbers).into()),
+                passing: (e.passing != Until::UNTIL_UNSPECIFIED).then(|| e.passing.into()), ..Default::default()
+            };
+            (f.out)(packet(f.game, &u.encode_to_vec()));
+        }
+        e.followers.push(f);
+        // If not, there is something to be read first.
+        current
+    }
+    pub fn unfollow(&mut self, peer: u64, game: u32) {
+        self.eyes.iter_mut().for_each(|e| e.followers.retain(|f| (f.peer, f.game) != (peer, game)));
+    }
+    pub fn followers(&self) -> usize {
+        self.eyes.iter().map(|e| e.followers.len()).sum()
+    }
+
+    /// Keeps count of the turns. Has to come at least once in each.
+    pub fn tick(&mut self, vm: &mut Vm, game: &V) -> R<()> {
+        let state = vm.call_str(game, "getState", &[])?;
+        let (n, who) = (vm.call_str(&state, "getTurnNum", &[])?, vm.call_str(&state, "getActivePlayerId", &[])?);
+        if let V::Id(who) = who {
+            self.known.rounds.turn(vm.int(&n)?.max(0) as u32, who);
+        }
+        Ok(())
+    }
+    /// What an id in a text is on the table: a half of a card is the card.
+    fn id(&self, s: &str) -> Option<u32> {
+        id_parse(s, self.secret).map(|id| self.known.mains.get(&id).copied().unwrap_or(id))
+    }
+    /// Something to be told with the next update: to everyone, or to one seat.
+    pub fn tell(&mut self, kind: Kind, text: &str, to: Option<u32>) {
+        self.wake();
+        let player = |n: &str| self.names.iter().position(|x| x == n).and_then(|i| self.seats.get(i)).copied().unwrap_or(0);
+        let e = Event { kind: kind.into(), words: words(text, |s| self.id(s), player), at: self.clock.unwrap_or_else(crate::live::now) as u32, turn: self.known.rounds.number, ..Default::default() };
+        if e.words.is_empty() {
+            return;
+        }
+        match &mut self.going {
+            Some(g) if kind == Kind::KIND_LOG && to.is_none() => g.held.push(e),
+            _ => self.put(e, to),
+        }
+    }
+    /// A round of a loop begins, which `who` goes round.
+    pub fn round(&mut self, who: &str) {
+        self.wake();
+        let g = self.going.get_or_insert_with(|| {
+            self.loops += 1;
+            Going { who: who.into(), known: self.log.iter().map(gist).collect(), ..Default::default() }
+        });
+        g.rounds += 1;
+        let new: Vec<Event> = std::mem::take(&mut g.held).into_iter().filter(|e| g.known.insert(gist(e))).collect();
+        new.into_iter().for_each(|e| self.put(e, None));
+    }
+    pub fn is_going(&self) -> bool {
+        self.going.is_some()
+    }
+    /// The loop that is on, for the diary.
+    pub fn lap(&self) -> Option<Lap> {
+        self.going.as_ref().map(|g| Lap { who: g.who.clone(), which: self.loops, round: g.rounds })
+    }
+    /// A move of the diary is made again, and this is the loop it was in. So the log comes out as short
+    /// as it was.
+    pub fn at_lap(&mut self, l: Option<&Lap>) {
+        if self.going.is_some() && l.is_none_or(|l| l.which != self.loops) {
+            self.wake();
+            self.told();
+        }
+        let Some(l) = l else { return };
+        if self.going.is_none() {
+            self.loops = l.which.saturating_sub(1);
+        }
+        while self.going.as_ref().map_or(0, |g| g.rounds) < l.round {
+            self.round(&l.who);
+        }
+    }
+    /// Tells what there is to tell of a loop before anything else is shown.
+    fn told(&mut self) {
+        let Some(mut g) = self.going.take() else { return };
+        let at = g.held.last().or(self.log.back()).map_or(0, |e| e.at);
+        // The round that is on is told in full.
+        let n = g.rounds - 1;
+        if n > 0 {
+            let who = self.names.iter().position(|x| *x == g.who).and_then(|i| self.seats.get(i)).copied().unwrap_or(0);
+            let word = |text: String, object| Words { text, object, ..Default::default() };
+            let words = vec![word(g.who.clone(), who), word(format!(" does that {n} more time{}", if n == 1 { "" } else { "s" }), 0)];
+            self.put(Event { kind: Kind::KIND_LOG.into(), words, at, turn: self.known.rounds.number, ..Default::default() }, None);
+        }
+        std::mem::take(&mut g.held).into_iter().for_each(|e| self.put(e, None));
+    }
+    fn put(&mut self, e: Event, to: Option<u32>) {
+        for (i, eye) in self.eyes.iter_mut().enumerate() {
+            if eye.stream != 0 && to.is_none_or(|p| self.seats.get(i) == Some(&p)) {
+                eye.news.push(e.clone());
+            }
+        }
+        if to.is_none() {
+            self.log.push_back(e);
+            if self.log.len() > LOG {
+                self.log.pop_front();
+            }
+        }
+    }
+    /// The game has ended.
+    pub fn end(&mut self, winners: Vec<u32>, text: &str) {
+        self.over = Some(Over { winners, text: text.into(), ..Default::default() });
+    }
+    /// The game is gone, without there being anything more to see of it.
+    pub fn gone(&mut self, why: &str) {
+        self.wake();
+        if self.over.is_none() {
+            self.end(vec![], why);
+        }
+        for i in 0..self.eyes.len() {
+            let (e, o) = (&mut self.eyes[i], self.over.as_ref().unwrap());
+            if e.over || e.followers.is_empty() {
+                continue;
+            }
+            if e.stream == 0 {
+                e.stream = random() as u32 | 1;
+            }
+            e.over = true;
+            let u = Update { no_ask: e.asked.take().is_some(), over: over(o, &e.numbers).into(), ..Default::default() };
+            e.send(u);
+        }
+    }
+    /// What somebody has who looks from here, with all the cards, and what things are called there.
+    pub fn seen(&self, eye: usize) -> (State, FxHashMap<u32, u32>) {
+        let e = &self.eyes[eye];
+        let mut s = e.now.clone();
+        s.cards = e.cards.iter().filter_map(|(look, n)| self.known.look(*look).map(|c| crate::proto::Card { id: *n, ..c })).collect();
+        (s, e.numbers.clone())
+    }
+    /// The open question as this seat has it, and in the game's terms.
+    pub fn asked(&self, seat: usize) -> Option<(Ask, Open)> {
+        let e = self.eyes.get(seat)?;
+        Some((e.asked.clone()?, e.open.clone()?))
+    }
+
+    /// Has the open question sent again, although it is the same.
+    pub fn ask_again(&mut self, seat: usize) {
+        if let Some(e) = self.eyes.get_mut(seat) {
+            e.asked = None;
+        }
+    }
+
+    /// Shows everyone who follows it how the game is now. `q` is the open question, with whoever has
+    /// to answer it and its number. One that cannot be read is put as yes or no, if it is `odd`. If `say`
+    /// has an answer to it, that is all that comes of this: nobody is shown anything.
+    pub fn show(&mut self, vm: &mut Vm, game: &V, q: Option<(&Question, u32, u32)>, odd: bool, say: Option<Say>) -> R<Option<Said>> {
+        self.wake();
+        self.tick(vm, game)?;
+        let mut need = 0;
+        for i in 0..self.eyes.len() {
+            if !self.eyes[i].followers.is_empty() {
+                need |= self.bit(i);
+            } else if self.eyes[i].stream != 0 {
+                self.eyes[i] = Eye::default();
+            }
+        }
+        if need == 0 || self.quiet {
+            return Ok(None);
+        }
+        let mut at = std::time::Instant::now();
+        let to = q.and_then(|q| self.seats.iter().position(|p| *p == q.1));
+        let asked = to.map_or(0, |i| 1 << i);
+        let (moment, mut open, shown) = {
+            let mut r = Reader::new(vm, game, &mut self.known, &self.seats, self.open, need)?;
+            let (mut open, mut extra) = (None, vec![]);
+            // The game can go on without a question that cannot be read, but its player cannot.
+            if let Some((q, ..)) = q.filter(|_| say.is_some() || asked & need != 0 || self.open && need & WATCH != 0) {
+                let (o, x) = if odd { (ask::odd(q), vec![]) } else { ask::read(&mut r, q)? };
+                (open, extra) = (Some(o), x);
+            }
+            spend(0, &mut at);
+            let moment = r.read(&extra, asked, q.map_or(0, |q| q.1))?;
+            if let Some(o) = &mut open {
+                ask::name_unseen(&mut r, o, |id| moment.sees(asked, id))?;
+            }
+            (moment, open, !extra.is_empty())
+        };
+        if let (Some(o), Some(say), false) = (&mut open, say, odd) {
+            if let Some(said) = say(o, &moment, &|n| self.known.look(n), shown) {
+                return Ok(Some(said));
+            }
+        }
+        self.told();
+        spend(1, &mut at);
+        let mut moment = moment;
+        self.order(&mut moment);
+        for i in 0..self.eyes.len() {
+            let bit = self.bit(i);
+            if need & bit != 0 {
+                let open = open.as_ref().filter(|_| Some(i) == to).map(|o| (o, q.unwrap().2));
+                self.look(i, bit, &moment, open);
+            }
+        }
+        spend(2, &mut at);
+        SPENT[3].fetch_add(1, Ordering::Relaxed);
+        Ok(None)
+    }
+    /// Notes what is new where it is. What went away and came back since the last look is behind
+    /// the others, although it is where it was.
+    fn order(&mut self, m: &mut Moment) {
+        let was = std::mem::take(&mut self.came);
+        let mut before: FxHashMap<(i32, u32), u32> = Default::default();
+        for s in &mut m.objects {
+            let zone = s.object.zone.map_or(0, |z| z.to_i32());
+            let pile = if s.object.zone == Some(Zone::ZONE_GRAVEYARD.into()) { s.object.owner } else { None };
+            let ahead = before.entry((zone, pile.unwrap_or(0))).or_default();
+            let ordered = pile.is_some() || s.object.zone == Some(Zone::ZONE_STACK.into());
+            let at = match was.get(&s.object.id) {
+                Some(at) if at.0 == zone && !(ordered && at.1 < *ahead) => *at,
+                _ => {
+                    self.last += 1;
+                    (zone, self.last)
+                }
+            };
+            *ahead = at.1;
+            self.came.insert(s.object.id, at);
+            s.object.order = Some(at.1);
+        }
+    }
+    /// Sends one eye what is new to it.
+    fn look(&mut self, i: usize, bit: Eyes, m: &Moment, open: Option<(&Open, u32)>) {
+        let e = &mut self.eyes[i];
+        let fresh = e.stream == 0;
+        if fresh {
+            *e = Eye { followers: std::mem::take(&mut e.followers), stream: random() as u32 | 1, ..Default::default() };
+            for p in &self.seats {
+                e.last += 1;
+                e.numbers.insert(*p, e.last);
+            }
+        }
+        let mut cards = vec![];
+        let mut there: FxHashSet<u32> = self.seats.iter().copied().collect();
+        let mut objects = vec![];
+        for s in m.objects.iter().filter(|s| s.to & bit != 0) {
+            let mut o: Object = s.object.clone();
+            if s.known & bit != 0 && s.card != 0 {
+                o.card = Some(s.card);
+            }
+            if let Some(look) = o.card.filter(|c| *c != 0) {
+                o.card = Some(*e.cards.entry(look).or_insert_with(|| {
+                    e.last_card += 1;
+                    cards.extend(self.known.look(look).map(|c| crate::proto::Card { id: e.last_card, ..c }));
+                    e.last_card
+                }));
+            }
+            e.numbers.entry(o.id).or_insert_with(|| {
+                e.last += 1;
+                e.last
+            });
+            there.insert(o.id);
+            objects.push(o);
+        }
+        e.numbers.retain(|id, _| there.contains(id));
+        let piles: Vec<_> = m.piles.iter().filter(|p| p.0 & bit != 0).map(|p| p.1.clone()).collect();
+        let mut new = State { whole: true, players: m.players.clone(), objects, turn: m.turn.clone().into(), ..Default::default() };
+        if !piles.is_empty() {
+            new.piles = crate::proto::Piles { all: piles, ..Default::default() }.into();
+        }
+        let numbers = &e.numbers;
+        let mut number = |id: u32| numbers.get(&id).copied().unwrap_or(0);
+        state::renumber(&mut new, &mut number);
+        state::trim(&mut new);
+        let mut u = Update::default();
+        if fresh {
+            u.state = State { cards, ..new.clone() }.into();
+            u.events = self.log.iter().map(|x| numbered(x, numbers)).collect();
+        } else {
+            let mut d = state::since(&e.now, &new);
+            if !cards.is_empty() {
+                d.get_or_insert_default().cards = cards;
+            }
+            u.state = d.map_or(Default::default(), Into::into);
+            u.events = e.news.iter().map(|x| numbered(x, numbers)).collect();
+        }
+        e.news.clear();
+        let ask = open.map(|(o, q)| {
+            let mut a = Ask { q, ..o.ask.clone() };
+            state::renumber_ask(&mut a, &mut number);
+            a
+        });
+        if ask != e.asked {
+            match &ask {
+                Some(a) => u.ask = a.clone().into(),
+                None => u.no_ask = true,
+            }
+        }
+        if let Some(o) = self.over.as_ref().filter(|_| !e.over) {
+            u.over = over(o, numbers).into();
+            e.over = true;
+        }
+        let passing = self.passing.get(i).copied().unwrap_or_default();
+        if passing != e.passing {
+            u.passing = Some(passing.into());
+            e.passing = passing;
+        }
+        (e.asked, e.open, e.now) = (ask, open.map(|o| o.0.clone()), new);
+        if u.state.is_set() || !u.events.is_empty() || u.ask.is_set() || u.no_ask || u.over.is_set() || u.passing.is_some() {
+            if self.checking && fresh {
+                e.mirror = Some(State::default());
+            }
+            e.send(u);
+        }
+    }
+
+    /// Writes itself down small, until something is wanted of it again.
+    pub fn sleep(&mut self) {
+        if self.small.is_some() || self.seats.is_empty() {
+            return;
+        }
+        let mut all = vec![];
+        let mut put = |b: &[u8]| {
+            all.extend((b.len() as u32).to_le_bytes());
+            all.extend(b);
+        };
+        let list = |x: &mut dyn Iterator<Item = u32>| x.flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
+        put(&Update { events: std::mem::take(&mut self.log).into(), ..Default::default() }.encode_to_vec());
+        put(&list(&mut std::mem::take(&mut self.came).into_iter().flat_map(|(a, b)| [a, b.0 as u32, b.1])));
+        for e in self.eyes.iter_mut().filter(|e| e.stream != 0) {
+            put(&list(&mut std::mem::take(&mut e.numbers).into_iter().chain(std::iter::once((0, 0))).chain(std::mem::take(&mut e.cards)).flat_map(|(a, b)| [a, b])));
+            put(&std::mem::take(&mut e.now).encode_to_vec());
+            (e.open, e.recent) = Default::default();
+        }
+        self.known.sleep().iter().for_each(|l| put(l));
+        self.small = Some(squash(&all));
+    }
+    fn wake(&mut self) {
+        let Some(z) = self.small.take() else { return };
+        let all = unsquash(&z);
+        let mut b = &all[..];
+        let mut next = || {
+            let (n, rest) = b.split_first_chunk::<4>()?;
+            let (x, rest) = rest.split_at(u32::from_le_bytes(*n) as usize);
+            b = rest;
+            Some(x)
+        };
+        let list = |x: &[u8]| x.chunks_exact(4).map(|n| u32::from_le_bytes(n.try_into().unwrap())).collect::<Vec<_>>();
+        self.log = Update::decode_from_slice(next().unwrap()).unwrap_or_default().events.into();
+        self.came = list(next().unwrap()).chunks_exact(3).map(|x| (x[0], (x[1] as i32, x[2]))).collect();
+        for e in self.eyes.iter_mut().filter(|e| e.stream != 0) {
+            let pairs: Vec<(u32, u32)> = list(next().unwrap()).chunks_exact(2).map(|x| (x[0], x[1])).collect();
+            let mut parts = pairs.split(|p| p.0 == 0);
+            let mut part = || parts.next().unwrap_or(&[]).iter().copied().collect();
+            (e.numbers, e.cards) = (part(), part());
+            e.now = State::decode_from_slice(next().unwrap()).unwrap_or_default();
+        }
+        self.known.wake(std::iter::from_fn(next));
+    }
+}
+
+impl Eye {
+    fn send(&mut self, mut u: Update) {
+        self.n += 1;
+        (u.stream, u.n) = (self.stream, self.n);
+        let b: Arc<[u8]> = u.encode_to_vec().into();
+        self.followers.iter().for_each(|f| (f.out)(packet(f.game, &b)));
+        if let Some(own) = &mut self.mirror {
+            let read = Update::decode_from_slice(&b).expect("an update that reads back");
+            assert!(read == u, "an update reads back as another");
+            if u.state.is_set() {
+                state::apply(own, &read.state);
+            }
+            let has: FxHashSet<u32> = own.cards.iter().map(|c| c.id).chain([0]).collect();
+            assert!(own.objects.iter().all(|o| has.contains(&o.card.unwrap_or(0))), "an object has a card that was not sent");
+            let own = State { cards: vec![], ..own.clone() };
+            if own != self.now {
+                let (a, b) = (format!("{own:#?}"), format!("{:#?}", self.now));
+                let differ: Vec<String> = a.lines().zip(b.lines()).filter(|x| x.0 != x.1).take(12).map(|x| format!("{} | {}", x.0.trim(), x.1.trim())).collect();
+                panic!("a client has another state: {differ:#?} after {:?}", read.state);
+            }
+        }
+        if self.recent.len() == RECENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((self.n, b));
+    }
+}
+
+fn numbered(e: &Event, numbers: &FxHashMap<u32, u32>) -> Event {
+    let mut e = e.clone();
+    e.words.iter_mut().for_each(|w| w.object = numbers.get(&w.object).copied().unwrap_or(0));
+    e
+}
+fn over(o: &Over, numbers: &FxHashMap<u32, u32>) -> Over {
+    Over { winners: o.winners.iter().filter_map(|w| numbers.get(w).copied()).collect(), ..o.clone() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{packet::What, Packet};
+    use crate::vm::run::id_text;
+
+    #[test]
+    fn a_line_says_what_its_words_name() {
+        // Games that are played with others hide their ids, and those that are checked do not.
+        for secret in [0, 1 << 60 | 1] {
+            let (id, read) = (id_text(77, secret), |s: &str| id_parse(s, secret));
+            let t = format!("<font color='#20B2AA'>ann</font> casts <font color='Red' object_id='{id}'>Sol &amp; Ring</font> [a1b] from hand");
+            let w = words(&t, read, |n| if n == "ann" { 5 } else { 0 });
+            let w: Vec<(&str, u32)> = w.iter().map(|w| (w.text.as_str(), w.object)).collect();
+            assert_eq!(w, [("ann", 5), (" casts ", 0), ("Sol & Ring", 77), (" from hand", 0)]);
+            assert_eq!(words("TURN 1 for <b>ann</b>", read, |_| 0).len(), 1);
+            assert!(words("", read, |_| 0).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_packet_is_what_the_schema_says() {
+        let u = Update { stream: 3, n: 300, no_ask: true, ..Default::default() };
+        let p = packet(70_000, &u.encode_to_vec());
+        assert_eq!(u32::from_be_bytes(p[..4].try_into().unwrap()) as usize, p.len() - 4);
+        let Some(What::Update(read)) = Packet::decode_from_slice(&p[4..]).unwrap().what else { panic!("not an update") };
+        assert_eq!(*read, Update { game: 70_000, ..u });
+    }
+}

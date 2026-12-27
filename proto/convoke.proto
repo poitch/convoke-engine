@@ -1,0 +1,644 @@
+// What the rules server and whoever plays on it say to each other.
+//
+// A client connects over TCP and sends the four bytes "CVK2". After that both sides send messages,
+// each with its length in front as four bytes, the highest first. The client sends Requests, the
+// server sends Packets. Every Request gets one Reply; Updates come on their own.
+//
+// docs/protocol-2.md has the reasons. In this file, "you" are the client.
+syntax = "proto3";
+
+package convoke;
+
+message Request {
+  // Yours to choose, from 1. The Reply has the same.
+  uint32 id = 1;
+  oneof what {
+    Hello hello = 2;
+    GetStatus status = 3;
+    Check check = 4;
+    Start start = 5;
+    Follow follow = 6;
+    Unfollow unfollow = 7;
+    Answer answer = 8;
+    Concede concede = 9;
+    Stop stop = 10;
+    Settings settings = 11;
+    Attend attend = 12;
+  }
+}
+
+message Packet {
+  oneof what {
+    Reply reply = 1;
+    Update update = 2;
+  }
+}
+
+message Reply {
+  uint32 id = 1;
+  // Set if the request was refused. Nothing has happened then.
+  Error error = 2;
+  oneof what {
+    Welcome welcome = 3;
+    Status status = 4;
+    Checked checked = 5;
+    Started started = 6;
+  }
+}
+
+message Error {
+  Code code = 1;
+  // For a person to read.
+  string text = 2;
+  // After an answer to WORD that is not one of them: some that are, the most like it first. So half
+  // a word can be sent to see what there is.
+  repeated string words = 3;
+}
+
+enum Code {
+  CODE_UNSPECIFIED = 0;
+  // The request makes no sense, whatever the state of things.
+  CODE_BAD_REQUEST = 1;
+  // This needs a key, or another one.
+  CODE_NOT_ALLOWED = 2;
+  // There is no such game here.
+  CODE_NO_GAME = 3;
+  // The question is no longer open. A newer one is on its way or has come.
+  CODE_TOO_LATE = 4;
+  // The answer does not fit the question, which is still open.
+  CODE_BAD_ANSWER = 5;
+  // A deck cannot be played. Check says why.
+  CODE_BAD_DECK = 6;
+  // The server takes no more games just now.
+  CODE_FULL = 7;
+  // Something went wrong in the engine.
+  CODE_FAILED = 8;
+  // The engine the game is on cannot be reached just now. Only a router says this; try again.
+  CODE_AWAY = 9;
+}
+
+// --- Talking to the server ---
+
+// The first request.
+message Hello {
+  // The newest version of this protocol you know.
+  uint32 version = 1;
+  // The server's own key, for an application that looks after its players itself. With it you may
+  // start games and take any seat. Without it all you can do is follow a game you have a key for,
+  // if the server allows that.
+  string key = 2;
+  // What you are, for the server's log.
+  string client = 3;
+}
+
+message Welcome {
+  uint32 version = 1;
+  // The engine's name, where there are several. Empty from a router, which speaks for all of them.
+  string engine = 2;
+  // The version of XMage the cards are from, as its source is marked in Git.
+  string cards = 3;
+  // You may start games.
+  bool host = 4;
+}
+
+message GetStatus {}
+
+message Status {
+  uint32 games = 1;
+  uint32 seconds_up = 2;
+  uint32 memory_mb = 3;
+  // No new games are taken, because the engine is to be stopped.
+  bool draining = 4;
+}
+
+// Whether a deck can be played.
+message Check {
+  Deck deck = 1;
+  // As in Start.
+  string deck_type = 2;
+}
+
+message Checked {
+  // Cards the engine does not have.
+  repeated Line unknown = 1;
+  // What else is wrong with it.
+  repeated string faults = 2;
+}
+
+message Deck {
+  repeated Line commanders = 1;
+  repeated Line cards = 2;
+  // The names of the sticker sheets that are with it, such as "Trendy Circus Pirate": ten or more,
+  // all different. Without any, a player draws from all there are if somebody has a use for them.
+  repeated string stickers = 3;
+}
+
+message Line {
+  uint32 count = 1;
+  // As Scryfall and Gatherer write it; the front is enough.
+  string name = 2;
+  // The printing, if it matters: Scryfall's set code and collector number.
+  string set = 3;
+  string number = 4;
+}
+
+// Starts a game. Everyone's decks are in it, and it begins as soon as it is dealt.
+message Start {
+  // For the server's log.
+  string name = 1;
+  // In the order they sit, which is the order of their turns. Who begins is up to chance.
+  repeated Seat seats = 2;
+  // One of XMage's kinds of game. Commander if empty.
+  string game_type = 3;
+  // What decks are checked against. Commander if empty.
+  string deck_type = 4;
+  // How many mulligans cost nothing. As in the rules if not set.
+  optional uint32 free_mulligans = 5;
+  // Whoever watches sees every hand, as for a recording. Otherwise they see none.
+  bool open = 6;
+}
+
+message Seat {
+  string name = 1;
+  Deck deck = 2;
+  // The computer plays this seat, and looks this many steps ahead (1 to 10). A person plays it if 0.
+  uint32 computer = 3;
+}
+
+message Started {
+  // The game's id. It has the engine's name in it, where there are several.
+  string game = 1;
+  // One for each seat, in order. Whoever has it sees what that player sees and plays for them.
+  repeated string keys = 2;
+  // To watch.
+  string watch_key = 3;
+}
+
+// Sends you Updates for one game, beginning with all of its state. You can follow several, and the
+// same one from several seats.
+message Follow {
+  // Yours to choose, not 0. Everything about this game has this number from now on. Following another
+  // game by a number in use ends the first.
+  uint32 as = 1;
+  string game = 2;
+  // From Started.
+  string key = 3;
+  // With the server's own key, a seat from 1, or 0 to watch.
+  optional uint32 seat = 4;
+  // What you still have, if you were cut off: the last Update's `stream` and `n`. If the server can
+  // go on from there it does, and otherwise begins again with all of the state.
+  uint32 stream = 5;
+  uint32 n = 6;
+}
+
+message Unfollow {
+  uint32 game = 1;
+}
+
+// Gives the game up for the seat you follow it from. Always possible.
+message Concede {
+  uint32 game = 1;
+}
+
+// Ends a game without a winner. Only with the server's own key.
+message Stop {
+  string game = 1;
+}
+
+// How much you want to be asked in the game you play from this seat. It holds until the game ends or
+// you send another, and nothing of the one before is kept.
+message Settings {
+  uint32 game = 1;
+  // The steps in which you get priority although nothing is on the stack: on your own turns, and on
+  // those of others. If not set they are as XMage has them, which is both main phases and combat from
+  // the attackers to the damage. Whatever they are, you are asked when something is on the stack,
+  // and when you are attacked and have something to block with.
+  Stops mine = 2;
+  Stops theirs = 3;
+  // Otherwise a question that has only one answer is answered for you: priority when there is
+  // nothing you could do but make mana, a choice of one thing or among things that are all alike,
+  // or paying when there is one kind of land to pay with. Not where you would see something with
+  // the question, nor priority with nothing on the stack in your own main phase.
+  bool ask_all = 4;
+}
+
+message Stops {
+  repeated Step steps = 1;
+}
+
+// Ends what you said with `until` and `always`, so that you are asked again from now on.
+message Attend {
+  uint32 game = 1;
+}
+
+// --- What you see of a game ---
+
+message Update {
+  // The number you gave in Follow.
+  uint32 game = 1;
+  // Which run of updates this is, and its place in it. `n` goes up by one each time. After following
+  // again without having been cut off, the first can be some you had already; leave those out.
+  uint32 stream = 2;
+  uint32 n = 3;
+  // What is different from the last update, or everything.
+  State state = 4;
+  // What was said since, or with all of the state the last of the log.
+  repeated Event events = 5;
+  // A question for you. It is open until an update has another or `no_ask`.
+  Ask ask = 6;
+  bool no_ask = 7;
+  // The game has ended. More updates can still come.
+  Over over = 8;
+  // Until when the server passes for you, as you said in an Answer. Set when that has changed.
+  optional Until passing = 9;
+}
+
+message Over {
+  // The numbers of the players who won.
+  repeated uint32 winners = 1;
+  string text = 2;
+}
+
+message Event {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    // Something that happened in the game.
+    KIND_LOG = 1;
+    // Something to tell this player, such as why a click did nothing.
+    KIND_NOTICE = 2;
+    // The engine could not do something.
+    KIND_ERROR = 3;
+  }
+  Kind kind = 1;
+  // One after the other they are the whole text.
+  repeated Words words = 2;
+  // Seconds since 1970.
+  uint32 at = 3;
+  // XMage's number for the turn it was in.
+  uint32 turn = 4;
+}
+
+message Words {
+  string text = 1;
+  // What the text names, if it is something you can see.
+  uint32 object = 2;
+}
+
+// The game as one player sees it, or a change to that.
+//
+// To apply one: if `whole`, forget everything first. Then take the cards. Drop the objects in
+// `gone`. For each player and object, take over the fields that are set and leave the others as they
+// were; one you did not have starts with every field at 0, false or empty. Then take over `turn` and
+// `piles` if they are set.
+//
+// Players and objects share their numbers, so a target needs only one. A number means the same thing
+// for as long as you can see it, from one zone to another. When something is hidden again, as in a
+// library, its number is not used any more, so that nobody can follow a card through a shuffle.
+message State {
+  bool whole = 1;
+  repeated Card cards = 2;
+  repeated uint32 gone = 3;
+  repeated Player players = 4;
+  repeated Object objects = 5;
+  Turn turn = 6;
+  Piles piles = 7;
+}
+
+// How a card reads. Objects say which one they are by its number. It never changes; an object that
+// reads differently from before has another card. One that comes back may come with a new number.
+message Card {
+  uint32 id = 1;
+  string name = 2;
+  // The printing, for its picture. The engine has no pictures.
+  string set = 3;
+  string number = 4;
+  // A token or an emblem. `number` is empty; `image` tells several of one name and set apart.
+  bool token = 5;
+  uint32 image = 6;
+  // The back of the printing.
+  bool back = 7;
+  // As in {2}{W/U}.
+  string cost = 8;
+  // Some of WUBRG.
+  string colors = 9;
+  // "Legendary", "Creature", "Dwarf".
+  repeated string supertypes = 10;
+  repeated string types = 11;
+  repeated string subtypes = 12;
+  // One ability each.
+  repeated string rules = 13;
+  // As printed, so perhaps "*". Empty if it has none.
+  string power = 14;
+  string toughness = 15;
+  string loyalty = 16;
+  string defense = 17;
+  // The rest of the card, whose id is 0: the other side, the Adventure or the other half. For
+  // something face down that you may look at, what it really is.
+  Card other = 18;
+}
+
+message Player {
+  uint32 id = 1;
+  optional string name = 2;
+  optional sint32 life = 3;
+  optional uint32 hand = 4;
+  optional uint32 library = 5;
+  optional Mana mana = 6;
+  optional Counters counters = 7;
+  // Monarch, the initiative, the city's blessing.
+  optional Texts titles = 8;
+  // Lost, conceded or left.
+  optional bool out = 9;
+  // How many spells they have cast this turn.
+  optional uint32 spells = 10;
+  // Combat damage taken from commanders.
+  optional Wounds wounds = 11;
+  optional bool computer = 12;
+  // The names of the three sticker sheets they drew.
+  optional Texts sheets = 13;
+  // How many cards are left in their Attraction deck. Not there for who plays without one. Those that
+  // have left the battlefield are objects in ZONE_COMMAND.
+  optional uint32 attractions = 14;
+}
+
+message Object {
+  uint32 id = 1;
+  optional Zone zone = 2;
+  // Its Card. 0 for one you see only the back of.
+  optional uint32 card = 3;
+  optional uint32 owner = 4;
+  // For a spell or an ability, whoever cast or activated it.
+  optional uint32 controller = 5;
+  // Higher the later it came to its zone. The top of the stack or a graveyard has the highest.
+  optional uint32 order = 6;
+  optional bool tapped = 7;
+  // Came under its controller's control this turn.
+  optional bool sick = 8;
+  optional bool face_down = 9;
+  optional bool transformed = 10;
+  optional bool flipped = 11;
+  optional bool phased_out = 12;
+  optional bool copy = 13;
+  optional bool commander = 14;
+  // As they are now, for a creature. A planeswalker's loyalty is a counter.
+  optional sint32 power = 15;
+  optional sint32 toughness = 16;
+  optional uint32 damage = 17;
+  optional Counters counters = 18;
+  // An object or a player.
+  optional uint32 attached_to = 19;
+  // Whom or what it attacks.
+  optional uint32 attacking = 20;
+  optional Ids blocking = 21;
+  // Of a spell or an ability.
+  optional Ids targets = 22;
+  // What an ability is from.
+  optional uint32 source = 23;
+  optional sint32 x = 24;
+  // What it was exiled with or by.
+  optional string pile = 25;
+  // What XMage adds about it, such as how many artifacts its controller has.
+  optional Texts notes = 26;
+  // The oldest first. The name, the text and the size it has with them are its Card's already.
+  optional Stickers stickers = 27;
+}
+
+enum Zone {
+  ZONE_UNSPECIFIED = 0;
+  ZONE_HAND = 1;
+  ZONE_LIBRARY = 2;
+  ZONE_BATTLEFIELD = 3;
+  ZONE_GRAVEYARD = 4;
+  ZONE_EXILE = 5;
+  ZONE_STACK = 6;
+  ZONE_COMMAND = 7;
+  // The sideboard, and everything else that is not in the game.
+  ZONE_OUTSIDE = 8;
+}
+
+message Mana {
+  uint32 white = 1;
+  uint32 blue = 2;
+  uint32 black = 3;
+  uint32 red = 4;
+  uint32 green = 5;
+  uint32 colorless = 6;
+}
+
+message Counter {
+  string name = 1;
+  uint32 count = 2;
+}
+message Counters {
+  repeated Counter all = 1;
+}
+message Texts {
+  repeated string all = 1;
+}
+enum StickerKind {
+  STICKER_KIND_UNSPECIFIED = 0;
+  STICKER_KIND_NAME = 1;
+  STICKER_KIND_ART = 2;
+  STICKER_KIND_ABILITY = 3;
+  // Power and toughness.
+  STICKER_KIND_SIZE = 4;
+}
+message Sticker {
+  StickerKind kind = 1;
+  // As it is printed: words, an ability, "8/6". Nothing for art.
+  string text = 2;
+  // The name of the sheet it is from.
+  string sheet = 3;
+}
+message Stickers {
+  repeated Sticker all = 1;
+}
+message Ids {
+  repeated uint32 all = 1;
+}
+message Wound {
+  // The commander, by name.
+  string from = 1;
+  uint32 damage = 2;
+}
+message Wounds {
+  repeated Wound all = 1;
+}
+
+message Turn {
+  // Counts every player's turn.
+  uint32 number = 1;
+  // As people count them: the place's turn in this round. 2.3 is the third player's second turn.
+  uint32 round = 2;
+  uint32 place = 3;
+  // Players.
+  uint32 active = 4;
+  uint32 priority = 5;
+  Step step = 6;
+  // Whose answer the game waits for.
+  uint32 waiting = 7;
+  // Spells cast this turn by everyone.
+  uint32 storm = 8;
+}
+
+enum Step {
+  STEP_UNSPECIFIED = 0;
+  STEP_UNTAP = 1;
+  STEP_UPKEEP = 2;
+  STEP_DRAW = 3;
+  STEP_MAIN_1 = 4;
+  STEP_BEGIN_COMBAT = 5;
+  STEP_ATTACKERS = 6;
+  STEP_BLOCKERS = 7;
+  STEP_FIRST_DAMAGE = 8;
+  STEP_DAMAGE = 9;
+  STEP_END_COMBAT = 10;
+  STEP_MAIN_2 = 11;
+  STEP_END = 12;
+  STEP_CLEANUP = 13;
+}
+
+// Cards being shown for now, such as a hand that was revealed. They are objects as well.
+message Piles {
+  repeated Pile all = 1;
+}
+message Pile {
+  string title = 1;
+  repeated uint32 objects = 2;
+  // You are looking at them and nobody else is told.
+  bool secret = 3;
+}
+
+// --- Questions ---
+
+// Something you have to decide. Answer names `q` and any of the choices.
+message Ask {
+  // Goes up with every question. An answer to an older one is refused.
+  uint32 q = 1;
+  Kind kind = 2;
+  string text = 3;
+  // What asks: a spell, an ability or a permanent. 0 if it is the game.
+  uint32 object = 4;
+  // Whose decision it is, when you play someone else's turn. 0 if it is yours.
+  uint32 player = 5;
+  // Left to pay, for PAY.
+  string cost = 6;
+  // How many to pick, or for NUMBER and SPLIT the number itself or the sum of them.
+  sint32 min = 7;
+  sint32 max = 8;
+  // An answer without picks is allowed. What it means depends on `kind`.
+  bool may_pass = 9;
+  repeated Choice choices = 10;
+  // For PRIORITY: somebody goes round a loop, and this often still, with the round that is on. Pass
+  // with `times` in the Answer to let that many go by. If it gives you something, such as a card, you
+  // are asked again; say `times` then, and you are not asked any more. To do something ends the loop.
+  uint32 repeats = 11;
+
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    // You have priority. Pick one thing to do; without a pick you pass.
+    KIND_PRIORITY = 1;
+    // Pick every creature that is to attack, each with whom it attacks in `to`.
+    KIND_ATTACK = 2;
+    // Pick every creature that is to block, each with what it blocks in `to`.
+    KIND_BLOCK = 3;
+    // Pick from `min` to `max`. Without a pick you choose none, or take back what led to this.
+    KIND_CHOOSE = 4;
+    // Pick what to pay with. You can pick several; they are used in order for as long as something is
+    // left to pay. Without a pick you take back what you were paying for.
+    KIND_PAY = 5;
+    // Send one pick, whose `number` is the answer.
+    KIND_NUMBER = 6;
+    // Give each choice a `number`, within its own `min` and `max`.
+    KIND_SPLIT = 7;
+    // Pick all in the order you want. The first goes on the stack first, so it resolves last.
+    KIND_ORDER = 8;
+    // Send one pick, whose `text` is the answer. There are too many to list, such as every card name.
+    KIND_WORD = 9;
+  }
+}
+
+message Choice {
+  // From 1 in every question.
+  uint32 id = 1;
+  Act act = 2;
+  // The card, player or ability it is about.
+  uint32 object = 3;
+  // What it says, where the object does not tell enough.
+  string text = 4;
+  // What it will cost, with everything that changes that. X is still X.
+  string cost = 5;
+  // What it can attack, or block.
+  repeated uint32 to = 6;
+  // The cards in it, if you choose between piles.
+  repeated uint32 pile = 7;
+  // Picked already. Leave it out of the answer to take it back. For ATTACK and BLOCK, what it
+  // attacks or blocks is in the objects.
+  bool chosen = 8;
+  // For SPLIT, and what it is if you do not say. For CHOOSE and PAY, `max` is how
+  // often it can be picked, if that is more than once.
+  sint32 min = 9;
+  sint32 max = 10;
+  sint32 number = 11;
+  // You have picked this before this turn, and what you answered from then to now can be repeated:
+  // so many answers. For that, pick it with `times` in the Answer.
+  uint32 round = 12;
+
+  enum Act {
+    ACT_UNSPECIFIED = 0;
+    ACT_CAST = 1;
+    ACT_PLAY_LAND = 2;
+    ACT_ACTIVATE = 3;
+    // A mana ability, or mana that you have.
+    ACT_MANA = 4;
+    // Something that is neither, such as unlocking a door or paying with delve.
+    ACT_SPECIAL = 5;
+    ACT_YES = 6;
+    ACT_NO = 7;
+    // Undoes the last thing you did, such as making mana, for as long as nobody can have acted on it.
+    ACT_TAKE_BACK = 8;
+  }
+}
+
+message Answer {
+  // The number you gave in Follow.
+  uint32 game = 1;
+  uint32 q = 2;
+  repeated Pick picks = 3;
+  // Once this is done, pass for me. Most spells are cast with UNTIL_RESOLVED, which gives the others
+  // the chance to respond without your having to pass as well. Everything but priority is still asked,
+  // apart from whom to attack. To answer what comes up by passing goes on with it, and to do something
+  // ends it, unless you say it again.
+  Until until = 4;
+  // Pass whenever the ability that is now on top of the stack is there again. For PRIORITY.
+  Always always = 5;
+  // How often to go round a loop, with this time: up to 1000. You go round it once by hand, and when it
+  // comes to its beginning again, say this. The rest is played without asking you, until it is done, a
+  // question comes that none of those answers fits, or somebody does something about it. If you are asked
+  // about a loop of somebody else, how many rounds to let go by.
+  uint32 times = 6;
+}
+
+enum Until {
+  UNTIL_UNSPECIFIED = 0;
+  // Nothing is on the stack any more. You are asked if somebody else puts something new on it.
+  UNTIL_RESOLVED = 1;
+  // The end step of this turn. You are asked if somebody else puts something on the stack.
+  UNTIL_END_STEP = 2;
+  // Your next turn. You are asked if you are attacked, and if something is aimed at you or at what
+  // is yours.
+  UNTIL_MY_TURN = 3;
+}
+enum Always {
+  ALWAYS_UNSPECIFIED = 0;
+  ALWAYS_THIS_TURN = 1;
+  ALWAYS_THIS_GAME = 2;
+}
+
+message Pick {
+  uint32 choice = 1;
+  // For ATTACK and BLOCK. A creature that blocks several is picked once for each.
+  uint32 to = 2;
+  sint32 number = 3;
+  string text = 4;
+}
