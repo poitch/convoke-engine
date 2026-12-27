@@ -264,6 +264,7 @@ pub fn register(p: &mut Program) {
             tparams: vec![],
             clinit: OnceLock::new(),
             init: OnceLock::new(),
+            plain: OnceLock::new(),
         });
         anc.push(a);
     }
@@ -443,15 +444,9 @@ fn undate(t: i64) -> [i32; 3] {
     [(r / 12) as i32, (r % 12 + 1) as i32, d as i32]
 }
 fn today() -> i64 {
-    let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400) as i64;
-    // Days since 1 March 0000, in eras of 400 years.
-    let z = days + 719_468;
-    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    date((yoe + era * 400 + (m <= 2) as i64) as i32, m as i32, (doy - (153 * mp + 2) / 5 + 1) as i32)
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (y, m, d) = crate::live::day(now);
+    date(y as i32, m as i32, d as i32)
 }
 
 // sequences

@@ -18,6 +18,10 @@ pub enum Exc {
     Ask,
     /// The machine itself cannot continue.
     Fatal(String),
+    /// It took longer than `deadline`. Another time it might not.
+    Late(String),
+    /// Nobody is left in the game who could answer anything.
+    Deserted,
 }
 pub type R<T> = Result<T, Exc>;
 
@@ -184,6 +188,15 @@ impl Vm {
         }
     }
     pub fn answer(&mut self, a: Answer) -> Out {
+        self.take(a);
+        self.go()
+    }
+    /// As if this answer had come and led to nothing in the time there was.
+    pub fn late(&mut self, a: Answer) -> Out {
+        self.take(a);
+        Out::Fail(Exc::Late("out of time".into()))
+    }
+    fn take(&mut self, a: Answer) {
         self.events.clear();
         if self.was_clean {
             self.answers.clear();
@@ -198,7 +211,6 @@ impl Vm {
             self.heap.undo(0);
         }
         self.answers.push(a);
-        self.go()
     }
     /// Lets go of what a game that waits has no use for: the way back to the question before, and
     /// what was made on the way to this one and is no longer held. `keep` is what the caller holds,
@@ -222,8 +234,12 @@ impl Vm {
         let cold = self.earlier(game);
         // Someone in a hurry sweeps less often, as long as there is room for what that leaves.
         let times = if self.hurry && self.heap.len() < self.room / 4 { 8 } else { 1 };
-        if self.heap.allocs > times * REST.max(self.heap.live_after_gc / 4) || cold.len() > times * 8 {
+        if self.stress > 0 || self.heap.allocs > times * REST.max(self.heap.live_after_gc / 4) || cold.len() > times * 8 {
             self.squeeze(keep, &cold);
+        }
+        if self.stress > 0 {
+            self.heap.sleep();
+            self.heap.wake();
         }
     }
     /// Writes a game that has rested down as bytes. It is not there until `wake`.
@@ -535,7 +551,8 @@ impl Vm {
             }
             Exc::Throw(v) => format!("{v:?}"),
             Exc::Ask => "waiting for an answer".into(),
-            Exc::Fatal(m) => m.clone(),
+            Exc::Fatal(m) | Exc::Late(m) => m.clone(),
+            Exc::Deserted => crate::live::DESERTED.into(),
         }
     }
 
@@ -1057,9 +1074,11 @@ impl Vm {
             }
         }
         if k.ctors.is_empty() {
-            let p = self.prog.clone();
-            let key = (c, n as u8);
-            let code = p.locked(|| *p.default_ctors.lock().unwrap().entry(key).or_insert_with(|| compile::default_ctor(&p, k, n)));
+            let Some(plain) = k.plain.get_or_init(Default::default).get(n) else { return Err(self.fatal(format!("{} has no constructor for {n} arguments", k.full))) };
+            let code = match plain.get() {
+                Some(c) => c,
+                None => self.prog.locked(|| plain.get_or_init(|| compile::default_ctor(&self.prog, k, n))),
+            };
             self.enter(code, at, true);
             return Ok(());
         }
@@ -1295,7 +1314,7 @@ impl Vm {
                 return Err(self.fatal(&format!("out of memory: {now} objects, {kept} of them after the last clean-up, and {undo} changes to undo")));
             }
             if self.deadline.is_some_and(|d| std::time::Instant::now() > d) {
-                return Err(self.fatal("out of time"));
+                return Err(Exc::Late(format!("out of time\n{}", self.trace(14))));
             }
         }
         Ok(())

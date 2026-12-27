@@ -33,7 +33,7 @@ impl Autopilot {
     /// The same seed plays the same way.
     pub fn new(seed: u64) -> Autopilot {
         let mut rng = Heap::default();
-        rng.rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        rng.seed(seed);
         Autopilot { rng, tried: Default::default(), turn: 0, same: 0, last: String::new() }
     }
     fn below(&mut self, n: usize) -> usize {
@@ -221,21 +221,6 @@ impl Autopilot {
 fn constant(g: &mut Game, class: &str, name: &str) -> R<V> {
     crate::vm::host::constant(&mut g.vm, class, name)
 }
-/// A readable log line, without XMage's markup.
-pub fn plain(t: &str) -> String {
-    let mut out = String::new();
-    let mut tag = false;
-    for c in t.chars() {
-        match c {
-            '<' => tag = true,
-            '>' => tag = false,
-            c if !tag => out.push(c),
-            _ => {}
-        }
-    }
-    out
-}
-
 /// The log lines in what a game has just reported.
 pub fn log(g: &mut Game) -> Vec<String> {
     let news = std::mem::take(&mut g.news);
@@ -251,7 +236,7 @@ pub fn lines(vm: &mut Vm, news: &[Event]) -> Vec<String> {
                 V::Enum(c, i) => vm.class(*c).consts[*i as usize].str(),
                 _ => "",
             };
-            let text = e.args.iter().find_map(|a| if let V::Str(t) = a { Some(plain(t)) } else { None });
+            let text = e.args.iter().find_map(|a| if let V::Str(t) = a { Some(crate::see::plain(t)) } else { None });
             match (kind, text) {
                 ("INFO" | "STATUS", Some(t)) => out.push(t),
                 ("ERROR", t) => {

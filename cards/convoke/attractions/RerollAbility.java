@@ -1,5 +1,6 @@
 package convoke.attractions;
 
+import convoke.rules.Computers;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -53,7 +54,7 @@ public class RerollAbility extends StaticAbility {
                 String key = "reroll " + permanent.getId() + permanent.getZoneChangeCounter(game);
                 Object used = game.getState().getValue(key);
                 // A computer player gives a 1 another try, and nothing else.
-                if (used != null && (Integer) used == game.getTurnNum() || player.isComputer() && !results.contains(1)) {
+                if (used != null && (Integer) used == game.getTurnNum() || Computers.decides(player) && !results.contains(1)) {
                     continue;
                 }
                 Cost cost = new GenericManaCost(1);
@@ -82,7 +83,7 @@ public class RerollAbility extends StaticAbility {
             again.add(0);
             return;
         }
-        if (player.isComputer()) {
+        if (Computers.decides(player)) {
             for (int i = 0; i < results.size(); i++) {
                 if (results.get(i).equals(1)) {
                     again.add(i);

@@ -4,8 +4,9 @@
 //! When an engine goes down, so does the connection of each client that was talking to it. It dials
 //! again as it would for any other reason and says what it still has of each game. That way there
 //! is one way back and not two, and nothing to be kept here.
-use crate::desk::{framed, Out};
-use crate::door::{longest, no, read, request, sender, Answer, Refused, MAGIC, VERSION};
+use crate::desk::{framed, lock, Out};
+use crate::door::{longest, no, read, request, Answer, Refused, MAGIC, VERSION};
+use crate::post::sender;
 use crate::proto::{packet, reply, request::What, Code, Hello, Packet, Request, Status, Unfollow, Welcome};
 use crate::router::{Place, Router, SILENT};
 use crate::wire::dial;
@@ -27,14 +28,62 @@ struct Relay {
     /// What the client said first. Every engine is told the same, and decides what it may do.
     hello: Hello,
     lines: Vec<Mutex<Option<TcpStream>>>,
-    /// Which engine has the game it knows by a number.
-    follows: Mutex<HashMap<u32, usize>>,
+    follows: Mutex<Follows>,
     done: AtomicBool,
+}
+#[derive(Default)]
+struct Follows {
+    /// Which engine has the game it knows by a number.
+    by: HashMap<u32, usize>,
+    /// The games it has asked to follow, and which engine has yet to say whether it may.
+    asked: Vec<Asked>,
+}
+struct Asked {
+    id: u32,
+    game: u32,
+    of: usize,
+}
+impl Follows {
+    /// Where the game is that it means by this number now, which is the one it asked for last.
+    fn at(&self, game: u32) -> Option<usize> {
+        self.asked.iter().rev().find(|a| a.game == game).map(|a| a.of).or_else(|| self.by.get(&game).copied())
+    }
+    /// An engine has answered this request. If that lets it follow a game, whatever it followed by that
+    /// number until now has ended, and this is the engine that has to be told.
+    fn answered(&mut self, of: usize, id: u32, yes: bool) -> Option<(u32, usize)> {
+        let a = self.asked.remove(self.asked.iter().position(|a| (a.id, a.of) == (id, of))?);
+        let was = if yes { self.by.insert(a.game, of)? } else { return None };
+        (was != of).then_some((a.game, was))
+    }
+    /// Ends this one. Every engine that has something of it, or will, has to be told.
+    fn end(&mut self, game: u32) -> Vec<usize> {
+        let mut out: Vec<usize> = self.by.remove(&game).into_iter().collect();
+        self.asked.retain(|a| {
+            if a.game == game && !out.contains(&a.of) {
+                out.push(a.of);
+            }
+            a.game != game
+        });
+        out
+    }
+}
+/// Which game an update is of, by the client's number. Nothing more of it is read.
+fn game_of(packet: &[u8]) -> Option<u32> {
+    let varint = |b: &mut &[u8]| -> Option<u32> {
+        let n = b.iter().position(|x| *x < 128).filter(|n| *n < 5)?;
+        let v = b[..=n].iter().rev().fold(0u64, |v, x| v << 7 | (x & 127) as u64);
+        *b = &b[n + 1..];
+        u32::try_from(v).ok()
+    };
+    // The update is the packet's second field, and the game the first of the update's.
+    let mut b = packet.strip_prefix(&[18])?;
+    varint(&mut b)?;
+    varint(&mut b.strip_prefix(&[8])?)
 }
 
 /// Looks after a client until it goes.
 pub fn serve(router: Arc<Router>, mut from: BufReader<TcpStream>, socket: TcpStream) {
-    let Some(out) = sender(&socket) else { return };
+    let Some(out) = sender(&socket, b"") else { return };
     let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
     let first = read(&mut from, longest(false, false)).ok().flatten().map(|b| request(&b));
     let (id, hello) = match first {
@@ -81,7 +130,7 @@ pub fn serve(router: Arc<Router>, mut from: BufReader<TcpStream>, socket: TcpStr
     c.router.client(-1);
     c.done.store(true, Ordering::SeqCst);
     for l in &c.lines {
-        if let Some(s) = l.lock().unwrap().take() {
+        if let Some(s) = lock(l).take() {
             let _ = s.shutdown(Shutdown::Both);
         }
     }
@@ -98,29 +147,29 @@ fn away<E: std::fmt::Display>(e: E) -> Refused {
 }
 
 impl Relay {
-    fn handle(&self, r: Request, raw: &[u8], host: bool) -> Result<Option<Option<reply::What>>, Refused> {
+    fn handle(self: &Arc<Relay>, r: Request, raw: &[u8], host: bool) -> Result<Option<Option<reply::What>>, Refused> {
         let of = |id: &str| match self.router.find(id) {
+            Place::At(i) if self.router.has_lost(i) => no(Code::CODE_NO_GAME, "the engine this game was on has not come back"),
             Place::At(i) => Ok(i),
             Place::Unknown => no(Code::CODE_AWAY, "the engine this game is on has not been heard of yet"),
             Place::Nowhere(why) => no(Code::CODE_NO_GAME, why),
         };
-        let known = |n: u32| self.follows.lock().unwrap().get(&n).copied().ok_or_else(|| (Code::CODE_NO_GAME, format!("you follow no game as {n}")));
+        let known = |n: u32| lock(&self.follows).at(n).ok_or_else(|| (Code::CODE_NO_GAME, format!("you follow no game as {n}")));
         let i = match &r.what {
             Some(What::Status(_)) if host => return Ok(Some(Some(self.router.about().into()))),
             Some(What::Follow(f)) => {
                 let i = of(&f.game)?;
-                let was = self.follows.lock().unwrap().insert(f.r#as, i).filter(|was| *was != i);
-                if let Some(was) = was {
-                    // Following by a number in use ends the first.
-                    let b = Request { what: Some(Unfollow { game: f.r#as, ..Default::default() }.into()), ..Default::default() };
-                    let _ = self.forward(was, &b.encode_to_vec());
-                }
-                i
+                // Following by a number in use ends the first, but only once it may follow this one.
+                lock(&self.follows).asked.push(Asked { id: r.id, game: f.r#as, of: i });
+                return self.forward(i, raw).map(|()| None).inspect_err(|_| {
+                    lock(&self.follows).answered(i, r.id, false);
+                });
             }
-            Some(What::Unfollow(u)) => match self.follows.lock().unwrap().remove(&u.game) {
-                Some(i) => i,
-                None => return Ok(Some(None)),
-            },
+            Some(What::Unfollow(u)) => {
+                let all = lock(&self.follows).end(u.game);
+                all.into_iter().for_each(|i| self.unfollow(i, u.game));
+                return Ok(Some(None));
+            }
             Some(What::Answer(a)) => known(a.game)?,
             Some(What::Concede(a)) => known(a.game)?,
             Some(What::Settings(a)) => known(a.game)?,
@@ -143,9 +192,30 @@ impl Relay {
         };
         self.forward(i, raw).map(|()| None)
     }
-    fn forward(&self, i: usize, body: &[u8]) -> Result<(), Refused> {
+    /// Has an engine send no more of a game. That it has done so is not passed on.
+    fn unfollow(self: &Arc<Relay>, i: usize, game: u32) {
+        let b = Request { what: Some(Unfollow { game, ..Default::default() }.into()), ..Default::default() };
+        let _ = self.forward(i, &b.encode_to_vec());
+    }
+    /// Whether the client is to have this, which that engine sent.
+    fn lets(self: &Arc<Relay>, i: usize, b: &[u8]) -> bool {
+        if let Some(game) = game_of(b) {
+            // It may have been on its way when the client turned to another game.
+            return lock(&self.follows).by.get(&game) == Some(&i);
+        }
+        if !lock(&self.follows).asked.is_empty() {
+            if let Ok(Packet { what: Some(packet::What::Reply(r)), .. }) = Packet::decode_from_slice(b) {
+                let ended = lock(&self.follows).answered(i, r.id, !r.error.is_set());
+                if let Some((game, was)) = ended {
+                    self.unfollow(was, game);
+                }
+            }
+        }
+        b != DONE
+    }
+    fn forward(self: &Arc<Relay>, i: usize, body: &[u8]) -> Result<(), Refused> {
         self.open(i)?;
-        let l = self.lines[i].lock().unwrap();
+        let l = lock(&self.lines[i]);
         let mut to = l.as_ref().ok_or_else(|| away("it has just gone"))?;
         to.write_all(&framed(body)).map_err(|e| {
             let _ = to.shutdown(Shutdown::Both);
@@ -153,8 +223,8 @@ impl Relay {
         })
     }
     /// Has a connection to this engine, and says what it said to a new one.
-    fn open(self: &Relay, i: usize) -> Result<Option<Welcome>, Refused> {
-        let mut l = self.lines[i].lock().unwrap();
+    fn open(self: &Arc<Relay>, i: usize) -> Result<Option<Welcome>, Refused> {
+        let mut l = lock(&self.lines[i]);
         if l.is_some() {
             return Ok(None);
         }
@@ -172,10 +242,10 @@ impl Relay {
             },
             _ => return Err(away("it does not reply")),
         };
-        let (Ok(own), Ok(to), out, router) = (s.try_clone(), self.socket.try_clone(), self.out.clone(), self.router.clone()) else { return Err(away("too many connections")) };
+        let (Ok(own), Ok(to), me) = (s.try_clone(), self.socket.try_clone(), self.clone()) else { return Err(away("too many connections")) };
         *l = Some(s);
         std::thread::spawn(move || {
-            pass(&router, i, from, &own, &out);
+            me.pass(i, from, &own);
             // Whatever has come is still sent on, and then the client has to dial again. If it is
             // the client that is gone, this does nothing.
             std::thread::sleep(Duration::from_millis(50));
@@ -184,29 +254,28 @@ impl Relay {
         });
         Ok(Some(w))
     }
-}
-/// Hands on what this engine sends until it hangs up or falls silent.
-fn pass(router: &Router, i: usize, mut from: BufReader<TcpStream>, socket: &TcpStream, out: &Out) {
-    let began = Instant::now();
-    loop {
-        if from.buffer().is_empty() {
-            let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
-            match from.fill_buf() {
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
-                    if router.is_silent(i, began) {
-                        return;
+    /// Hands on what this engine sends until it hangs up or falls silent.
+    fn pass(self: &Arc<Relay>, i: usize, mut from: BufReader<TcpStream>, socket: &TcpStream) {
+        let began = Instant::now();
+        loop {
+            if from.buffer().is_empty() {
+                let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
+                match from.fill_buf() {
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                        if self.router.is_silent(i, began) {
+                            return;
+                        }
+                        continue;
                     }
-                    continue;
+                    Ok(b) if !b.is_empty() => {}
+                    _ => return,
                 }
-                Ok(b) if !b.is_empty() => {}
+                let _ = socket.set_read_timeout(Some(Duration::from_secs(SILENT)));
+            }
+            match read(&mut from, 1 << 28) {
+                Ok(Some(b)) => if self.lets(i, &b) { (self.out)(framed(&b)) },
                 _ => return,
             }
-            let _ = socket.set_read_timeout(Some(Duration::from_secs(SILENT)));
-        }
-        match read(&mut from, 1 << 28) {
-            Ok(Some(b)) if b == DONE => {}
-            Ok(Some(b)) => out(framed(&b)),
-            _ => return,
         }
     }
 }
@@ -223,5 +292,47 @@ impl Router {
             draining: !up.is_empty() && up.iter().all(|e| e["closing"] == true),
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::Update;
+
+    #[test]
+    fn an_update_says_what_game_it_is_of() {
+        for game in [1, 127, 128, 70_000, u32::MAX] {
+            let u = Update { game, stream: 5, n: 7, ..Default::default() };
+            assert_eq!(game_of(&Packet { what: Some(packet::What::Update(Box::new(u))), ..Default::default() }.encode_to_vec()), Some(game));
+        }
+        assert_eq!(game_of(DONE), None);
+        assert_eq!(game_of(&[18]), None);
+        assert_eq!(game_of(&[18, 3, 8, 200]), None);
+    }
+
+    #[test]
+    fn a_game_ends_when_another_may_be_followed_by_its_number() {
+        let mut f = Follows::default();
+        let ask = |f: &mut Follows, id, game, of| f.asked.push(Asked { id, game, of });
+        ask(&mut f, 1, 7, 0);
+        assert_eq!((f.at(7), f.at(8)), (Some(0), None));
+        assert_eq!(f.answered(0, 1, true), None);
+        // The next one is refused, and the first goes on.
+        ask(&mut f, 2, 7, 1);
+        assert_eq!((f.at(7), f.by[&7]), (Some(1), 0));
+        assert_eq!(f.answered(1, 2, false), None);
+        assert_eq!(f.at(7), Some(0));
+        // The one after that is not.
+        ask(&mut f, 3, 7, 1);
+        assert_eq!(f.answered(0, 3, true), None);
+        assert_eq!(f.answered(1, 3, true), Some((7, 0)));
+        assert_eq!(f.by[&7], 1);
+        // On the same engine it is the engine's to end the first.
+        ask(&mut f, 4, 7, 1);
+        assert_eq!(f.answered(1, 4, true), None);
+        ask(&mut f, 5, 7, 2);
+        assert_eq!(f.end(7), [1, 2]);
+        assert_eq!((f.at(7), f.answered(2, 5, false)), (None, None));
     }
 }

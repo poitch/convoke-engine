@@ -251,6 +251,6 @@ fn sit(addr: &str, seats: &[Seat], names: &[String], seed: u64) -> Res<Tour> {
         game = of(&e["data"], "gameId").into();
     }
     let mut rng = Heap::default();
-    rng.rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    rng.seed(seed);
     Ok(Tour { wire, game, ids, bots: HashMap::new(), rng, trail: vec![] })
 }

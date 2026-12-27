@@ -7,4 +7,4 @@ out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 protoc -I proto --include_source_info --descriptor_set_out="$out" convoke.proto
 cargo run --quiet --release --locked --manifest-path tools/proto/Cargo.toml -- "$out" src/proto.rs
-rustfmt src/proto.rs 2>/dev/null || true
+rustfmt --edition 2021 src/proto.rs 2>/dev/null || true

@@ -315,8 +315,10 @@ const NATIVES: &[(&str, &str, Native)] = &[
     ("mage.cards.RateCard", "readLines", |vm, _, a| {
         let name = vm.str(&a[0])?;
         let p = vm.prog.clone();
-        let from = p.data.roots.iter().find(|r| r.ends_with("Mage.Common/src/main/java"));
-        let text = from.and_then(|r| std::fs::read_to_string(r.join("../resources").join(name.trim_start_matches('/'))).ok());
+        let text = p.data.roots.iter().filter(|r| r.ends_with("src/main/java")).find_map(|r| std::fs::read_to_string(r.join("../resources").join(name.trim_start_matches('/'))).ok());
+        if text.is_none() {
+            p.note(format!("no card is rated by {name}, which is not there"));
+        }
         let lines = text.unwrap_or_default().lines().map(V::str).collect();
         Ok(vm.list(lines))
     }),

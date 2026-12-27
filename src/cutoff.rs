@@ -6,7 +6,7 @@ use crate::game::Seat;
 use crate::ids;
 use crate::proto::{self, reply, Pick};
 use std::path::PathBuf;
-use std::process::Command;
+
 use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
@@ -39,10 +39,6 @@ fn status(c: &mut Caller) -> Res<proto::Status> {
         Some(reply::What::Status(s)) => Ok(*s),
         r => Err(format!("no status but {r:?}")),
     }
-}
-/// The shell's own `kill`: a small system may have no other.
-fn signal(e: &Server, s: &str) -> bool {
-    Command::new("sh").args(["-c", &format!("kill {s} {}", e.child.id())]).status().is_ok_and(|s| s.success())
 }
 
 /// Plays these tables on one engine, kills it `kills` times and once at rest, and then makes moves
@@ -82,8 +78,12 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
     for (what, t) in [("thread", 0), ("server", tables.len() - 1)] {
         c.settle()?;
         let n = (0..tables[t].len()).map(|i| Crowd::number(t, i)).find(|n| c.views.get(n).is_some_and(|v| v.ask.is_some()));
-        let Some(n) = n.filter(|_| c.tables[t].over.is_none()) else {
+        if c.tables[t].over.is_some() {
             println!("not tried, since game {t} is over: a move that brings down the {what}");
+            continue;
+        }
+        let Some(n) = n else {
+            faults.push(format!("game {t} is not over, and nobody at it has a question"));
             continue;
         };
         let (before, errors) = (look(&c), c.tables[t].errors);
@@ -156,6 +156,8 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
 /// Three engines behind a router. Those who play know only the router's address, and that when their
 /// connection is gone they have to dial again.
 pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, threads: u64) -> Res<Vec<String>> {
+    /// How long the router waits for an engine. More than any of them is away for here, but the last.
+    const WAIT: u64 = 20;
     let names = ["east", "west", "attic_2"];
     let key = format!("{:x}{:x}", ids::random(), ids::random());
     let mut engines = vec![];
@@ -165,6 +167,7 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     }
     let mut args = vec!["route".to_string()];
     args.extend(engines.iter().map(|e| e.at.clone()));
+    args.extend(["--wait".into(), WAIT.to_string()]);
     let mut router = Server::start(&address()?, &args, Some(&key))?;
     let mut faults: Vec<String> = vec![];
     let mut check = |ok: bool, what: String| {
@@ -209,12 +212,12 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
 
     // One hangs, which looks like a machine that lost its power, and then goes on.
     let its = on(&c, "west");
-    let (stopped, start, dialled) = (signal(&engines[1], "-STOP"), Instant::now(), c.report.redialled);
+    let (stopped, start, dialled) = (engines[1].signal("-STOP"), Instant::now(), c.report.redialled);
     while c.report.redialled == dialled && start.elapsed() < Duration::from_secs(14) {
         c.play_on(Duration::from_millis(100))?;
     }
     let noticed = start.elapsed();
-    signal(&engines[1], "-CONT");
+    engines[1].signal("-CONT");
     let before = count(&c, &its);
     c.play_on(play + Duration::from_secs(3))?;
     check(stopped && noticed < Duration::from_secs(14) && (its.is_empty() || count(&c, &its) > before), format!("west hangs, which is noticed after {noticed:.1?}, and its {} games go on when it does", its.len()));
@@ -259,6 +262,18 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     let (rest, answers) = (on(&c, "attic_2").len() + on(&c, "west").len(), c.report.answers);
     c.play_on(play)?;
     check(rest == 0 || c.report.answers > answers, format!("the other {rest} go on"));
+
+    // And one goes for good. Its games are not said to be gone until it has been away for long.
+    let its = on(&c, "west");
+    engines[1].kill();
+    let down = Instant::now();
+    c.play_on(Duration::from_secs(WAIT - 5))?;
+    let soon = its.iter().filter(|t| c.tables[**t].over.is_some()).count();
+    while its.iter().any(|t| c.tables[*t].over.is_none()) && down.elapsed() < Duration::from_secs(WAIT + 15) {
+        c.play_on(Duration::from_millis(200))?;
+    }
+    let gone = its.iter().filter(|t| c.tables[**t].over.is_some()).count();
+    check(soon == 0 && gone == its.len(), format!("west does not come back: {soon} of its {} games are said to be gone at once, and {gone} after {:.0?}", its.len(), down.elapsed()));
     let errors: Vec<_> = c.report.errors.iter().map(|(e, n)| format!("{n} times: {e}")).collect();
     check(errors.is_empty(), format!("nothing else went wrong {errors:?}"));
     Ok(faults)

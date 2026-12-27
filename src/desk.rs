@@ -80,6 +80,10 @@ struct Eye {
     /// The same for the ways a card reads.
     cards: FxHashMap<u32, u32>,
     last_card: u32,
+    /// In which order things came to be seen from here: when the desk says each came, and its number.
+    /// The desk's own would tell how much happens that nobody sees from here.
+    came: FxHashMap<u32, (u32, u32)>,
+    last_came: u32,
     /// What they have, without the cards.
     now: State,
     /// Not told yet.
@@ -139,8 +143,10 @@ fn spend(on: usize, since: &mut std::time::Instant) {
     *since = now;
 }
 
-pub fn lock(d: &Mutex<Desk>) -> MutexGuard<'_, Desk> {
-    d.lock().unwrap_or_else(|e| e.into_inner())
+/// A panic while something was held does not spoil it for good. What one game did would otherwise
+/// be the end of all the others.
+pub fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn varint(out: &mut Vec<u8>, mut n: usize) {
@@ -240,9 +246,6 @@ impl Desk {
     }
     pub fn unfollow(&mut self, peer: u64, game: u32) {
         self.eyes.iter_mut().for_each(|e| e.followers.retain(|f| (f.peer, f.game) != (peer, game)));
-    }
-    pub fn followers(&self) -> usize {
-        self.eyes.iter().map(|e| e.followers.len()).sum()
     }
 
     /// Keeps count of the turns. Has to come at least once in each.
@@ -398,8 +401,11 @@ impl Desk {
             let mut r = Reader::new(vm, game, &mut self.known, &self.seats, self.open, need)?;
             let (mut open, mut extra) = (None, vec![]);
             // The game can go on without a question that cannot be read, but its player cannot.
-            if let Some((q, ..)) = q.filter(|_| say.is_some() || asked & need != 0 || self.open && need & WATCH != 0) {
-                let (o, x) = if odd { (ask::odd(q), vec![]) } else { ask::read(&mut r, q)? };
+            if let Some((q, at, _)) = q.filter(|_| say.is_some() || asked & need != 0 || self.open && need & WATCH != 0) {
+                let (mut o, x) = if odd { (ask::odd(q), vec![]) } else { ask::read(&mut r, q)? };
+                // It may be somebody else's to decide than whoever is asked.
+                let whose = if o.ask.player != 0 { o.ask.player } else { q.player };
+                o.ask.player = if whose == at { 0 } else { whose };
                 (open, extra) = (Some(o), x);
             }
             spend(0, &mut at);
@@ -484,6 +490,7 @@ impl Desk {
             there.insert(o.id);
             objects.push(o);
         }
+        e.order(&mut objects);
         e.numbers.retain(|id, _| there.contains(id));
         let piles: Vec<_> = m.piles.iter().filter(|p| p.0 & bit != 0).map(|p| p.1.clone()).collect();
         let mut new = State { whole: true, players: m.players.clone(), objects, turn: m.turn.clone().into(), ..Default::default() };
@@ -551,6 +558,7 @@ impl Desk {
         put(&list(&mut std::mem::take(&mut self.came).into_iter().flat_map(|(a, b)| [a, b.0 as u32, b.1])));
         for e in self.eyes.iter_mut().filter(|e| e.stream != 0) {
             put(&list(&mut std::mem::take(&mut e.numbers).into_iter().chain(std::iter::once((0, 0))).chain(std::mem::take(&mut e.cards)).flat_map(|(a, b)| [a, b])));
+            put(&list(&mut std::mem::take(&mut e.came).into_iter().flat_map(|(a, b)| [a, b.0, b.1])));
             put(&std::mem::take(&mut e.now).encode_to_vec());
             (e.open, e.recent) = Default::default();
         }
@@ -575,6 +583,7 @@ impl Desk {
             let mut parts = pairs.split(|p| p.0 == 0);
             let mut part = || parts.next().unwrap_or(&[]).iter().copied().collect();
             (e.numbers, e.cards) = (part(), part());
+            e.came = list(next().unwrap()).chunks_exact(3).map(|x| (x[0], (x[1], x[2]))).collect();
             e.now = State::decode_from_slice(next().unwrap()).unwrap_or_default();
         }
         self.known.wake(std::iter::from_fn(next));
@@ -582,6 +591,18 @@ impl Desk {
 }
 
 impl Eye {
+    /// Gives everything seen from here its number in the order it came, in place of the desk's.
+    fn order(&mut self, all: &mut [Object]) {
+        let was = std::mem::take(&mut self.came);
+        let mut by: Vec<&mut Object> = all.iter_mut().collect();
+        by.sort_by_key(|o| o.order);
+        for o in by {
+            let at = o.order.unwrap_or(0);
+            let n = was.get(&o.id).filter(|w| w.0 == at).map_or_else(|| { self.last_came += 1; self.last_came }, |w| w.1);
+            self.came.insert(o.id, (at, n));
+            o.order = Some(n);
+        }
+    }
     fn send(&mut self, mut u: Update) {
         self.n += 1;
         (u.stream, u.n) = (self.stream, self.n);
@@ -623,6 +644,20 @@ mod tests {
     use super::*;
     use crate::proto::{packet::What, Packet};
     use crate::vm::run::id_text;
+
+    #[test]
+    fn what_nobody_sees_leaves_no_gap_in_the_order() {
+        let mut e = Eye::default();
+        let mut order = |all: &[(u32, u32)]| {
+            let mut all: Vec<Object> = all.iter().map(|(id, order)| Object { id: *id, order: Some(*order), ..Default::default() }).collect();
+            e.order(&mut all);
+            all.iter().map(|o| o.order.unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&[(1, 10), (2, 30), (3, 20)]), [1, 3, 2]);
+        // Nine cards were drawn that are not seen from here. Then one thing went and came back.
+        assert_eq!(order(&[(1, 40), (2, 30), (4, 41)]), [4, 3, 5]);
+        assert_eq!(order(&[(1, 40), (2, 30), (4, 41)]), [4, 3, 5]);
+    }
 
     #[test]
     fn a_line_says_what_its_words_name() {

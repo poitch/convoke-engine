@@ -5,7 +5,9 @@ set -e
 AT="${1:?where to}" WHICH="${2:?which version}"
 git init -q "$AT"
 cd "$AT"
-git remote add origin https://github.com/magefree/mage.git
+# It may have been here before, for another version or until the network failed.
+URL=https://github.com/magefree/mage.git
+git remote set-url origin "$URL" 2>/dev/null || git remote add origin "$URL"
 git config extensions.partialClone origin
 git sparse-checkout set --no-cone \
     /LICENSE.txt \
@@ -14,6 +16,6 @@ git sparse-checkout set --no-cone \
     /Mage.Server/src/main/ \
     /Mage.Server.Plugins/ \
     /Mage.Sets/src/ \
-    /Mage.Tests/src/ /Mage.Tests/piperDecks/
+    /Mage.Tests/src/ /Mage.Tests/piperDecks/ '/Mage.Tests/*.dck'
 git fetch -q --depth 1 --filter=blob:none origin "$WHICH"
 git checkout -q --detach FETCH_HEAD

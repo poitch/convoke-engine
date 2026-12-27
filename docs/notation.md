@@ -88,7 +88,8 @@ resolves, that a creature dies in a fight.
 
 Read by itself it is a summary: a program can show it, and not always play it again, because Magic has
 too many small choices. For that `--diary` attaches the diary at the end, under `[Diary]`, where whoever
-cannot use it skips it. The diary has everyone's decks.
+cannot use it skips it. The diary has everyone's decks, and the numbers that every shuffle of that game
+follows from. The keys to the game's seats are left out.
 
 `read` in `src/notate.rs` turns the text back into what was done. `notate` does so with everything it
 writes, and fails if it is not the same. `--left` says which lines of the log it made nothing of.

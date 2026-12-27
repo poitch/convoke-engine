@@ -815,17 +815,22 @@ mod tests {
         let map: Omap = [(K::Obj(a.0), (x.clone(), y.clone())), (K::Struct([K::Int(-7), K::Obj(77)].into()), (y, x)), (K::Int(5), (V::Long(5), V::Null))].into_iter().collect();
         h.alloc(Obj::new(5, [], Base::Map(map, true)));
         let old = h.alloc(Obj::new(6, [V::Obj(list), V::Null], Base::Sb(Box::new("abc".into()))));
-        let own = h.alloc(Obj::new(3, [V::Int(8)], Base::None));
+        // A turn from before has texts too: one that others have as well and one that nobody else has.
+        let own = h.alloc(Obj::new(3, [V::Int(8), V::Str(text.clone()), V::Str(Arc::new("only then".into()))], Base::None));
         h.get_mut(old).f.set(1, V::Obj(own));
         h.set_statics(2, vec![V::Obj(old)]);
         h.squeeze(&mut [&mut V::Null], &[V::Obj(H(3)), V::Obj(a), V::Obj(list), V::Obj(old)], &[old]);
         assert!(h.is_frozen(old) && !h.has(gone));
+        let then = |h: &Heap| { let mut h = h.fork(); h.thaw(old); shape(&h, &V::Obj(old)) };
+        let turn = then(&h);
+        assert!(turn.contains("shared") && turn.contains("only then"), "{turn}");
         let all = |h: &Heap| h.all().map(|(i, o)| format!("{i:?} {} {:?} {:?}", o.cls, o.f, o.base)).collect::<Vec<_>>();
         let (was, free) = (all(&h), h.free.clone());
         h.sleep();
         assert!(h.sleeps() && h.pages() == 0 && h.slept() > 0);
         h.wake();
         assert_eq!((all(&h), &h.free, h.len()), (was.clone(), &free, was.len()));
+        assert_eq!(then(&h), turn);
         h.wake();
         // It goes on as any other: what changes can be taken back.
         let m = h.mark();
@@ -833,7 +838,7 @@ mod tests {
         assert_eq!(h.alloc(Obj::new(0, [], Base::None)), gone);
         h.undo(m);
         assert_eq!(all(&h), was);
-        assert_eq!(Arc::strong_count(&text), 2);
+        assert_eq!(Arc::strong_count(&text), 3);
     }
 
     #[test]

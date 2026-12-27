@@ -36,8 +36,9 @@ And from writing players for it, which had to make up for what was missing:
 ## The shape of it
 
 Protocol Buffers over TCP, on the same port. A connection begins with the four bytes `CVK2`, and
-then each message has its length in front, as protobuf libraries write streams. Anything else is
-the old protocol. The router reads which game a message is for and passes on the rest unread.
+then each message has its length in front, in four bytes, the highest first. That is not the varint
+which protobuf libraries put before a message in a stream. Anything else is the old protocol. The
+router reads which game a message is for and passes on the rest unread.
 
 One file, `proto/convoke.proto`, says what there is, and the types on both ends are made from it.
 So a kind of question or a field that does not exist does not compile, and nobody compares strings.

@@ -12,6 +12,7 @@ use crate::round::{Looked, Round, Trail};
 use crate::see::{Known, Moment, Reader, ALL};
 use crate::vm::host::{self, make};
 use crate::vm::jdk::items;
+use crate::vm::ours;
 use crate::vm::run::{Answer, Exc, Vm, R};
 use crate::vm::value::{Base, V};
 use std::sync::{Arc, Mutex};
@@ -57,7 +58,16 @@ struct Room {
 pub trait Scribe: std::marker::Send + Sync {
     /// The move as a diary has it.
     fn before(&self, user: &str, m: &serde_json::Value, at: u64);
-    fn after(&self, mark: u32, over: bool);
+    /// `late` if it took too long and was given up.
+    fn after(&self, mark: u32, over: bool, late: bool);
+}
+/// What is known of a move that is made again from a diary.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Pace {
+    /// It came to an end, however long that takes this time.
+    InTime,
+    /// It took too long. How far it came by then is not known, so it is given up at once.
+    Late,
 }
 
 pub struct Live {
@@ -70,6 +80,9 @@ pub struct Live {
     asked: Option<(String, &'static str, String)>,
     failures: u32,
     longest: Duration,
+    pace: Option<Pace>,
+    /// The last move took too long.
+    late: bool,
     pub over: bool,
     ended: Option<String>,
     /// Shows the game to those who play by the new protocol. The messages of the old one, which
@@ -106,19 +119,20 @@ fn quoted(t: &str) -> String {
 pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
-/// A time the way Gson writes a date.
-fn date(t: u64) -> String {
-    let t = t as i64;
-    let (days, s) = (t.div_euclid(86400), t.rem_euclid(86400));
-    // Days to a date, counting years from March so that a leap day comes last.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
+/// The year, month and day so many seconds after 1970 began.
+pub fn day(t: u64) -> (i64, i64, i64) {
+    // Counting years from March, so that a leap day comes last.
+    let z = (t / 86400) as i64 + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    let y = yoe + era * 400 + (m <= 2) as i64;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + (m <= 2) as i64, m, doy - (153 * mp + 2) / 5 + 1)
+}
+/// A time the way Gson writes a date.
+fn date(t: u64) -> String {
+    let ((y, m, d), s) = (day(t), t % 86400);
     let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m as usize - 1];
     let h = s / 3600;
     format!("{month} {d}, {y} {}:{:02}:{:02} {}", if h % 12 == 0 { 12 } else { h % 12 }, s / 60 % 60, s % 60, if h < 12 { "AM" } else { "PM" })
@@ -358,7 +372,7 @@ fn show(vm: &mut Vm, game: &V, desk: &Mutex<Desk>, kind: Sym, a: &[V]) -> R<()> 
 }
 
 /// Why a game ends that nobody is left in to answer anything. The computers would go on for a long time.
-const DESERTED: &str = "Only computers were left in the game";
+pub const DESERTED: &str = "Only computers were left in the game";
 /// Whether that is so. With one of them left, the game is about to end with a winner.
 fn deserted(vm: &mut Vm, game: &V, seats: &[u32], people: &[u32]) -> R<bool> {
     let mut still = |p: &u32| -> R<bool> {
@@ -390,7 +404,7 @@ impl Live {
                 eprintln!("[engine] could not show {kind}: {}", vm.describe(&e));
             }
             if matches!(a, [V::Enum(c, i), ..] if vm.class(*c).consts[*i as usize].str() == "UPDATE") && deserted(vm, &it, &seats, &people)? {
-                return Err(Exc::Fatal(DESERTED.into()));
+                return Err(Exc::Deserted);
             }
             Ok(())
         }));
@@ -420,7 +434,7 @@ impl Live {
             Ok(())
         }));
         let longest = if users.contains(&None) { LONGEST * 15 } else { LONGEST };
-        Live { name: String::new(), game, room, send, longest, asked: None, failures: 0, over: false, ended: None, desk: None, scribe: None, goals: vec![], manners: vec![], skips: vec![], always: vec![], trails: vec![], looked: None, round: None, free: (0, Instant::now()), began: None, more: false, moves: 0 }
+        Live { name: String::new(), game, room, send, longest, pace: None, late: false, asked: None, failures: 0, over: false, ended: None, desk: None, scribe: None, goals: vec![], manners: vec![], skips: vec![], always: vec![], trails: vec![], looked: None, round: None, free: (0, Instant::now()), began: None, more: false, moves: 0 }
     }
     pub fn vm(&mut self) -> &mut Vm {
         &mut self.game.vm
@@ -545,7 +559,7 @@ impl Live {
             self.say("", &format!("{} has joined the game", name.unwrap_or(w.user)), "ORANGE", "GAME");
         }
         self.tell("GAME_INIT", |v| v);
-        self.game.vm.deadline = Some(Instant::now() + self.longest);
+        self.hurry_up();
         let s = self.game.start();
         self.settle(s);
         self.show();
@@ -683,9 +697,25 @@ impl Live {
     }
     fn step(&mut self, a: Answer) {
         self.moves += 1;
-        self.game.vm.deadline = Some(Instant::now() + self.longest);
-        let s = self.game.answer(a);
+        self.make(a);
+    }
+    fn make(&mut self, a: Answer) {
+        self.hurry_up();
+        let s = if self.pace == Some(Pace::Late) { self.game.late(a) } else { self.game.answer(a) };
         self.settle(s);
+    }
+    /// Says how the next move went the first time, if it is one from a diary.
+    pub fn recalls(&mut self, pace: Option<Pace>) {
+        self.pace = pace;
+    }
+    /// Whether the last move was given up because it took too long.
+    pub fn was_late(&self) -> bool {
+        self.late
+    }
+    /// Gives the game as long as a move may take, unless it is known how that went.
+    fn hurry_up(&mut self) {
+        self.late = false;
+        self.game.vm.deadline = self.pace.is_none().then(|| Instant::now() + self.longest);
     }
 
     /// Someone follows the game from this seat, or watches it if there is none of that number.
@@ -720,7 +750,8 @@ impl Live {
         let (mut looked, mut until, before) = (None, None, round.as_ref().map_or(0, |r| r.now));
         let mut ended = None;
         let mut say = |o: &mut Open, m: &Moment, cards: auto::Cards, shown: bool| {
-            // Whoever plays somebody else's turn is asked for that player.
+            // Whoever plays somebody else's turn is asked for that player, whose main phase it then is.
+            let me = if o.ask.player != 0 { o.ask.player } else { me };
             if let Some(r) = round.as_mut().filter(|r| may && r.seat == seat) {
                 let l = Looked::new(n, seat, me, &o.ask, m, cards);
                 if let Some((said, u, did)) = r.says(&l).and_then(|(picks, u)| Some((o.take(&o.ask, &picks).ok()?, u, l.is_priority() && !picks.is_empty()))) {
@@ -784,8 +815,8 @@ impl Live {
     pub fn number(&self) -> u32 {
         self.moves + 1
     }
-    /// What the player in this seat has chosen. `heard` is called once that is understood, before
-    /// anything comes of it.
+    /// What the player in this seat has chosen. `heard` is called once that is understood and written
+    /// down, before anything comes of it.
     pub fn pick(&mut self, seat: usize, x: &proto::Answer, heard: impl FnOnce()) -> Result<(), Refused> {
         let (q, picks) = (x.q, &x.picks[..]);
         let late = || (Code::CODE_TOO_LATE, "that question is not open any more".to_string());
@@ -820,7 +851,6 @@ impl Live {
                 }
             }
         }
-        heard();
         self.free = (0, Instant::now());
         // To do something is to have done with a loop, one's own or somebody else's.
         if priority && !picks.is_empty() || round.is_some() {
@@ -850,19 +880,26 @@ impl Live {
             lock(&d).ask_again(seat);
             self.sorry("That could not be done.");
         }
-        self.run(next);
+        self.run(next, heard);
         Ok(())
     }
     /// Makes this move, and then every other that follows from what is known, until somebody has to be
-    /// asked.
-    fn run(&mut self, mut next: Option<Do>) {
+    /// asked. `heard` is called when the first is written down.
+    fn run(&mut self, mut next: Option<Do>, heard: impl FnOnce()) {
+        let mut heard = Some(heard);
         while let Some(x) = next.take() {
             let Some((user, p)) = self.asked.as_ref().zip(self.game.status.as_ref()).map(|(a, q)| (a.0.clone(), q.player)) else { break };
             self.note(&user, x.clone(), p);
+            if let Some(heard) = heard.take() {
+                heard();
+            }
             self.step(x.answer(p));
             next = self.follows();
             self.game.rest();
             self.noted();
+        }
+        if let Some(heard) = heard {
+            heard();
         }
     }
     /// What there is to say to the open question without asking anybody. If there is nothing, everyone is
@@ -885,18 +922,15 @@ impl Live {
     pub fn carry_on(&mut self) {
         if self.more {
             let next = self.follows();
-            self.run(next);
+            self.run(next, || {});
         }
     }
     /// Shows everyone the game, unless there is only one answer to its question.
     fn only(&mut self) -> Option<Do> {
         let seat = self.seat_asked();
         let may = seat.is_some() && self.is_free();
-        if !may && self.round.is_some() {
-            // It takes too long, or the game is over.
-            let r = self.round.take().unwrap();
-            r.leave(&mut self.trails[r.seat]);
-            self.interrupted(&r);
+        // It takes too long, or the game is over.
+        if !may && self.end_round() {
             self.present(false);
             return None;
         }
@@ -928,11 +962,7 @@ impl Live {
         }
         if until != Until::UNTIL_UNSPECIFIED || always.is_some() {
             let me = self.game.players[seat];
-            let at = self.aside(|vm, g| {
-                let top = if always.is_some() { let t = host::call_static(vm, "convoke.Look", "top", std::slice::from_ref(g))?; vm.str(&t)? } else { String::new() };
-                Ok((Spot::read(vm, g, me)?, top))
-            });
-            match at {
+            match self.spot(me, always.is_some()) {
                 Ok((at, top)) => {
                     let again = always.and_then(|a| auto::again(a, top, at.turn));
                     self.always[seat].retain(|a| a.1.is_none_or(|t| t == at.turn));
@@ -942,13 +972,20 @@ impl Live {
                     }
                     if until == Until::UNTIL_END_STEP && !self.manners[seat].ends {
                         // The game has to stop there for this to end there.
-                        self.settle_manner(seat, Manner { ends: true, ..self.manners[seat] });
+                        self.settle_manner(seat, Manner { ends: true, ..self.manners[seat] }, || {});
                     }
                 }
                 Err(e) => eprintln!("[engine] {}: cannot pass for them: {e}", self.name),
             }
         }
         self.tell_passing(seat);
+    }
+    /// Where the game is for this player, and what is on top of the stack if that is wanted.
+    fn spot(&mut self, me: u32, top: bool) -> Result<(Spot, String), String> {
+        self.aside(|vm, g| {
+            let top = if top { let t = host::call_static(vm, "convoke.Look", "top", std::slice::from_ref(g))?; vm.str(&t)? } else { String::new() };
+            Ok((Spot::read(vm, g, me)?, top))
+        })
     }
     fn tell_passing(&mut self, seat: usize) {
         if let Some(d) = &self.desk {
@@ -960,12 +997,16 @@ impl Live {
         let q = self.game.status.clone()?;
         let seat = self.seat_asked()?;
         let me = self.game.players[seat];
-        // A loop with a number is no draw.
-        if self.round.is_some() && q.text.contains("because of infinite looping") {
-            return Some(Do::No);
-        }
-        if q.player == me && ask::is_priority(&q) && self.round.as_ref().is_some_and(|r| r.lets(seat)) {
-            return Some(Do::No);
+        if let Some(r) = &self.round {
+            let lets = r.lets(seat);
+            // A loop with a number is no draw.
+            let answered = q.text.contains(ours::LOOPING) || lets && q.player == me && ask::is_priority(&q);
+            if answered {
+                let turn = self.turn();
+                if self.round.as_ref().is_some_and(|r| r.is_on(turn)) {
+                    return Some(Do::No);
+                }
+            }
         }
         // Whoever plays somebody else's turn is asked for them each time.
         if q.player != me || self.skips[seat].is_none() && self.always[seat].is_empty() && !self.manners[seat].ends || !self.is_free() {
@@ -975,11 +1016,7 @@ impl Live {
         if !fight && !ask::is_priority(&q) {
             return None;
         }
-        let at = self.aside(|vm, g| {
-            let top = if all { let t = host::call_static(vm, "convoke.Look", "top", std::slice::from_ref(g))?; vm.str(&t)? } else { String::new() };
-            Ok((Spot::read(vm, g, me)?, top))
-        });
-        let (at, top) = at.map_err(|e| eprintln!("[engine] {}: cannot pass for them: {e}", self.name)).ok()?;
+        let (at, top) = self.spot(me, all).map_err(|e| eprintln!("[engine] {}: cannot pass for them: {e}", self.name)).ok()?;
         if fight {
             let past = at.active == me && self.skips[seat].as_ref().is_some_and(|s| s.is_past_fighting(at.turn));
             // Unless some have to.
@@ -1002,29 +1039,44 @@ impl Live {
         self.manners[seat].is_no_stop(at.active == me, &at).then_some(Do::No)
     }
     /// How much the player in this seat wants to be asked from now on.
-    pub fn set(&mut self, seat: usize, x: &proto::Settings) {
+    pub fn set(&mut self, seat: usize, x: &proto::Settings, heard: impl FnOnce()) {
         let steps = |s: &buffa::MessageField<proto::Stops, buffa::Inline<proto::Stops>>| auto::steps(s.is_set().then(|| &**s));
         if self.over || self.manners.get(seat).is_none() {
-            return;
+            return heard();
         }
         let m = Manner { mine: steps(&x.mine), theirs: steps(&x.theirs), all: x.ask_all, ends: self.manners[seat].ends };
-        if m != self.manners[seat] {
-            self.settle_manner(seat, m);
+        if m == self.manners[seat] {
+            return heard();
         }
+        self.settle_manner(seat, m, heard);
     }
-    fn settle_manner(&mut self, seat: usize, m: Manner) {
+    fn settle_manner(&mut self, seat: usize, m: Manner, heard: impl FnOnce()) {
         let user = self.game.names[seat].clone();
         self.before(&user, serde_json::json!({"kind": "settings", "value": m.write()}));
+        heard();
         self.manner(&user, m);
         self.noted();
+    }
+    /// The turn it is, counting every player's.
+    fn turn(&mut self) -> u32 {
+        self.aside(|vm, g| {
+            let state = vm.call_str(g, "getState", &[])?;
+            let n = vm.call_str(&state, "getTurnNum", &[])?;
+            vm.int(&n)
+        }).unwrap_or(0).max(0) as u32
+    }
+    /// Has done with the loop somebody goes round, if anyone does.
+    fn end_round(&mut self) -> bool {
+        let Some(r) = self.round.take() else { return false };
+        r.leave(&mut self.trails[r.seat]);
+        self.interrupted(&r);
+        true
     }
     /// The same as it is done, and done again from a diary. The question that is open stays the same.
     pub fn manner(&mut self, user: &str, m: Manner) {
         let Some(seat) = self.game.names.iter().position(|n| n == user).filter(|s| !self.over && *s < self.manners.len()) else { return };
         self.manners[seat] = m;
-        self.game.vm.deadline = Some(Instant::now() + self.longest);
-        let s = self.game.answer(Answer::Act(self.game.players[seat], intern("STOPS"), Some(m.told())));
-        self.settle(s);
+        self.make(Answer::Act(self.game.players[seat], intern("STOPS"), Some(m.told())));
         self.game.rest();
     }
     /// The player in this seat wants to be asked again.
@@ -1037,12 +1089,7 @@ impl Live {
         self.tell_passing(seat);
         match &mut self.round {
             Some(r) if r.seat != seat => r.attend(seat),
-            Some(_) => {
-                let r = self.round.take().unwrap();
-                r.leave(&mut self.trails[seat]);
-                self.interrupted(&r);
-            }
-            None => {}
+            _ => drop(self.end_round()),
         }
         // If there is more to do, that comes to a question.
         if !self.more {
@@ -1050,20 +1097,23 @@ impl Live {
         }
     }
     /// The player in this seat gives up.
-    pub fn concede(&mut self, seat: usize) {
-        let (Some(user), Some(p)) = (self.game.names.get(seat).cloned(), self.game.players.get(seat).copied()) else { return };
+    pub fn concede(&mut self, seat: usize, heard: impl FnOnce()) {
+        let (Some(user), Some(p)) = (self.game.names.get(seat).cloned(), self.game.players.get(seat).copied()) else { return heard() };
         if self.over || self.desk.is_none() {
-            return;
+            return heard();
         }
         self.goals[seat].clear();
         self.skips[seat] = None;
         self.tell_passing(seat);
+        // The table is another one from here on, whoever's loop it was.
+        self.end_round();
         self.before(&user, serde_json::json!({"kind": "action", "value": "CONCEDE"}));
+        heard();
         self.step(Answer::Concede(p));
         let next = self.follows();
         self.game.rest();
         self.noted();
-        self.run(next);
+        self.run(next, || {});
     }
     /// Ends the game without a winner.
     pub fn stop(&mut self, why: &str) {
@@ -1104,7 +1154,7 @@ impl Live {
     fn noted(&mut self) {
         self.at(None);
         if let Some(s) = &self.scribe {
-            s.after(self.mark(), self.over);
+            s.after(self.mark(), self.over, self.late);
         }
     }
     /// What the open question's player has said already that answers it.
@@ -1160,7 +1210,11 @@ impl Live {
                     self.tell("GAME_UPDATE", |v| v);
                     return self.finish(&how);
                 }
-                Status::Failed(e) if e == DESERTED => return self.finish(DESERTED),
+                Status::Deserted => return self.finish(DESERTED),
+                Status::Late(e) => {
+                    self.late = true;
+                    s = Status::Failed(e);
+                }
                 Status::Failed(e) => {
                     eprintln!("[engine] {}: {e}", self.name);
                     self.failures += 1;
@@ -1173,15 +1227,15 @@ impl Live {
                     if self.failures >= TRIES {
                         return self.finish(&format!("Game stopped by an error: {}", e.lines().next().unwrap_or("")));
                     }
-                    self.game.vm.deadline = Some(Instant::now() + self.longest);
+                    self.game.vm.deadline = self.pace.is_none().then(|| Instant::now() + self.longest);
                     s = self.game.retreat();
                     match &s {
                         Status::Asking(q) => {
                             let q = q.clone();
                             return self.ask(&q);
                         }
-                        Status::Failed(_) => return self.finish("Game stopped by an error"),
-                        Status::Over => {}
+                        Status::Failed(_) | Status::Late(_) => return self.finish("Game stopped by an error"),
+                        Status::Over | Status::Deserted => {}
                     }
                 }
             }
@@ -1265,5 +1319,6 @@ mod tests {
         let c: serde_json::Value = serde_json::from_str(&chat("", "a \"b\"", "BLACK", "GAME", Some("T1.M1"), Some(1_766_620_800))).unwrap();
         assert_eq!((c["message"].as_str(), c["turnInfo"].as_str()), (Some("a \"b\""), Some("T1.M1")));
         assert_eq!(c["time"], "Dec 25, 2025 12:00:00 AM");
+        assert_eq!([0, 951_782_400, 951_868_800, 4_102_444_799].map(day), [(1970, 1, 1), (2000, 2, 29), (2000, 3, 1), (2099, 12, 31)]);
     }
 }

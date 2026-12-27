@@ -1,5 +1,6 @@
 package convoke.dice;
 
+import convoke.rules.Computers;
 import java.util.List;
 import mage.abilities.Ability;
 import mage.abilities.StaticAbility;
@@ -36,7 +37,7 @@ public class ExchangeRollAbility extends StaticAbility {
     static void use(Player player, List<Integer> results, Permanent permanent, Ability ability, Game game) {
         int power = permanent.getPower().getModifiedBaseValue();
         int toughness = permanent.getToughness().getModifiedBaseValue();
-        if (player.isComputer() || !player.chooseUse(Outcome.Benefit, "You rolled " + Rolls.texts(results) + ". Exchange a result with the base power ("
+        if (Computers.decides(player) || !player.chooseUse(Outcome.Benefit, "You rolled " + Rolls.texts(results) + ". Exchange a result with the base power ("
                 + power + ") or toughness (" + toughness + ") of " + permanent.getLogName() + "?", ability, game)) {
             return;
         }

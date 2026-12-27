@@ -112,6 +112,7 @@ struct Classes {
     double: Cls,
     half: Cls,
     option: Cls,
+    split: Cls,
     permanent: Cls,
     token: Cls,
     spell: Cls,
@@ -190,6 +191,7 @@ impl<'a> Reader<'a> {
             double: class("mage.cards.DoubleFacedCard")?,
             half: class("mage.cards.DoubleFacedCardHalf")?,
             option: class("mage.cards.CardWithSpellOption")?,
+            split: class("mage.cards.SplitCard")?,
             permanent: class("mage.game.permanent.Permanent")?,
             token: class("mage.game.permanent.PermanentToken")?,
             spell: class("mage.game.stack.Spell")?,
@@ -385,9 +387,28 @@ impl<'a> Reader<'a> {
         }
         Ok((card, notes))
     }
-    /// The same for a card with two sides or an adventure, with the other part in it.
+    /// The same for a card with two sides, two halves or an adventure, with the other part in it.
     fn whole(&mut self, c: &V) -> R<(Card, Vec<String>)> {
         let (mut card, notes) = self.look(c)?;
+        if self.vm.is_a(c, self.c.split)? {
+            let (left, right) = (self.get(c, "getLeftHalfCard")?, self.get(c, "getRightHalfCard")?);
+            let (left, right) = (self.look(&left)?.0, self.look(&right)?.0);
+            // XMage has the costs of both in one, and the rules of the right half after the left's.
+            card.cost = left.cost;
+            for r in right.rules.iter().rev() {
+                if let Some(i) = card.rules.iter().rposition(|x| x == r) {
+                    card.rules.remove(i);
+                }
+            }
+            card.other = right.into();
+            return Ok((card, notes));
+        }
+        // What it becomes is only made when it flips.
+        let flips = if self.is(c, "isFlipCard")? { self.text(c, "getFlipCardName")? } else { String::new() };
+        if !flips.is_empty() && flips != card.name {
+            card.other = Card { name: flips, set: card.set.clone(), number: card.number.clone(), ..Default::default() }.into();
+            return Ok((card, notes));
+        }
         let other = if self.vm.is_a(c, self.c.double)? {
             self.get(c, "getRightHalfCard")?
         } else if self.vm.is_a(c, self.c.option)? {
@@ -470,23 +491,30 @@ impl<'a> Reader<'a> {
         }
         let main = self.get(&card, "getMainCard")?;
         // As it is printed, since what it is now is a card without a name.
-        let mut out = self.printed(&main)?;
-        if self.vm.is_a(&main, self.c.double)? {
-            let right = self.get(&main, "getRightHalfCard")?;
-            let mut other = self.printed(&right)?;
-            other.back = true;
-            out.other = other.into();
-        }
-        Ok(self.known.number(&out))
-    }
-    fn printed(&mut self, c: &V) -> R<Card> {
         let was = std::mem::replace(&mut self.game, V::Null);
-        let out = self.look(c);
+        let out = self.whole(&main);
         self.game = was;
-        Ok(out?.0)
+        Ok(self.known.number(&out?.0))
+    }
+    /// The number of something face down with what it really is, for those who may know. That is what
+    /// `c` is or has under it.
+    fn beneath(&mut self, c: &V, now: &Card) -> R<u32> {
+        let n = self.under(c)?;
+        let Some(real) = self.known.look(n) else { return Ok(0) };
+        Ok(self.known.number(&Card { other: real.into(), ..now.clone() }))
+    }
+    /// How big a creature is.
+    fn size(&mut self, c: &V, card: &Card, o: &mut Object) -> R<()> {
+        if card.types.iter().any(|t| t == "Creature") {
+            for (what, to) in [("getPower", &mut o.power), ("getToughness", &mut o.toughness)] {
+                let v = self.get(c, what)?;
+                *to = Some(self.int(&v, "getValue")?);
+            }
+        }
+        Ok(())
     }
 
-    fn permanent(&mut self, p: &V, commanders: &[u32]) -> R<()> {
+    fn permanent(&mut self, p: &V) -> R<()> {
         let own = self.id(p, "getId")?;
         let id = self.main(own)?;
         let (owner, controller) = (self.id(p, "getOwnerId")?, self.id(p, "getControllerId")?);
@@ -503,7 +531,6 @@ impl<'a> Reader<'a> {
             card.back = self.vm.is_a(&c, self.c.half)? && self.is(&c, "isBackSide")?;
         }
         let counters = self.now(p, "getCounters")?;
-        let creature = card.types.iter().any(|t| t == "Creature");
         let mut o = Object {
             id,
             zone: Some(Zone::ZONE_BATTLEFIELD.into()),
@@ -516,7 +543,6 @@ impl<'a> Reader<'a> {
             flipped: Some(self.is(p, "isFlipped")?),
             phased_out: Some(!self.is(p, "isPhasedIn")?),
             copy: Some(self.is(p, "isCopy")?),
-            commander: Some(commanders.contains(&id)),
             damage: Some(self.int(p, "getDamage")?.max(0) as u32),
             counters: self.counters(&counters)?.into(),
             attached_to: Some(match self.id(p, "getAttachedTo")? {
@@ -526,23 +552,9 @@ impl<'a> Reader<'a> {
             notes: Texts { all: notes }.into(),
             ..Default::default()
         };
-        if creature {
-            for (what, to) in [("getPower", &mut o.power), ("getToughness", &mut o.toughness)] {
-                let v = self.get(p, what)?;
-                *to = Some(self.int(&v, "getValue")?);
-            }
-        }
+        self.size(p, &card, &mut o)?;
         let known = if hidden { self.lookers(p, controller)? } else { 0 };
-        let mut below = 0;
-        if known & self.need != 0 {
-            // They see what it is now and what it is really.
-            let n = self.under(p)?;
-            if let Some(real) = self.known.look(n) {
-                let mut both = card.clone();
-                both.other = real.into();
-                below = self.known.number(&both);
-            }
-        }
+        let below = if known & self.need != 0 { self.beneath(p, &card)? } else { 0 };
         o.card = Some(self.known.number(&card));
         self.put(Seen { object: o, to: ALL, known, card: below });
         Ok(())
@@ -570,23 +582,13 @@ impl<'a> Reader<'a> {
                 known = self.lookers(x, o.controller.unwrap_or(0))?;
                 let c = self.get(x, "getCard")?;
                 if known & self.need != 0 {
-                    let n = self.under(&c)?;
-                    if let Some(real) = self.known.look(n) {
-                        let mut both = card.clone();
-                        both.other = real.into();
-                        below = self.known.number(&both);
-                    }
+                    below = self.beneath(&c, &card)?;
                 }
             } else {
                 let c = self.vm.call_str(&g, "getCard", &[V::Id(source)])?;
                 card.back = self.vm.is_a(&c, self.c.half)? && self.is(&c, "isBackSide")?;
             }
-            if card.types.iter().any(|t| t == "Creature") {
-                for (what, to) in [("getPower", &mut o.power), ("getToughness", &mut o.toughness)] {
-                    let v = self.get(&as_cast, what)?;
-                    *to = Some(self.int(&v, "getValue")?);
-                }
-            }
+            self.size(&as_cast, &card, &mut o)?;
             o.card = Some(self.known.number(&card));
             o.notes = Texts { all: notes }.into();
             (ability, known, below)
@@ -641,7 +643,7 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn command(&mut self, x: &V, commanders: &[u32]) -> R<()> {
+    fn command(&mut self, x: &V) -> R<()> {
         let controller = self.id(x, "getControllerId")?;
         if self.vm.is_a(x, self.c.commander)? {
             let id = self.get(x, "getSourceId")?;
@@ -650,8 +652,7 @@ impl<'a> Reader<'a> {
             if !card.is_null() {
                 let id = self.card(&card, Zone::ZONE_COMMAND, ALL)?;
                 if let Some(&i) = self.out.at.get(&id) {
-                    let o = &mut self.out.objects[i].object;
-                    (o.controller, o.commander) = (Some(controller), Some(commanders.contains(&id)));
+                    self.out.objects[i].object.controller = Some(controller);
                 }
             }
             return Ok(());
@@ -889,12 +890,12 @@ impl<'a> Reader<'a> {
         }
         let command = self.get(&state, "getCommand")?;
         for x in self.list(&command)? {
-            self.command(&x, &commanders)?;
+            self.command(&x)?;
         }
         let field = self.get(&state, "getBattlefield")?;
         let all = self.get(&field, "getAllPermanents")?;
         for x in self.list(&all)? {
-            self.permanent(&x, &commanders)?;
+            self.permanent(&x)?;
         }
         // The stack has its newest first.
         let stack = self.get(&state, "getStack")?;
@@ -958,6 +959,12 @@ impl<'a> Reader<'a> {
         let to = asked | self.watchers();
         for x in if to & self.need != 0 { extra } else { &[] } {
             self.pile(x.title.clone(), &x.cards, to, true)?;
+        }
+        // Wherever they are, except for one in exile that nobody may know.
+        for o in self.out.objects.iter_mut().map(|s| &mut s.object).filter(|o| commanders.contains(&o.id)) {
+            if o.face_down != Some(true) || o.zone != Some(Zone::ZONE_EXILE.into()) {
+                o.commander = Some(true);
+            }
         }
         self.combat()?;
         self.stickers()?;

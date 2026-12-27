@@ -112,13 +112,15 @@ struct Writer<'a> {
     left: Vec<String>,
 }
 
-/// The game's turns, and the lines of the log that nothing was made of though they are not known to be
-/// of no use.
-pub fn rounds(about: &About, log: &[Event]) -> (Vec<Round>, Vec<String>) {
-    let lines: Vec<String> = log.iter().filter(|e| e.kind == event::Kind::KIND_LOG).map(|e| marked(e, &about.players)).collect();
-    // Whoever has not had a turn sits after the last who had, the way the players are listed.
+/// The log's lines with the players and the objects marked.
+fn lines(about: &About, log: &[Event]) -> Vec<String> {
+    log.iter().filter(|e| e.kind == event::Kind::KIND_LOG).map(|e| marked(e, &about.players)).collect()
+}
+/// The players' ids from seat 1 on. Whoever has not had a turn sits after the last who had, the way the
+/// players are listed.
+fn order(about: &About, lines: &[String]) -> Vec<u32> {
     let mut order: Vec<u32> = vec![];
-    for l in &lines {
+    for l in lines {
         if let Some(c) = like!(l, "^TURN \\d+ for {P}") {
             let id = c[0].parse().unwrap_or(0);
             if !order.contains(&id) {
@@ -129,6 +131,14 @@ pub fn rounds(about: &About, log: &[Event]) -> (Vec<Round>, Vec<String>) {
     let after = order.last().and_then(|id| about.players.iter().position(|p| p.id == *id)).map_or(0, |i| i + 1);
     let more: Vec<u32> = about.players.iter().cycle().skip(after).take(about.players.len()).map(|p| p.id).filter(|id| !order.contains(id)).collect();
     order.extend(more);
+    order
+}
+
+/// The game's turns, and the lines of the log that nothing was made of though they are not known to be
+/// of no use.
+pub fn rounds(about: &About, log: &[Event]) -> (Vec<Round>, Vec<String>) {
+    let lines = lines(about, log);
+    let order = order(about, &lines);
     let mut w = Writer { about, lives: vec![None; order.len()], order, rounds: vec![Round::default()], active: 0, out: vec![], x: None, under: None, left: vec![] };
     lines.iter().for_each(|l| w.line(l));
     if !about.lives.is_empty() {
@@ -457,28 +467,13 @@ impl std::fmt::Display for Entry {
 /// The whole file.
 pub fn write(about: &About, log: &[Event]) -> String {
     let (rounds, _) = rounds(about, log);
-    let mut seats: Vec<usize> = vec![];
-    // Whoever has a turn first is first; `rounds` knows, and the first line of each turn says it.
-    for l in log.iter().filter(|e| e.kind == event::Kind::KIND_LOG).map(|e| marked(e, &about.players)) {
-        if let Some(i) = like!(&l, "^TURN \\d+ for {P}").and_then(|c| about.players.iter().position(|p| p.id.to_string() == c[0])) {
-            if !seats.contains(&i) {
-                seats.push(i);
-            }
-        }
-    }
-    let after = seats.last().map_or(0, |i| i + 1);
-    for i in (0..about.players.len()).map(|i| (i + after) % about.players.len()) {
-        if !seats.contains(&i) {
-            seats.push(i);
-        }
-    }
+    let seats: Vec<&Player> = order(about, &lines(about, log)).iter().filter_map(|id| about.players.iter().find(|p| p.id == *id)).collect();
     let quoted = |t: &str| format!("\"{}\"", t.replace('"', "\"\""));
     let mut out = format!("[Game {}]\n[Date \"{}\"]\n", quoted(&about.kind), day(about.at));
-    for (n, i) in seats.iter().enumerate() {
-        let p = &about.players[*i];
+    for (n, p) in seats.iter().enumerate() {
         out += &format!("[Seat {} {}{}]\n", n + 1, quoted(&p.name), p.commanders.iter().map(|c| format!(" {}", quoted(c))).collect::<String>());
     }
-    let won: Vec<String> = seats.iter().enumerate().filter(|(_, i)| about.winners.contains(&about.players[**i].id)).map(|(n, _)| (n + 1).to_string()).collect();
+    let won: Vec<String> = seats.iter().enumerate().filter(|(_, p)| about.winners.contains(&p.id)).map(|(n, _)| (n + 1).to_string()).collect();
     if !won.is_empty() {
         out += &format!("[Won {}]\n", won.join(" "));
     }
@@ -517,14 +512,8 @@ pub fn text(rounds: &[Round]) -> String {
 }
 /// A day the way the calendar has it, from the seconds since 1970.
 fn day(at: u64) -> String {
-    let z = (at / 86400) as i64 + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + (m <= 2) as i64)
+    let (y, m, d) = crate::live::day(at);
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 // Reading.
@@ -849,6 +838,8 @@ mod tests {
     fn what_cannot_be_read_says_where() {
         assert_eq!(read("1.1  land Island; jump\n").unwrap_err(), "line 1: what is \"jump\"?");
         assert_eq!(read("cast Opt").unwrap_err(), "line 1: cast is no turn");
-        assert!(read("1.1  cast Opt -- drew a card\n[Diary]\nanything").is_ok());
+        let rounds = read("1.1  cast Opt -- drew a card\n[Diary]\nanything").unwrap();
+        let deeds: Vec<&Deed> = rounds.iter().flat_map(|r| &r.entries).map(|e| &e.deed).collect();
+        assert_eq!(deeds, [&Deed::Cast { what: "Opt".into(), how: vec![], at: vec![] }]);
     }
 }

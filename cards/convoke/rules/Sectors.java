@@ -42,7 +42,7 @@ public final class Sectors {
     }
 
     public static String choose(Player player, String message, Game game) {
-        if (player.isComputer()) {
+        if (Computers.decides(player)) {
             return NAMES[RandomUtil.nextInt(NAMES.length)];
         }
         Choice choice = new ChoiceImpl(true);
@@ -53,7 +53,7 @@ public final class Sectors {
 
     /** A state-based action: who controls a creature that is in no sector assigns it to one. GameImpl asks each time. */
     public static boolean assign(Game game) {
-        if (game.getState().getWatcher(SpaceSculptorWatcher.class) == null) {
+        if (!SpaceSculptorWatcher.isNeeded(game)) {
             return false;
         }
         Permanent sculptor = null;

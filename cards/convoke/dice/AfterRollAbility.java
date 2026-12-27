@@ -1,5 +1,6 @@
 package convoke.dice;
 
+import convoke.rules.Computers;
 import mage.abilities.StaticAbility;
 import mage.abilities.costs.Cost;
 import mage.abilities.effects.common.InfoEffect;
@@ -38,7 +39,7 @@ public class AfterRollAbility extends StaticAbility {
         String key = "after a roll " + permanent.getId() + permanent.getZoneChangeCounter(game);
         Object used = onceEachTurn ? game.getState().getValue(key) : null;
         // A computer player makes the most of a die that is one short of it, and nothing else.
-        if (used != null && (Integer) used == game.getTurnNum() || player.isComputer() && result != sides - 1) {
+        if (used != null && (Integer) used == game.getTurnNum() || Computers.decides(player) && result != sides - 1) {
             return result;
         }
         Cost cost = price.copy();
@@ -51,7 +52,7 @@ public class AfterRollAbility extends StaticAbility {
         if (onceEachTurn) {
             game.getState().setValue(key, game.getTurnNum());
         }
-        boolean more = player.isComputer() || player.chooseUse(Outcome.Benefit, "You rolled " + result + ". Increase or decrease it?", null, "Increase", "Decrease", this, game);
+        boolean more = Computers.decides(player) || player.chooseUse(Outcome.Benefit, "You rolled " + result + ". Increase or decrease it?", null, "Increase", "Decrease", this, game);
         int now = more ? result + 1 : result - 1;
         game.informPlayers(player.getLogName() + (more ? " increases " : " decreases ") + result + " to " + now + CardUtil.getSourceLogName(game, this));
         return now;

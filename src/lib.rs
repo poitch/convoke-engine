@@ -17,6 +17,7 @@ pub mod live;
 pub mod manners;
 pub mod load;
 pub mod notate;
+pub mod post;
 #[rustfmt::skip]
 #[allow(clippy::all)]
 pub mod proto;

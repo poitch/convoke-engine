@@ -22,7 +22,6 @@ pub struct Server {
     args: Vec<String>,
     /// What it is started with, and what is said when dialling it.
     key: Option<String>,
-    open: bool,
 }
 pub fn address() -> Res<String> {
     std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.to_string()).map_err(|e| e.to_string())
@@ -37,7 +36,11 @@ impl Server {
             c.env("ENGINE_KEY", k);
         }
         let child = c.spawn().map_err(|e| e.to_string())?;
-        Ok(Server { child, at: at.into(), args: args.to_vec(), key: key.map(String::from), open: false })
+        Ok(Server { child, at: at.into(), args: args.to_vec(), key: key.map(String::from) })
+    }
+    /// By the shell's own `kill`: a small system may have no other.
+    pub fn signal(&self, s: &str) -> bool {
+        Command::new("sh").args(["-c", &format!("kill {s} {}", self.child.id())]).status().is_ok_and(|s| s.success())
     }
     /// Kills it as the system would, with no chance to put anything in order.
     pub fn kill(&mut self) {
@@ -45,15 +48,13 @@ impl Server {
         let _ = self.child.wait();
     }
     pub fn again(&mut self) -> Res<()> {
-        let open = self.open;
         *self = Server::start(&self.at.clone(), &self.args.clone(), self.key.clone().as_deref())?;
-        self.open = open;
         Ok(())
     }
     pub fn dial(&mut self) -> Res<Wire> {
         let until = Instant::now() + Duration::from_secs(20);
         loop {
-            match Wire::with(&self.at, self.key.as_deref().filter(|_| !self.open), true) {
+            match Wire::with(&self.at, self.key.as_deref(), true) {
                 Ok(w) => return Ok(w),
                 Err(e) if Instant::now() > until || self.child.try_wait().is_ok_and(|x| x.is_some()) => return Err(e),
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
@@ -291,7 +292,7 @@ fn seat(wire: &mut Wire, tables: &[Vec<Seat>], what: &str) -> Res<Vec<Game>> {
 fn hub(mut wire: Wire, tables: &[Vec<Seat>], seed: u64) -> Res<Hub> {
     let games = seat(&mut wire, tables, &format!("crash_{seed}"))?;
     let mut rng = Heap::default();
-    rng.rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    rng.seed(seed);
     Ok(Hub { wire, games, bots: HashMap::new(), rng, refused: 0, sent: HashMap::new() })
 }
 /// Where what the players are shown is not what they were shown before.
@@ -443,8 +444,7 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     args.extend(engines.iter().map(|e| e.at.clone()));
     args.extend(["--wait".into(), WAIT.to_string()]);
     let mut router = Server::start(&address()?, &args, Some(&key))?;
-    // A client of the router does not know the key, or that there is one.
-    router.open = true;
+
     let mut faults: Vec<String> = vec![];
     let mut check = |ok: bool, what: String| {
         println!("{}  {what}", if ok { "ok  " } else { "FAIL" });
@@ -455,10 +455,12 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     for e in &mut engines {
         e.dial()?;
     }
-    let refused = Wire::with(&engines[0].at, Some("not the key"), true).is_err() && Wire::with(&engines[0].at, None, true)?.ask(json!({"op": "status"})).is_err();
-    check(refused, "an engine with a key says nothing without it".into());
+    let wire = router.dial()?;
+    let refused = |at: &str| -> Res<bool> { Ok(Wire::with(at, Some("not the key"), true).is_err() && Wire::with(at, None, true)?.ask(json!({"op": "status"})).is_err()) };
+    check(refused(&engines[0].at)?, "an engine with a key says nothing without it".into());
+    check(refused(&router.at)?, "and neither does the router in front of it".into());
 
-    let mut hub = hub(router.dial()?, tables, seed)?;
+    let mut hub = hub(wire, tables, seed)?;
     hub.play(play)?;
     let on = |hub: &Hub, name: &str| -> Vec<usize> { (0..hub.games.len()).filter(|i| ids::engine(&hub.games[*i].id) == Some(name) && hub.games[*i].end.is_none()).collect() };
     let spread: Vec<usize> = names.iter().map(|n| on(&hub, n).len()).collect();
@@ -491,17 +493,16 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     }
 
     // One hangs, which looks like a machine that lost its power, and then goes on.
-    // The shell's own `kill`: a small system may have no other.
-    let signal = |e: &Server, s: &str| Command::new("sh").args(["-c", &format!("kill {s} {}", e.child.id())]).status().is_ok_and(|s| s.success());
+
     let its = on(&hub, "west");
     let answers = |hub: &Hub| its.iter().map(|g| hub.games[*g].answers).collect::<Vec<_>>();
-    let stopped = signal(&engines[1], "-STOP");
+    let stopped = engines[1].signal("-STOP");
     let (start, mut seen) = (Instant::now(), false);
     while !seen && start.elapsed() < Duration::from_secs(14) {
         hub.play(Duration::from_millis(200))?;
         seen = hub.wire.ask(json!({"op": "status"}))?["up"] == json!(2);
     }
-    let (noticed, _) = (start.elapsed(), signal(&engines[1], "-CONT"));
+    let (noticed, _) = (start.elapsed(), engines[1].signal("-CONT"));
     let before = answers(&hub);
     hub.whole()?;
     hub.play(play)?;

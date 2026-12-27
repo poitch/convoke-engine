@@ -2,11 +2,13 @@ package convoke.rules;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import mage.abilities.Mode;
 import mage.abilities.SpellAbility;
 import mage.abilities.effects.Effect;
+import mage.abilities.effects.common.DestroyTargetEffect;
 import mage.constants.SubType;
 import mage.filter.StaticFilters;
 import mage.game.Game;
@@ -15,8 +17,10 @@ import mage.game.stack.Spell;
 import mage.target.Target;
 
 /**
- * Whether a spell would destroy a land of a player. Nothing tells before it happens, so this reads what the spell
- * says it destroys, and compares that with its targets and with the lands.
+ * Whether a spell would destroy a land of a player. What destroys its targets says which those are. Of anything else
+ * nothing tells before it happens: the filter of what destroys "all" of something is its own, and many cards have an
+ * effect of their own. So for those this reads what the spell says it destroys, and compares that with its targets
+ * and with the lands.
  */
 public final class WouldDestroy {
 
@@ -33,6 +37,13 @@ public final class WouldDestroy {
                     targets.addAll(target.getTargets());
                 }
                 for (Effect effect : mode.getEffects()) {
+                    if (effect instanceof DestroyTargetEffect) {
+                        List<UUID> destroyed = effect.getTargetPointer().getTargets(game, ability);
+                        if (lands.stream().anyMatch(land -> destroyed.contains(land.getId()))) {
+                            return true;
+                        }
+                        continue;
+                    }
                     String text = effect.getText(mode);
                     if (text == null) {
                         continue;

@@ -26,6 +26,8 @@ impl Case {
 pub struct Outcome {
     /// Nothing if it passed; otherwise the reason, then where.
     pub failed: Option<String>,
+    /// It was cut off, so it might pass with more time.
+    pub late: bool,
     pub time: Duration,
     pub ops: u64,
 }
@@ -126,11 +128,12 @@ pub fn run(p: &Arc<Program>, case: &Case, until: Instant) -> Outcome {
         Ok(())
     };
     let r = go(&mut vm);
+    let late = matches!(r, Err(Exc::Late(_)));
     let failed = match (r, case.expects) {
         (Ok(()), None) => None,
         (Ok(()), Some(x)) => Some(format!("ended without the {x} it should")),
         (Err(Exc::Throw(e)), Some(x)) if p.find(x).or_else(|| p.known(intern(x.str()))).is_some_and(|c| vm.is_a(&e, c).unwrap_or(false)) => None,
         (Err(e), _) => Some(vm.describe(&e)),
     };
-    Outcome { failed, time: start.elapsed(), ops }
+    Outcome { failed, late, time: start.elapsed(), ops }
 }

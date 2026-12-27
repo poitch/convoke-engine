@@ -89,7 +89,13 @@ const CHANGED: &str = "if (rollDiceEvent.getRollDieType() == RollDieType.NUMERIC
             }
         }
         // raise affected roll events";
+/// What some of XMage's questions begin with that are known by their words. A change of XMage's there
+/// is noticed like any other.
+pub const LOOPING: &str = "Draw game because of infinite looping?";
+pub const LOOK_AT: &str = "Look at ";
 pub const PATCHES: &[Patch] = &[
+    patch("mage.game.GameImpl", 1, LOOPING, LOOPING),
+    patch("mage.players.PlayerImpl", 1, "lookMessage = \"Look at \" +", "lookMessage = \"Look at \" +"),
     patch("mage.view.PlayerView", 3, SEEN, SHARED),
     patch("mage.view.CardsView", 1, SEEN, SHARED),
     patch("mage.view.ExileView", 1, SEEN, SHARED),

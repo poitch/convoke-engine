@@ -8,17 +8,18 @@
 //! Each client has its own connection to each engine. When an engine goes down the client is not
 //! cut off: the router waits for the engine, has it show every open question again, and says so if
 //! a game did not come back.
+use crate::desk::{lock, Out};
 use crate::door;
 use crate::ids;
+use crate::post::{admit, requests, sender};
 use crate::relay;
 use crate::server::PATIENCE;
 use crate::wire::{dial, hello, Wire};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -225,6 +226,11 @@ impl Router {
     pub fn gave(&self, i: usize) {
         self.engines[i].given.fetch_add(1, Ordering::SeqCst);
     }
+    /// Whether an engine has been away for so long that its games will not come back.
+    pub fn has_lost(&self, i: usize) -> bool {
+        let s = lock(&self.engines[i].seen);
+        !s.up && s.since.elapsed() > self.wait
+    }
     /// Whether a connection of that age is to an engine that went silent since.
     pub fn is_silent(&self, i: usize, began: Instant) -> bool {
         let s = self.engines[i].seen.lock().unwrap();
@@ -248,27 +254,13 @@ impl Router {
             Some(false) => {}
             None => return,
         }
-        let (tx, rx) = channel::<Vec<u8>>();
-        std::thread::spawn(move || {
-            let mut w = BufWriter::with_capacity(1 << 16, out);
-            while let Ok(l) = rx.recv() {
-                let mut next = Some(l);
-                // Whatever has gathered goes out together.
-                while let Some(l) = next {
-                    if w.write_all(&l).is_err() {
-                        return;
-                    }
-                    next = rx.try_recv().ok();
-                }
-                if w.flush().is_err() {
-                    return;
-                }
-            }
-        });
+        // It gets in by the same key as at an engine, since the router uses its own from here on.
+        let Some(first) = admit(&mut from, &out, self.key.as_deref()) else { return };
+        let Some(out) = sender(&out, b"") else { return };
         self.clients.fetch_add(1, Ordering::Relaxed);
         let s = Arc::new(Client {
             lines: self.engines.iter().map(|_| Default::default()).collect(),
-            router: self.clone(), out: tx, users: Default::default(), games: Default::default(), waiting: Default::default(), own: Default::default(), done: Default::default(),
+            router: self.clone(), out, users: Default::default(), games: Default::default(), waiting: Default::default(), own: Default::default(), done: Default::default(),
         });
         for i in 0..self.engines.len() {
             let s = s.clone();
@@ -283,12 +275,7 @@ impl Router {
         });
         // What a client says first is often about a game it knows.
         soon(|| (0..s.lines.len()).all(|i| !self.engines[i].seen.lock().unwrap().up || s.lines[i].lock().unwrap().out.is_some()));
-        for l in from.lines() {
-            let Ok(l) = l else { break };
-            if let Ok(r) = serde_json::from_str::<Value>(&l) {
-                s.handle(r);
-            }
-        }
+        first.into_iter().chain(requests(from)).for_each(|r| s.handle(r));
         // It may have said its last and still be listening.
         soon(|| s.waiting.lock().unwrap().is_empty() && s.lines.iter().all(|l| l.lock().unwrap().asked.is_empty()));
         s.done.store(true, Ordering::SeqCst);
@@ -323,7 +310,7 @@ struct Game {
 }
 struct Client {
     router: Arc<Router>,
-    out: Sender<Vec<u8>>,
+    out: Out,
     lines: Vec<Mutex<Line>>,
     users: Mutex<HashSet<String>>,
     /// The games this client has heard of, until they end.
@@ -367,7 +354,7 @@ fn event(line: &[u8]) -> Option<(&str, &str)> {
 
 impl Client {
     fn say(&self, v: Value) {
-        let _ = self.out.send(format!("{v}\n").into_bytes());
+        (self.out)(format!("{v}\n").into_bytes().into());
     }
     fn answer(&self, r: &Value, v: Value) {
         self.say(json!({"id": r["id"], "result": v, "ok": true}));
@@ -543,7 +530,7 @@ impl Client {
                     _ => {}
                 }
             }
-            let _ = self.out.send(line);
+            (self.out)(line.into());
         }
     }
     /// The engine is gone, or the way to it. Nothing asked of it will be answered.
@@ -598,10 +585,7 @@ impl Client {
                         continue;
                     }
                     mark(&id, true);
-                    let s = self.router.engines[i].seen.lock().unwrap();
-                    let gone = !s.up && s.since.elapsed() > self.router.wait;
-                    drop(s);
-                    if gone {
+                    if self.router.has_lost(i) {
                         self.over(&id);
                     }
                 }

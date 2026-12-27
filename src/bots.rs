@@ -165,7 +165,7 @@ pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> std:
     let mut from = BufReader::with_capacity(1 << 20, socket.try_clone()?);
     let mut out = Report { games: tables.len(), ..Default::default() };
     let mut rng = Heap::default();
-    rng.rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    rng.seed(seed);
     let mut bots: HashMap<String, Bot> = HashMap::new();
     let mut sent = 0u64;
     let mut asked: HashMap<String, Instant> = HashMap::new();
@@ -335,7 +335,7 @@ pub fn bench(live: impl FnOnce(crate::live::Send) -> crate::live::Live, users: u
     let to = sent.clone();
     let mut live = live(Arc::new(move |u, m, d| to.lock().unwrap().push((u.into(), m.into(), d.into()))));
     let mut rng = Heap::default();
-    rng.rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    rng.seed(seed);
     let mut bots: HashMap<String, Bot> = HashMap::with_capacity(users);
     let mut known = HashMap::new();
     let mut out = Bench { answers: 0, turn: 0, bytes: 0, over: false, print: 0, took: Duration::ZERO };

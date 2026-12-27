@@ -132,7 +132,7 @@ pub fn printing(p: &Program, l: &Line) -> Option<u32> {
 /// Decks of random cards that a commander's colours allow, to meet as much of the card pool as possible.
 pub fn random_seats(p: &Program, n: usize, seed: u64) -> Vec<Seat> {
     let mut rng = crate::vm::value::Heap::default();
-    rng.rng = seed.wrapping_mul(0x9E37_79B9);
+    rng.seed(seed);
     let (all, facts) = (p.data.cards(), p.data.facts());
     let mut classes: Vec<Sym> = facts.by_class.keys().copied().filter(|c| !facts.by_class[c].types.is_empty()).collect();
     classes.sort_by_key(|c| c.str());
@@ -190,7 +190,11 @@ impl Question {
 pub enum Status {
     Asking(Question),
     Over,
+    /// Nobody is left who could be asked anything, and the others would go on for a long time.
+    Deserted,
     Failed(String),
+    /// It took too long, which says nothing about another time.
+    Late(String),
 }
 
 pub struct Game {
@@ -227,6 +231,11 @@ impl Game {
         let out = self.vm.answer(a);
         self.settle(out)
     }
+    /// As if this answer had taken too long.
+    pub fn late(&mut self, a: Answer) -> Status {
+        let out = self.vm.late(a);
+        self.settle(out)
+    }
     /// Makes itself small until the next answer comes, which can be a long time.
     pub fn rest(&mut self) {
         self.news.clear();
@@ -248,6 +257,8 @@ impl Game {
         self.news = self.vm.news();
         match out {
             Out::Done(_) => Status::Over,
+            Out::Fail(Exc::Deserted) => Status::Deserted,
+            Out::Fail(Exc::Late(e)) => Status::Late(e),
             Out::Fail(e) => Status::Failed(self.vm.describe(&e)),
             Out::Ask => {
                 let q = self.news.iter().rev().find(|e| !matches!(e.kind.str(), "fireTableEvent" | "log" | "informPlayer"));
@@ -378,9 +389,13 @@ pub fn faults(prog: &Arc<Program>, kind: &str, deck: &Deck) -> Result<Vec<String
         Ok(out)
     };
     let mut out = go(&mut vm).map_err(|e| vm.describe(&e))?;
-    out.extend(sticker_faults(&deck.stickers));
-    let attractions = deck.cards.iter().filter_map(|l| printing(prog, l).filter(|&i| attraction(prog, i)).map(|i| (prog.data.cards().cards[i as usize].name.as_str(), l.count)));
-    out.extend(attraction_faults(&attractions.collect::<Vec<_>>()));
+    out.extend(unknown_sheets(&deck.stickers));
+    // A deck of any kind may have any number of them.
+    if !kind.contains("Freeform") {
+        out.extend(sticker_faults(&deck.stickers));
+        let attractions = deck.cards.iter().filter_map(|l| printing(prog, l).filter(|&i| attraction(prog, i)).map(|i| (prog.data.cards().cards[i as usize].name.as_str(), l.count)));
+        out.extend(attraction_faults(&attractions.collect::<Vec<_>>()));
+    }
     Ok(out)
 }
 /// An Attraction deck of a constructed deck has at least ten cards, no two with the same name.
@@ -399,12 +414,16 @@ fn attraction_faults(attractions: &[(&str, u32)]) -> Vec<String> {
     }
     out
 }
+fn sheet(name: &str) -> Option<usize> {
+    crate::vm::ours::sheets().iter().position(|k| k.eq_ignore_ascii_case(name))
+}
+fn unknown_sheets(stickers: &[String]) -> Vec<String> {
+    stickers.iter().filter(|n| sheet(n).is_none()).map(|n| format!("Stickers: no sheet is called {n}")).collect()
+}
 /// Rule 123.2a: at least ten sheets, no two the same.
 fn sticker_faults(stickers: &[String]) -> Vec<String> {
-    let known = crate::vm::ours::sheets();
-    let find = |n: &String| known.iter().position(|k| k.eq_ignore_ascii_case(n));
-    let mut out: Vec<String> = stickers.iter().filter(|n| find(n).is_none()).map(|n| format!("Stickers: no sheet is called {n}")).collect();
-    let mut found: Vec<usize> = stickers.iter().filter_map(find).collect();
+    let mut out = vec![];
+    let mut found: Vec<usize> = stickers.iter().filter_map(|n| sheet(n)).collect();
     found.sort_unstable();
     if found.windows(2).any(|w| w[0] == w[1]) {
         out.push("Stickers: all sheets have to be different".into());
@@ -484,8 +503,9 @@ mod tests {
         let all = crate::vm::ours::sheets();
         assert_eq!(sticker_faults(&[]), [""; 0]);
         assert_eq!(sticker_faults(&all[..10]), [""; 0]);
-        let few = sticker_faults(&[all[0].to_lowercase(), all[0].clone(), "Nobody Knows This".into()]);
-        assert_eq!(few, ["Stickers: no sheet is called Nobody Knows This", "Stickers: all sheets have to be different", "Stickers: at least 10 different sheets, not 1"]);
+        let few = [all[0].to_lowercase(), all[0].clone(), "Nobody Knows This".into()];
+        assert_eq!(unknown_sheets(&few), ["Stickers: no sheet is called Nobody Knows This"]);
+        assert_eq!(sticker_faults(&few), ["Stickers: all sheets have to be different", "Stickers: at least 10 different sheets, not 1"]);
     }
 
     #[test]

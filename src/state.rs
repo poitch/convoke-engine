@@ -42,9 +42,9 @@ impl<T: Clone + Default + PartialEq + buffa::DefaultInstance> Slot for MessageFi
     }
 }
 
-/// `$each` is done for every field but the number.
+/// Those after the `;` say something by being there, also if they are 0.
 macro_rules! fields {
-    ($t:ident: $($f:ident)*) => {
+    ($t:ident: $($f:ident)*; $($p:ident)*) => {
         impl Piece for $t {
             fn id(&self) -> u32 {
                 self.id
@@ -56,12 +56,17 @@ macro_rules! fields {
                     out.$f = self.$f.said();
                     any = true;
                 })*
+                $(if self.$p != was.$p && self.$p.is_some() {
+                    out.$p = self.$p;
+                    any = true;
+                })*
                 any.then_some(out)
             }
             fn take(&mut self, new: &$t) {
                 $(if new.$f.is_said() {
                     self.$f = if new.$f.blank() { Default::default() } else { new.$f.clone() };
                 })*
+                $(self.$p = new.$p.or(self.$p);)*
             }
             fn trim(&mut self) {
                 $(if self.$f.blank() {
@@ -80,9 +85,9 @@ trait Piece: Clone + Default {
     /// Leaves out what says nothing.
     fn trim(&mut self);
 }
-fields!(Player: name life hand library mana counters titles out spells wounds computer sheets attractions);
+fields!(Player: name life hand library mana counters titles out spells wounds computer sheets; attractions);
 fields!(Object: zone card owner controller order tapped sick face_down transformed flipped phased_out copy commander power toughness damage
-    counters attached_to attacking blocking targets source x pile notes stickers);
+    counters attached_to attacking blocking targets source x pile notes stickers;);
 
 /// Makes a whole state say each thing in one way, so that equal ones are equal.
 pub fn trim(s: &mut State) {
@@ -243,6 +248,24 @@ mod tests {
         let third = passes(&mut own, &second, &next);
         assert!(!own.piles.is_set());
         assert!(passes(&mut own, &third, &first) == first);
+    }
+
+    #[test]
+    fn an_empty_attraction_deck_is_not_none() {
+        let none = State { whole: true, ..Default::default() };
+        let mut own = State::default();
+        apply(&mut own, &none);
+        let mut s = whole(vec![]);
+        s.players.push(Player { id: 2, attractions: Some(1), ..Default::default() });
+        let first = passes(&mut own, &none, &s);
+        s.players[1].attractions = Some(0);
+        let last = passes(&mut own, &first, &s);
+        assert_eq!((last.players[0].attractions, last.players[1].attractions), (None, Some(0)));
+        // And so it is for whoever comes only now.
+        let mut late = State::default();
+        apply(&mut late, &none);
+        passes(&mut late, &none, &s);
+        assert_eq!(late.players[1].attractions, Some(0));
     }
 
     #[test]

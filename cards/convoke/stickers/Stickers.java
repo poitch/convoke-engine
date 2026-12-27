@@ -1,5 +1,6 @@
 package convoke.stickers;
 
+import convoke.rules.Computers;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -255,7 +256,7 @@ public final class Stickers implements Copyable<Stickers> {
             return null;
         }
         Sticker sticker;
-        if (player.isComputer()) {
+        if (Computers.decides(player)) {
             sticker = best(choices, to, game);
         } else {
             Choice choice = new ChoiceImpl(false);
@@ -297,7 +298,7 @@ public final class Stickers implements Copyable<Stickers> {
             return null;
         }
         Permanent to = null;
-        if (player.isComputer()) {
+        if (Computers.decides(player)) {
             int most = Integer.MIN_VALUE;
             for (Permanent permanent : permanents) {
                 int worth = worth(best(choices, permanent, game), permanent, game);
@@ -401,7 +402,7 @@ public final class Stickers implements Copyable<Stickers> {
         }
         int words = words(name).size();
         Player player = to instanceof Permanent ? game.getPlayer(((Permanent) to).getControllerId()) : owner;
-        if (words == 0 || player == null || player.isComputer()) {
+        if (words == 0 || player == null || Computers.decides(player)) {
             return 0;
         }
         Choice choice = new ChoiceImpl(true);

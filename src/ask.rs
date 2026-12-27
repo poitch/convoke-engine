@@ -7,6 +7,7 @@ use crate::java::sym::{intern, Sym};
 use crate::proto::{ask::Kind, choice::Act, Ask, Choice, Pick, Zone};
 use crate::see::{plain, Extra, Reader};
 use crate::vm::host;
+use crate::vm::ours;
 use crate::vm::run::{uuid_parse, Answer, R};
 use crate::vm::value::{Base, V};
 use std::collections::VecDeque;
@@ -267,6 +268,8 @@ pub fn read(r: &mut Reader, q: &Question) -> R<(Open, Vec<Extra>)> {
     if let Some(a) = given(r, q, "mage.abilities.Ability")? {
         ask.object = from(r, &a)?;
     }
+    // There is no such button. What they may see they are shown.
+    ask.text = ask.text.replace(" Use switch hands button to view opponent's hand.", "");
     if ask.object != 0 && ask.text.contains("{this}") {
         ask.text = ask.text.replace("{this}", &r.name(ask.object)?);
     }
@@ -278,6 +281,7 @@ pub fn read(r: &mut Reader, q: &Question) -> R<(Open, Vec<Extra>)> {
             ask.kind = Kind::KIND_PRIORITY.into();
             (ask.min, ask.may_pass) = (0, true);
             let who = acting(r, q)?;
+            ask.player = r.id(&who, "getId")?;
             let zone = host::constant(r.vm, "mage.constants.Zone", "ALL")?;
             let list = r.vm.call_str(&who, "getPlayable", &[game.clone(), V::Bool(true), zone, V::Bool(false)])?;
             let mut ways = vec![];
@@ -488,6 +492,13 @@ pub fn read(r: &mut Reader, q: &Question) -> R<(Open, Vec<Extra>)> {
                     hidden = hidden || unseen(r, c, q.player)?;
                 }
             }
+            // Whoever has an Opposition Agent is asked in their own name, but the search is the other's.
+            if let (Some(c), Some(a)) = (shown.first(), given(r, q, "mage.abilities.Ability")?) {
+                let whose = r.id(c, "getOwnerId")?;
+                if whose != q.player && r.zone_of(c)? == Zone::ZONE_LIBRARY && r.id(&a, "getControllerId")? == whose && under(r, q.player, whose)? {
+                    ask.player = whose;
+                }
+            }
             if hidden {
                 extra.push(Extra { title: ask.text.lines().next().unwrap_or("").into(), cards: shown });
             }
@@ -617,9 +628,9 @@ pub fn read(r: &mut Reader, q: &Question) -> R<(Open, Vec<Extra>)> {
                 ask.choices.push(c);
             }
             // What there is to say if somebody says nothing has to fit.
-            let mut left = ask.min - ask.choices.iter().map(|c| c.number).sum::<i32>();
+            let mut left = ask.choices.iter().fold(ask.min, |n, c| n.saturating_sub(c.number));
             for c in &mut ask.choices {
-                let more = left.clamp(0, c.max - c.number);
+                let more = left.clamp(0, c.max.saturating_sub(c.number).max(0));
                 c.number += more;
                 left -= more;
             }
@@ -651,11 +662,14 @@ fn acting(r: &mut Reader, q: &Question) -> R<V> {
     let state = r.get(&game, "getState")?;
     let who = r.id(&state, "getPriorityPlayerId")?;
     let asked = r.vm.call_str(&game, "getPlayer", &[V::Id(q.player)])?;
-    if who == 0 || who == q.player {
-        return Ok(asked);
-    }
-    let theirs = r.get(&asked, "getPlayersUnderYourControl")?;
-    if r.ids(&theirs)?.contains(&who) { r.vm.call_str(&game, "getPlayer", &[V::Id(who)]) } else { Ok(asked) }
+    if who != 0 && who != q.player && under(r, q.player, who)? { r.vm.call_str(&game, "getPlayer", &[V::Id(who)]) } else { Ok(asked) }
+}
+/// Whether the first of two players decides for the second just now.
+fn under(r: &mut Reader, first: u32, second: u32) -> R<bool> {
+    let game = r.game.clone();
+    let first = r.vm.call_str(&game, "getPlayer", &[V::Id(first)])?;
+    let theirs = r.get(&first, "getPlayersUnderYourControl")?;
+    Ok(r.ids(&theirs)?.contains(&second))
 }
 fn controlled(r: &mut Reader, permanent: u32, by: u32) -> R<bool> {
     let g = r.game.clone();
@@ -700,7 +714,11 @@ impl Open {
     pub fn take(&self, sent: &Ask, picks: &[Pick]) -> Result<Said, String> {
         let ask = &self.ask;
         if picks.is_empty() && !matches!(self.form, Form::Fight(..)) {
-            return if ask.may_pass { Ok((Some(self.none.clone()), None)) } else { Err("something has to be picked".into()) };
+            if ask.may_pass {
+                return Ok((Some(self.none.clone()), None));
+            } else if !matches!(self.form, Form::Split) {
+                return Err("something has to be picked".into());
+            }
         }
         if picks.len() > 2000 {
             return Err("too many picks".into());
@@ -760,7 +778,7 @@ impl Open {
                 (Some(Do::Int(p.number)), None)
             }
             Form::Split => {
-                let mut all: Vec<i32> = ask.choices.iter().map(|c| c.min).collect();
+                let mut all: Vec<i32> = ask.choices.iter().map(|c| c.number).collect();
                 let mut said = vec![false; all.len()];
                 for p in picks {
                     let i = (p.choice as usize).wrapping_sub(1);
@@ -785,12 +803,14 @@ impl Open {
                 let mut noted = words.iter().filter(|x| x.1.ends_with(')') && x.1.to_lowercase().rsplit_once(" (").is_some_and(|x| x.0 == low));
                 let found = words.iter().find(|x| x.1 == w).or_else(|| words.iter().find(|x| x.1.to_lowercase() == low));
                 let found = found.or_else(|| noted.next().filter(|_| noted.next().is_none()));
-                let (key, _) = found.ok_or_else(|| format!("{w:?} cannot be chosen"))?;
+                let (key, _) = found.ok_or_else(|| format!("{:?} cannot be chosen", w.chars().take(LONG).collect::<String>()))?;
                 (Some(Do::Text(Some(key.clone()))), None)
             }
         })
     }
 }
+/// No word that can be chosen is as long as this, so no more is read of one that cannot.
+const LONG: usize = 200;
 /// How many letters have to be put in, left out or changed to make one word the other.
 fn apart(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
@@ -809,7 +829,7 @@ impl Open {
     /// If a word is wanted, some that can be chosen: those most like what was said, or the first.
     pub fn words_like(&self, picks: &[Pick]) -> Vec<String> {
         let Form::Word(all) = &self.form else { return vec![] };
-        let said = picks.first().map_or(String::new(), |p| p.text.trim().to_lowercase());
+        let said = picks.first().map_or(String::new(), |p| p.text.trim().chars().take(LONG).collect::<String>().to_lowercase());
         let like = |w: &str| {
             let w = w.to_lowercase();
             if w.starts_with(&said) { 0 } else if w.contains(&said) { 1 } else { 2 }
@@ -818,8 +838,12 @@ impl Open {
         found.sort_by_key(|w| w.0);
         if found.first().is_some_and(|w| w.0 == 2) {
             // Nothing has that in it, so it is misspelt: those that are nearly that, if any are.
-            let mut near: Vec<(usize, &String)> = all.iter().map(|w| (apart(&w.1.to_lowercase(), &said), &w.1)).collect();
-            near.retain(|w| w.0 <= (said.chars().count() / 3).max(2));
+            let long = said.chars().count();
+            let most = (long / 3).max(2);
+            // Every letter it is longer or shorter by is one that has to be put in or left out.
+            let near = all.iter().filter(|w| w.1.chars().count().abs_diff(long) <= most);
+            let mut near: Vec<(usize, &String)> = near.map(|w| (apart(&w.1.to_lowercase(), &said), &w.1)).collect();
+            near.retain(|w| w.0 <= most);
             near.sort_by_key(|w| w.0);
             if !near.is_empty() {
                 return near.into_iter().take(8).map(|w| w.1.clone()).collect();
@@ -872,7 +896,7 @@ impl Goal {
                 }
                 What::Word => {
                     let c = q.args[1].clone();
-                    let Some(color) = color.take().filter(|_| true) else { return Ok(Next::Over) };
+                    let Some(color) = color.take() else { return Ok(Next::Over) };
                     let name = match color {
                         'W' => "White",
                         'U' => "Blue",
@@ -885,7 +909,7 @@ impl Goal {
                     Ok(if there { Next::Say(Do::Text(Some(name.into()))) } else { Next::Over })
                 }
                 // XMage asks whether to look at a card that lies face down, before it is played.
-                What::Ask if q.text.starts_with("Look at ") && id.is_some() => Ok(Next::Say(Do::No)),
+                What::Ask if q.text.starts_with(ours::LOOK_AT) && id.is_some() => Ok(Next::Say(Do::No)),
                 _ => Ok(Next::Over),
             },
             Goal::Fight { want, tried, now, block } => {
@@ -1093,7 +1117,8 @@ mod tests {
         });
         // Whom it attacks need not be said if there is one only.
         assert_eq!(take(&o, &[to(1, 0), to(2, 60)]).unwrap(), [(1, 50), (2, 60)]);
-        assert_eq!(take(&o, &[]).unwrap(), []);
+        // Nobody is an answer too, which takes back whoever was chosen. It is no passing.
+        assert!(matches!(o.take(&o.ask, &[]), Ok((None, Some(Goal::Fight { want, .. }))) if want.is_empty()));
         assert!(take(&o, &[to(2, 0)]).is_err() && take(&o, &[to(2, 70)]).is_err() && take(&o, &[to(3, 50)]).is_err());
         assert!(take(&o, &[to(2, 50), to(2, 60)]).is_err());
         // One creature may block two.
@@ -1113,7 +1138,12 @@ mod tests {
         let take = |p: &[Pick]| o.take(&o.ask, p);
         assert!(matches!(take(&[number(3, 3), number(1, 1)]), Ok((Some(Do::Text(Some(t))), None)) if t == "1 0 3"));
         assert!(take(&[number(1, 3)]).is_err() && take(&[number(1, 5)]).is_err() && take(&[number(1, 2), number(1, 2)]).is_err());
-        assert!(take(&[number(1, i32::MAX), number(2, i32::MAX)]).is_err());
+        // What is not said is as it was offered.
+        o.ask.choices[1].number = 2;
+        assert!(matches!(o.take(&o.ask, &[number(3, 2)]), Ok((Some(Do::Text(Some(t))), None)) if t == "0 2 2"));
+        assert!(o.take(&o.ask, &[]).is_err());
+        o.ask.choices.iter_mut().for_each(|c| c.max = i32::MAX);
+        assert!(o.take(&o.ask, &[number(1, i32::MAX), number(2, i32::MAX)]).is_err());
 
         let noted = open(Form::Word(["Goblin (opponent)", "Elf", "Bear (yours)", "Bear (opponent)"].map(|w| (w.into(), w.into())).into()), 0, 0, 0, false);
         let say = |t: &str| noted.take(&noted.ask, &[Pick { text: t.into(), ..Default::default() }]).map(|r| r.0);
@@ -1128,6 +1158,10 @@ mod tests {
         let like = |w: &str| o.words_like(&[Pick { text: w.into(), ..Default::default() }]);
         assert_eq!((like("gob"), like("bgob"), like("Merfolk").len(), like("").len()), (vec!["Goblin".to_string(), "Hobgoblin".into()], vec!["Hobgoblin".into()], 4, 4));
         assert_eq!((like("golbin"), like("elve"), like("Shlef")), (vec!["Goblin".to_string()], vec!["Elf".to_string()], vec!["Shelf".to_string()]));
+        // However much is said, not much is made of it.
+        let start = std::time::Instant::now();
+        assert_eq!(like(&"x".repeat(4 << 20)).len(), 4);
+        assert!(word(&"x".repeat(4 << 20)).unwrap_err().len() < 300 && start.elapsed().as_secs() < 2);
         assert_eq!((apart("", "elf"), apart("elf", ""), apart("kitten", "sitting"), apart("elf", "elf")), (3, 3, 3, 0));
     }
 }

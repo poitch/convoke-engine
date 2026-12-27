@@ -5803,8 +5803,8 @@ pub const __WORDS_TEXT_ANY: ::buffa::type_registry::TextAnyEntry =
 ///
 /// To apply one: if `whole`, forget everything first. Then take the cards. Drop the objects in
 /// `gone`. For each player and object, take over the fields that are set and leave the others as they
-/// were; one you did not have starts with every field at 0, false or empty. Then take over `turn` and
-/// `piles` if they are set.
+/// were; one you did not have starts with every field at 0, false or empty. A field that means something
+/// by not being there says so. Then take over `turn` and `piles` if they are set.
 ///
 /// Players and objects share their numbers, so a target needs only one. A number means the same thing
 /// for as long as you can see it, from one zone to another. When something is hidden again, as in a
@@ -6199,8 +6199,10 @@ pub struct Card {
     pub loyalty: ::buffa::alloc::string::String,
     /// Field 17: `defense`
     pub defense: ::buffa::alloc::string::String,
-    /// The rest of the card, whose id is 0: the other side, the Adventure or the other half. For
-    /// something face down that you may look at, what it really is.
+    /// The rest of the card, whose id is 0: the other side or the Adventure. For something face down that
+    /// you may look at, what it really is. A split card has its right half here; it goes by the names of
+    /// both, "Fire // Ice", and has the cost and the rules of the left one. Of a flip card only the name
+    /// is known until it flips.
     ///
     /// Field 18: `other`
     pub other: ::buffa::MessageField<Self>,
@@ -6702,8 +6704,8 @@ pub struct Player {
     ///
     /// Field 13: `sheets`
     pub sheets: ::buffa::MessageField<Texts, ::buffa::Inline<Texts>>,
-    /// How many cards are left in their Attraction deck. Not there for who plays without one. Those that
-    /// have left the battlefield are objects in ZONE_COMMAND.
+    /// How many cards are left in their Attraction deck, which can be 0. Not set, also in a whole state,
+    /// for who plays without one. Those that have left the battlefield are objects in ZONE_COMMAND.
     ///
     /// Field 14: `attractions`
     pub attractions: ::core::option::Option<u32>,

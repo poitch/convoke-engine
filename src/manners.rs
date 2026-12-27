@@ -2,6 +2,7 @@
 //! server's key, with a seat's, with none, and by somebody who only sends noise.
 use crate::caller::{table, Caller, Crowd, View};
 use crate::crash::{address, Server};
+use crate::desk::framed;
 use crate::door::MAGIC;
 use crate::game::Seat;
 use crate::proto::{self, ask::Kind, choice::Act, packet, reply, request::What, Always, Ask, Code, Pick, Step, Until, Zone};
@@ -44,9 +45,7 @@ fn noise(at: &str, bytes: &[u8]) -> (bool, Vec<u8>) {
         }
     }
 }
-fn framed(b: &[u8]) -> Vec<u8> {
-    [&(b.len() as u32).to_be_bytes()[..], b].concat()
-}
+
 fn request(what: impl Into<What>) -> Vec<u8> {
     proto::Request { id: 1, what: Some(what.into()), ..Default::default() }.encode_to_vec()
 }
@@ -275,6 +274,7 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
     wishes(&mut host, check)?;
     loops(&mut host, check)?;
     gifts(&mut host, check)?;
+    looks(&mut host, check)?;
     alone(at, key, &mut host, seats, seed, check)?;
 
     // The computer at a seat.
@@ -287,7 +287,7 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
     }
     let v = &c.views[&1];
     let theirs = v.log.iter().filter(|l| l.contains(&format!("{} 2 plays", seats[1].name)) || l.contains(&format!("{} 2 casts", seats[1].name))).count();
-    check(v.state.turn.number >= 5 || c.is_over(), &format!("the computer plays a seat: turn {} after {:.0?}, {theirs} things done by it", v.state.turn.number, began.elapsed()));
+    check(theirs > 0 && (v.state.turn.number >= 5 || c.is_over()), &format!("the computer plays a seat: turn {} after {:.0?}, {theirs} things done by it", v.state.turn.number, began.elapsed()));
     check(c.report.errors.is_empty(), &format!("nothing went wrong in that {:?}", c.report.errors));
     for t in &c.tables {
         code(&mut host, proto::Stop { game: t.id.clone(), ..Default::default() })?;
@@ -745,6 +745,65 @@ fn gifts(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
         break;
     }
     check((hand, made(&d)) == (1, 6) && asked == [5, 4], &format!("whoever gets something out of a loop is asked again, once: {asked:?}, {} Hippos, {hand} by hand", made(&d)));
+    code(d.host, proto::Stop { game: d.game.clone(), ..Default::default() })?;
+    Ok(())
+}
+
+/// What a client is told apart from the names of things: which is somebody's commander, what the rest
+/// of a card is, and for whom a question is decided.
+fn looks(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
+    let (dog, fire, monk, agent, wilds, fears) = ("Isamaru, Hound of Konda", "Fire // Ice", "Budoka Gardener", "Opposition Agent", "Evolving Wilds", "Worst Fears");
+    let (once, never) = (Until::UNTIL_UNSPECIFIED, Always::ALWAYS_UNSPECIFIED);
+    let mut d = Duel::begin(host, "looks", &[(30, "Mana Confluence"), (9, "Forest"), (20, wilds), (14, agent), (13, fire), (13, monk)])?;
+    let a = d.main_with(1, Act::ACT_CAST, dog, 1)?;
+    // Else nobody might be asked anything while it is on the stack.
+    (d.wish(1, None, None, true)?, d.wish(2, None, None, true)?);
+    let cast = d.find(1, &a, Act::ACT_CAST, dog);
+    d.say(1, &a, &cast[..1], once, never)?;
+    let (n, a) = d.wait(|d, n, a| a.kind == Kind::KIND_PRIORITY && d.stack(n) == 1)?;
+    let v = &d.views[&n];
+    check(v.state.objects.iter().any(|o| o.zone.unwrap_or_default() == Zone::ZONE_STACK && v.name(o.id) == dog && o.commander == Some(true)), "a commander is one on the stack as well");
+    d.usual(n, &a)?;
+    (d.wish(1, None, None, false)?, d.wish(2, None, None, false)?);
+
+    let held = |d: &Duel, name: &str| d.views.values().find_map(|v| {
+        let o = v.state.objects.iter().find(|o| o.zone.unwrap_or_default() == Zone::ZONE_HAND && v.name(o.id) == name)?;
+        crate::state::card(&v.state, o.card.unwrap_or(0)).cloned()
+    });
+    let (n, a) = d.wait(|d, _, _| held(d, fire).is_some() && held(d, monk).is_some())?;
+    let (split, flip) = (held(&d, fire).unwrap(), held(&d, monk).unwrap());
+    let part = |c: &proto::Card| (c.name.clone(), c.cost.clone(), c.rules.len());
+    check((part(&split), part(&split.other)) == ((fire.into(), "{1}{R}".into(), 1), ("Ice".into(), "{1}{U}".into(), 1)), &format!("a split card has its halves: {:?}, {:?}", part(&split), part(&split.other)));
+    check(flip.other.name == "Dokai, Weaver of Life", &format!("a flip card says what it can become: {:?}", flip.other.name));
+    d.usual(n, &a)?;
+
+    // Whoever has an Opposition Agent looks through the library for whoever wants something from it.
+    let a = d.main_with(1, Act::ACT_CAST, agent, 3)?;
+    let cast = d.find(1, &a, Act::ACT_CAST, agent);
+    d.say(1, &a, &cast[..1], once, never)?;
+    let a = d.main_with(2, Act::ACT_ACTIVATE, wilds, 0)?;
+    let own = a.player;
+    let search = d.find(2, &a, Act::ACT_ACTIVATE, wilds);
+    d.say(2, &a, &search[..1], once, never)?;
+    // XMage gives them time to look around first.
+    let (_, a) = d.wait(|_, n, a| n == 1 && a.text.starts_with("You got control of Two"))?;
+    let on = d.find(1, &a, Act::ACT_YES, "");
+    d.say(1, &a, &on, once, never)?;
+    let (n, a) = d.wait(|d, n, a| n == 1 && a.choices.iter().any(|c| d.views[&n].name(c.object) == "Forest" && c.act == Act::ACT_UNSPECIFIED))?;
+    check(own == 0 && d.views[&n].name(a.player) == "Two", &format!("whoever searches for somebody else is told so: for {:?}, {}", d.views[&n].name(a.player), a.text));
+    code(d.host, proto::Stop { game: d.game.clone(), ..Default::default() })?;
+
+    let mut d = Duel::begin(host, "fears", &[(56, "Swamp"), (43, fears)])?;
+    let a = d.main_with(1, Act::ACT_CAST, fears, 8)?;
+    let cast = d.find(1, &a, Act::ACT_CAST, fears);
+    d.say(1, &a, &cast[..1], once, never)?;
+    let (_, a) = d.wait(|d, n, a| n == 1 && a.kind != Kind::KIND_PAY && a.choices.iter().any(|c| d.views[&n].name(c.object) == "Two"))?;
+    let two = a.choices.iter().find(|c| d.views[&1].name(c.object) == "Two").unwrap().id;
+    d.say(1, &a, &[two], once, never)?;
+    // They are asked in every main phase, as whoever has the turn is, though there may be nothing to do.
+    let (n, a) = d.wait(|d, _, a| d.is_own(2) && a.kind == Kind::KIND_PRIORITY)?;
+    let turn = &d.views[&n].state.turn;
+    check((n, d.views[&n].name(a.player).as_str()) == (1, "Two") && turn.step == Step::STEP_MAIN_1, &format!("and so is whoever plays somebody else's turn: {n} for {:?} in {:?}", d.views[&n].name(a.player), turn.step));
     code(d.host, proto::Stop { game: d.game.clone(), ..Default::default() })?;
     Ok(())
 }

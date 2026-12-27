@@ -25,7 +25,8 @@ FROM debian:bookworm-slim
 COPY --from=build /src/target/release/convoke-engine /usr/local/bin/
 COPY --from=xmage /opt/xmage /opt/xmage
 COPY LICENSE-MIT LICENSE-APACHE NOTICE /usr/share/doc/convoke-engine/
-# A container is only reached through what it publishes, so it listens on all of its addresses.
+# It listens on all of the container's addresses, or nothing it publishes would work. So whatever shares a
+# Docker network with it can reach it too: set ENGINE_KEY where that is more than your own server.
 ENV XMAGE_SRC=/opt/xmage BRIDGE_HOST=0.0.0.0 BRIDGE_PORT=17200 ENGINE_DIARY=/var/lib/convoke-engine
 RUN install -d -o nobody -m 700 /var/lib/convoke-engine
 VOLUME /var/lib/convoke-engine

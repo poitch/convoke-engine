@@ -1,6 +1,7 @@
 //! The other end of the new protocol: a connection, bots that play whole games on it knowing only
 //! what they are sent, and somebody who looks on. The bots do not think. What they check is that
 //! every game can be played like this, and that what they have been sent adds up.
+use crate::desk::framed;
 use crate::door::{read, MAGIC, VERSION};
 use crate::game::{self, Seat};
 use crate::proto::{self, ask::Kind, choice::Act, packet, reply, request::What, Ask, Code, Object, Packet, Pick, Request, State, Update};
@@ -47,8 +48,7 @@ impl Caller {
     pub fn tell(&mut self, what: impl Into<What>) -> Res<u32> {
         self.sent += 1;
         let b = Request { id: self.sent, what: Some(what.into()), ..Default::default() }.encode_to_vec();
-        let all = [&(b.len() as u32).to_be_bytes()[..], &b].concat();
-        self.out.write_all(&all).map_err(|e| e.to_string())?;
+        self.out.write_all(&framed(&b)).map_err(|e| e.to_string())?;
         Ok(self.sent)
     }
     /// The next packet, whatever it is. `None` if none begins to come in that time.
@@ -400,7 +400,7 @@ impl Crowd {
     /// Starts all these tables and sits down at them.
     pub fn sit(at: &str, key: &str, tables: &[Vec<Seat>], seed: u64) -> Res<Crowd> {
         let mut rng = Heap::default();
-        rng.rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        rng.seed(seed);
         let mut c = Crowd {
             at: at.into(), key: key.into(), wire: Caller::with(at, key)?, tables: vec![], views: Default::default(), rng, report: Report { games: tables.len(), ..Default::default() },
             bots: Default::default(), open: Default::default(), said: Default::default(), last: Default::default(), asked: Default::default(), away: vec![], restless: false, trace: std::env::var_os("TRACE").is_some(),
@@ -765,7 +765,7 @@ pub fn bench(prog: &std::sync::Arc<crate::vm::program::Program>, start: &crate::
         live.follow(i, Follower { peer: 1, game: i as u32 + 1, out: Arc::new(move |b| to.lock().unwrap().push(b)) }, 0, 0);
     }
     let mut rng = Heap::default();
-    rng.rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    rng.seed(seed);
     let mut seats: Vec<(Bot, View)> = start.seats.iter().map(|_| Default::default()).collect();
     let (mut took, mut answers, mut bytes) = (Duration::ZERO, 0, 0);
     let at = Instant::now();

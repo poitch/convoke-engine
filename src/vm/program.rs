@@ -8,7 +8,7 @@ use crate::java::parse::parse;
 use crate::java::sym::{intern, s, Sym};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// A static type as far as it is known. Used to pick between overloads.
@@ -112,7 +112,11 @@ pub struct Class {
     pub functional: Option<u8>,
     pub clinit: OnceLock<&'static Code>,
     pub init: OnceLock<&'static Code>,
+    /// What to run where it declares no constructor, by how many arguments there are.
+    pub plain: OnceLock<Box<[OnceLock<&'static Code>; MOST_ARGS + 1]>>,
 }
+/// More than anything of XMage's that has no constructor of its own passes on.
+pub const MOST_ARGS: usize = 15;
 
 struct Pending {
     decl: Arc<ClassDecl>,
@@ -126,6 +130,8 @@ struct Pending {
 pub struct Program {
     classes: Box<[OnceLock<&'static Class>]>,
     names: RwLock<(FxHashMap<Sym, Cls>, Vec<Sym>)>,
+    /// Those of them that were asked for and are linked, to find without a lock.
+    found: Found,
     /// The same names by class, to read without a lock. A number and one.
     called: Box<[AtomicU32]>,
     pending: Mutex<FxHashMap<Cls, Pending>>,
@@ -134,7 +140,7 @@ pub struct Program {
     read: Mutex<FxHashSet<PathBuf>>,
     pub natives: FxHashMap<(Sym, Sym), Native>,
     pub data: super::host::Data,
-    pub default_ctors: Mutex<FxHashMap<(Cls, u8), &'static Code>>,
+
     lock: Mutex<()>,
     player: OnceLock<Cls>,
     /// Problems found while linking or compiling, for the coverage report.
@@ -146,6 +152,34 @@ pub struct Program {
 thread_local!(static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 const MAX_CLASSES: usize = 1 << 18;
+
+/// Classes by name, for every game on every core to ask at once. Taking a lock only to read is a word
+/// that all of them write. A place holds a name's number and one, and below that its class's; each name
+/// is in the first that was free from where it belongs. Nothing in here changes or goes.
+struct Found(Box<[AtomicU64]>, AtomicUsize);
+impl Default for Found {
+    fn default() -> Found {
+        Found((0..Found::SIZE).map(|_| AtomicU64::new(0)).collect(), AtomicUsize::new(0))
+    }
+}
+impl Found {
+    const SIZE: usize = 1 << 16;
+    fn places(&self, n: Sym) -> impl Iterator<Item = &AtomicU64> {
+        let at = (n.0.wrapping_mul(0x9E37_79B1) >> 16) as usize;
+        (at..at + Found::SIZE).map(|i| &self.0[i % Found::SIZE])
+    }
+    fn get(&self, n: Sym) -> Option<Cls> {
+        self.places(n).map(|p| p.load(Ordering::Acquire)).take_while(|x| *x != 0).find(|x| (x >> 32) as u32 == n.0 + 1).map(|x| x as Cls)
+    }
+    /// Any it has no room for have to be looked up as before.
+    fn add(&self, n: Sym, c: Cls) {
+        if self.1.load(Ordering::Relaxed) < Found::SIZE / 2 {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            let x = ((n.0 as u64 + 1) << 32) | c as u64;
+            self.places(n).find(|p| p.compare_exchange(0, x, Ordering::AcqRel, Ordering::Acquire).map_or_else(|was| was == x, |_| true));
+        }
+    }
+}
 
 impl Program {
     /// Each root is a directory laid out by package, as in `src/main/java`.
@@ -162,6 +196,7 @@ impl Program {
         let mut p = Program {
             classes: (0..MAX_CLASSES).map(|_| OnceLock::new()).collect(),
             names: Default::default(),
+            found: Found::default(),
             called: (0..MAX_CLASSES).map(|_| AtomicU32::new(0)).collect(),
             pending: Default::default(),
             places: AtomicU32::new(1),
@@ -170,7 +205,7 @@ impl Program {
             read: Default::default(),
             natives: super::host::natives(),
             data: super::host::Data::new(roots),
-            default_ctors: Default::default(),
+
             lock: Mutex::new(()),
             player: OnceLock::new(),
             notes: Default::default(),
@@ -270,8 +305,15 @@ impl Program {
         }
     }
     pub fn known(&self, full: Sym) -> Option<Cls> {
+        if let Some(c) = self.found.get(full) {
+            return Some(c);
+        }
         let c = self.names.read().unwrap().0.get(&full).copied()?;
-        (self.classes[c as usize].get().is_some() || self.pending.lock().unwrap().contains_key(&c)).then_some(c)
+        if self.classes[c as usize].get().is_some() {
+            self.found.add(full, c);
+            return Some(c);
+        }
+        self.pending.lock().unwrap().contains_key(&c).then_some(c)
     }
 
     /// The class with this full name, reading its file if there is one.
@@ -542,6 +584,7 @@ impl Program {
             functional,
             clinit: OnceLock::new(),
             init: OnceLock::new(),
+            plain: OnceLock::new(),
         }
     }
 

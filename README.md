@@ -25,7 +25,7 @@ cargo run --release -- serve            # 127.0.0.1:17200
 ```
 
 There is no password, unless you set `ENGINE_KEY`. Convoke and a router (see below) send it if
-they have the same one set; the old protocol cannot. Set `BRIDGE_HOST` to listen elsewhere only where nothing but your own
+they have the same one set. Set `BRIDGE_HOST` to listen elsewhere only where nothing but your own
 server can reach it.
 
 It speaks two protocols on that port, and tells them apart by how a client begins:
@@ -34,7 +34,8 @@ It speaks two protocols on that port, and tells them apart by how a client begin
   changes, and every question with the choices there are. `proto/convoke.proto` says all of
   it, and `docs/protocol-2.md` why. It is new and can still change.
 - That of convoke's XMage bridge: a line of JSON for each request, reply and event. A
-  client of that bridge needs no change.
+  client of that bridge needs no change, unless there is an `ENGINE_KEY`: then its first line
+  has to be `{"op":"hello","key":"..."}`.
 
 ## Who may do what
 
@@ -43,8 +44,8 @@ may start games and take any seat. That is meant for a server that looks after i
 
 A game that was started so has a key for each seat and one for watching. With
 `ENGINE_PLAYERS=1` as well as `ENGINE_KEY`, anybody may connect without the engine's key, and
-can only follow a game they have a key for. Nothing is encrypted yet, so this is for a network
-you trust.
+can only follow a game they have a key for. Without an `ENGINE_KEY` they could do anything, so
+then the engine does not start. Nothing is encrypted yet, so this is for a network you trust.
 
 ## In a container
 
@@ -125,9 +126,11 @@ goes to the engine that is least busy, and stays there.
 - **Names** are up to 32 letters, digits, dashes and underscores. An engine's name is in
   front of the ids of its tables and games (`east.5f3c0a9e-…`), which is how the router
   knows where a request belongs. Engines may share a directory for diaries.
-- **An engine goes down:** games on the others notice nothing. Its own go on when it is
-  started again, without convoke having to do anything. If it stays away for ten minutes
-  (`--wait secs`), or comes back without a game, the players are told the game is lost.
+- **An engine goes down:** the others play on, and its own games go on when it is started
+  again. By the engine's own protocol, whoever had a game there loses the connection to the
+  router, dials again and follows their games again, as after any lost connection. By the
+  bridge's protocol nobody has to do anything. If the engine stays away for ten minutes
+  (`--wait secs`), or comes back without a game, players hear that the game is lost.
 - **The router goes down:** it keeps nothing of its own, so start it again. That is also
   how to add an engine.
 - **Upgrading:** `convoke-engine drain --at east.lan:17200` has an engine take no new
@@ -135,9 +138,9 @@ goes to the engine that is least busy, and stays there.
 - **Moving an engine:** start one with the same name and files at another address that
   the router knows.
 - **The key** keeps strangers out, but it and the games travel unencrypted. Engines
-  belong on a private network or a VPN. By the bridge's protocol the router asks its own
-  clients for no key; by the engine's own, they need what an engine would ask of them. Like
-  an engine, the router only listens on its own machine unless `BRIDGE_HOST` says otherwise.
+  belong on a private network or a VPN. The router asks its own clients for the same key, by
+  either protocol. Like an engine, it only listens on its own machine unless `BRIDGE_HOST`
+  says otherwise.
 
 ## Commands
 
@@ -156,10 +159,10 @@ goes to the engine that is least busy, and stays there.
 | `crash <deck>...` | kill a server with games on, over and over, and check that every one comes back as it was; `--routed` with three engines behind a router |
 | `load <deck>... --at host:port` | many tables at a person's pace, for the waits, CPU and memory of a server (`--pids`) |
 | `bench <deck>...` | time per answer, with everything four players are sent |
-| `test [name part]` | XMage's own tests, and ours |
+| `test [name part]` | XMage's own tests |
 | `cards [name part]` | build every card |
 | `check` | Java this engine does not understand |
-| `natives [--against natives.txt]` | the Java it stands in for, and what changed there |
+| `natives [--against file]` | the Java it stands in for, and what changed there since that was written to the file |
 
 `bots`, `crash` and `tour` speak the bridge's protocol, and with `--new` the engine's own.
 
@@ -167,10 +170,10 @@ goes to the engine that is least busy, and stays there.
 `1 Sol Ring`, its commanders under `Commander` and its sticker sheets under `Stickers`.
 Attractions can stand anywhere among the cards.
 
-`CHECK=1` with any of these runs the Java behind each native shortcut as well, and
-stops where the two differ. `STRESS=20000` packs a game away and takes it out again
-after every 20,000 new objects, which must change nothing. `WEIGH=1` with `play` says
-what its memory goes on.
+`CHECK=1` with any of these runs the Java behind each shortcut of `src/vm/fast.rs` as well, and
+stops where the two differ. `STRESS=20000` packs a game away and takes it out again each
+time it waits for somebody, and while it is set up after every 20,000 new objects. That
+must change nothing. `WEIGH=1` with `play` says what its memory goes on.
 
 `src/proto.rs` is made from `proto/convoke.proto` by `scripts/proto`, which needs `protoc`.
 Building the engine does not.

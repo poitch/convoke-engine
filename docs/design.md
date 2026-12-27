@@ -20,12 +20,15 @@ the same machine runs them, and each replacement has to keep them passing.
 ## A game is data
 
 - Everything in a game lives in one heap of plain values, split into pages.
-- A snapshot copies page pointers, not pages. A page is copied when it is next
-  written, so snapshots are cheap and games share what they have in common.
-- When a player must decide, the current step stops and the heap returns to where
-  the step began. The answer is recorded and the step runs again with it. No
-  thread waits for a player, and a game can be saved, copied or resumed at any
-  question.
+- To go back, the heap has marks. What is written after a mark notes first what was
+  there, so a mark costs nothing and going back only as much as was changed.
+- When a player must decide, the machine stops where it is. The calls it is in are
+  data of the game and not a thread's stack. The answer goes in and it runs on. So no
+  thread waits for a player, and a game can be put away at any question.
+- Some questions come up while native code is calling back into Java, such as from a
+  stream. That code cannot be stopped halfway. When the answer comes, the heap goes back
+  to the last question that was not like that, and the machine runs on from there with
+  the answers it has.
 - Randomness lives in the heap, so running a step again gives the same result.
 
 ## Native code answers to the Java
@@ -35,9 +38,10 @@ the same machine runs them, and each replacement has to keep them passing.
   are run that way before a change to them is kept.
 - `vm/ours.rs` changes lines of XMage's Java as they are read. Each change names
   the exact text it replaces and how often it is there.
-- `natives.txt` holds a mark for every method that native code stands in for,
-  made from its Java without comments or spacing. When XMage changes one, the
-  mark differs, and a person compares the two before the version is moved.
+- `convoke-engine natives` prints a mark for every method that native code stands in
+  for, made from its Java without comments or spacing. When XMage changes one, the
+  mark differs, and a person compares the two before the version is moved. The file to
+  compare with comes with the tests, in a later change.
 
 ## Many games
 

@@ -1,5 +1,6 @@
 package convoke.stickers;
 
+import convoke.rules.Computers;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -46,7 +47,7 @@ public final class Dice {
         if (player == null) {
             return lowest;
         }
-        if (player.isComputer()) {
+        if (Computers.decides(player)) {
             int highest = lowest;
             for (int roll : rolls) {
                 highest = roll;

@@ -10,7 +10,11 @@ import mage.game.events.GameEvent;
 import mage.game.stack.StackObject;
 import mage.watchers.Watcher;
 
-/** Counts the spells and abilities that had players guess, or put cards or permanents into piles, this turn. */
+/**
+ * Counts the spells and abilities that had players guess, or put cards or permanents into piles, this turn. It goes
+ * by their words, because those are all they have in common: only half of the cards that make piles have a player
+ * choose one by <code>choosePile</code>, and each that has somebody guess asks in a way of its own.
+ */
 public class PilesWatcher extends Watcher {
 
     private static final java.util.regex.Pattern WORDS = java.util.regex.Pattern.compile("\\b(piles?|guess|guesses|guessed)\\b");

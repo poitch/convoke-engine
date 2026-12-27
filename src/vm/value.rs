@@ -473,6 +473,15 @@ impl Heap {
     }
     /// Go back to a mark and forget it, but keep `v` and whatever it holds that was made since.
     pub fn undo_keeping(&mut self, m: usize, v: &V) -> V {
+        let mut any = false;
+        v.refs(&mut |_| any = true);
+        if !any {
+            let next_id = self.next_id;
+            self.undo(m);
+            self.release(m);
+            self.next_id = next_id;
+            return v.clone();
+        }
         let made: FxHashSet<H> = self.fresh[self.marks[m].fresh..].iter().map(|i| H(*i)).collect();
         let mut keep: IndexMap<H, Obj, FxBuildHasher> = IndexMap::default();
         let mut todo = vec![];

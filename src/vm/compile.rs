@@ -182,7 +182,6 @@ struct Loop {
 struct Comp<'a> {
     p: &'a Program,
     cls: &'static Class,
-    is_static: bool,
     /// The code a lambda is written in.
     parent: Option<*mut Comp<'a>>,
     caps: Vec<(Sym, Ct, Var)>,
@@ -278,7 +277,7 @@ fn tighten(c: &mut Code) {
 
 fn new_comp<'a>(p: &'a Program, cls: &'static Class, name: Sym, is_static: bool) -> Comp<'a> {
     let mut c = Comp {
-        p, cls, is_static, parent: None, caps: vec![], scopes: vec![vec![]], local_classes: vec![], n: 0, max: 0, loops: vec![], fins: vec![],
+        p, cls, parent: None, caps: vec![], scopes: vec![vec![]], local_classes: vec![], n: 0, max: 0, loops: vec![], fins: vec![],
         label: None, ret: Ct::Any, line: 0, anon: 0, c: blank(cls, name),
     };
     if !is_static {
@@ -863,7 +862,8 @@ impl<'a> Comp<'a> {
         let to = self.here();
         let mut ends = vec![self.op(Op::Jmp(0))];
         for (tys, name, b) in catches {
-            let types = tys.iter().filter_map(|t| self.resolve(t.name)).collect();
+            // Nothing here is what an unknown type names, so that catches nothing.
+            let types = tys.iter().map(|t| self.resolve(t.name).unwrap_or_else(|| self.p.id(t.name))).collect();
             let target = self.here();
             self.c.tries.push(Try { from, to, target, types });
             self.scopes.push(vec![]);
@@ -1412,7 +1412,6 @@ impl<'a> Comp<'a> {
         let me: *mut Comp<'a> = self;
         let mut c = new_comp(self.p, self.cls, intern("lambda"), true);
         c.c.name = format!("{} lambda at {}", self.c.name, self.line);
-        c.is_static = self.is_static;
         c.parent = Some(me);
         c.line = self.line;
         c.slot();
@@ -1622,15 +1621,7 @@ impl<'a> Comp<'a> {
         let full = intern(&format!("{}${}.{}.{}{}", self.cls.full, self.c.name.rsplit('.').next().unwrap(), self.line, name, self.anon));
         let has = self.has_this();
         let own = self.cls.id;
-        let c = self.p.declare(d.clone(), self.cls.file.clone(), Some(own), has, caps, full);
-        for (n, k) in self.visible_local_classes() {
-            // Makes `new Other()` inside this class find its neighbour.
-            let _ = (n, k);
-        }
-        Ok(c)
-    }
-    fn visible_local_classes(&self) -> Vec<(Sym, Cls)> {
-        self.local_classes.clone()
+        Ok(self.p.declare(d.clone(), self.cls.file.clone(), Some(own), has, caps, full))
     }
 
     fn new_(&mut self, outer: Option<&'a Expr>, t: &'a Ty, a: &'a [Expr], body: Option<&'a Arc<ClassDecl>>) -> R<Ct> {
@@ -1781,6 +1772,9 @@ impl std::fmt::Debug for Code {
     }
 }
 
+/// Whether this is an `Integer` and not an `int`, which matters to `List.remove` alone. The types here do
+/// not tell them apart, since the same values are both. These are the two ways XMage writes it: all of its
+/// source was searched for others, such as an `Integer` in a variable.
 fn boxed(e: &Expr) -> bool {
     match &e.k {
         E::Cast(t, _) => t.dims == 0 && t.name.str() == "Integer",

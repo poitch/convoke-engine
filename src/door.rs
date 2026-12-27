@@ -4,14 +4,14 @@ use crate::desk::{framed, lock, Follower, Out};
 use crate::diary::Keys;
 use crate::game::{self, Rules, Seat};
 use crate::ids::random;
+use crate::live::Live;
+use crate::post::{same, sender};
 use crate::proto::{self, packet, reply, request::What, Code, Deck, Packet, Reply, Request};
-use crate::server::{same, Server, Table};
+use crate::server::{Server, Table};
 use buffa::Message;
 use std::collections::HashMap;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,8 +20,6 @@ pub const MAGIC: &[u8; 4] = b"CVK2";
 pub const VERSION: u32 = 1;
 /// The longest request before it has said who it is, from a player, and from a host with its decks.
 const LONGEST: [usize; 3] = [4 << 10, 256 << 10, 8 << 20];
-/// A client that lets this many bytes gather is not reading any more.
-const BEHIND: usize = 64 << 20;
 /// How many games a client that is not a host can follow at once.
 const FOLLOWS: usize = 32;
 
@@ -64,8 +62,22 @@ struct Client {
     peer: u64,
     host: bool,
     out: Out,
-    /// The games it follows by its numbers for them, and from which eye.
-    follows: Mutex<HashMap<u32, (Arc<Table>, usize)>>,
+    follows: Arc<Mutex<Follows>>,
+}
+#[derive(Default)]
+struct Follows {
+    /// The games it follows by its numbers for them.
+    by: HashMap<u32, Follow>,
+    asked: u64,
+}
+#[derive(Clone)]
+struct Follow {
+    table: Arc<Table>,
+    /// From which eye.
+    eye: usize,
+    /// Which of its requests this is. The same number may stand for another by the time this one is
+    /// seen to.
+    which: u64,
 }
 /// Answers one request.
 #[derive(Clone)]
@@ -96,37 +108,6 @@ pub fn speaks(from: &mut BufReader<TcpStream>, socket: &TcpStream) -> Option<boo
     let _ = socket.set_read_timeout(None);
     Some(new)
 }
-/// Sends what it is given to this socket, from a thread of its own, and hangs up on whoever does not
-/// read it.
-pub fn sender(socket: &TcpStream) -> Option<Out> {
-    let (tx, rx) = channel::<Arc<[u8]>>();
-    let held = Arc::new(AtomicUsize::new(0));
-    let (to, own, sent) = (socket.try_clone().ok()?, socket.try_clone().ok()?, held.clone());
-    std::thread::spawn(move || {
-        let mut w = BufWriter::with_capacity(1 << 16, to);
-        while let Ok(b) = rx.recv() {
-            let mut next = Some(b);
-            // Whatever has gathered goes out together.
-            while let Some(b) = next {
-                if w.write_all(&b).is_err() {
-                    return;
-                }
-                sent.fetch_sub(b.len(), Ordering::Relaxed);
-                next = rx.try_recv().ok();
-            }
-            if w.flush().is_err() {
-                return;
-            }
-        }
-    });
-    Some(Arc::new(move |b| {
-        if held.fetch_add(b.len(), Ordering::Relaxed) > BEHIND {
-            let _ = own.shutdown(Shutdown::Both);
-            return;
-        }
-        let _ = tx.send(b);
-    }))
-}
 pub fn request(b: &[u8]) -> Result<Request, String> {
     buffa::DecodeOptions::new().with_recursion_limit(16).decode_from_slice::<Request>(b).map_err(|e| format!("not a request: {e}"))
 }
@@ -137,7 +118,7 @@ pub fn longest(known: bool, host: bool) -> usize {
 
 /// Looks after a connection that has said it speaks this protocol, until it ends.
 pub fn serve(server: Arc<Server>, mut from: BufReader<TcpStream>, socket: TcpStream) {
-    let Some(out) = sender(&socket) else { return };
+    let Some(out) = sender(&socket, b"") else { return };
     let mut c = Client { peer: server.peer(), server, host: false, out, follows: Default::default() };
     let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
     let mut known = false;
@@ -167,9 +148,9 @@ pub fn serve(server: Arc<Server>, mut from: BufReader<TcpStream>, socket: TcpStr
             }
         }
     }
-    for (game, (t, _)) in c.follows.lock().unwrap().drain() {
-        t.unfollow(c.peer, game);
-    }
+    // One that is still to be seen to finds itself gone from here.
+    let all = std::mem::take(&mut lock(&c.follows).by);
+    all.into_iter().for_each(|(game, f)| f.table.unfollow(c.peer, game));
     // What was said last is still to be sent, and then this end is closed as well.
     drop(c);
     std::thread::sleep(Duration::from_millis(200));
@@ -189,6 +170,9 @@ impl Client {
             Some(_) if h.key.is_empty() && c.players => false,
             Some(_) => return no(Code::CODE_NOT_ALLOWED, "this engine wants its key"),
         };
+        if !h.client.is_empty() {
+            eprintln!("[engine] {} has connected", said(&h.client));
+        }
         Ok(proto::Welcome { version: VERSION.min(h.version), engine: c.name.clone(), cards: include_str!("../xmage.version").trim().into(), host: self.host, ..Default::default() })
     }
 
@@ -247,11 +231,13 @@ impl Client {
                     },
                 };
                 self.unfollow(f.r#as);
-                let mut all = self.follows.lock().unwrap();
-                if !self.host && all.len() >= FOLLOWS {
+                let mut all = lock(&self.follows);
+                if !self.host && all.by.len() >= FOLLOWS {
                     return no(Code::CODE_FULL, format!("you follow {FOLLOWS} games already"));
                 }
-                all.insert(f.r#as, (t.clone(), eye));
+                all.asked += 1;
+                let which = all.asked;
+                all.by.insert(f.r#as, Follow { table: t.clone(), eye, which });
                 drop(all);
                 let (a, by) = (a.clone(), Follower { peer: self.peer, game: f.r#as, out: self.out.clone() });
                 s.wanted(&t);
@@ -267,12 +253,21 @@ impl Client {
                         return Ok(None);
                     }
                 }
-                s.at(&t, move |live| match live {
-                    Some(l) => {
-                        a.say(Ok(None));
-                        l.follow(eye, by, f.stream, f.n);
+                let follows = self.follows.clone();
+                s.at(&t, move |live| {
+                    // By now it may not want that any more, or not be there. Held until it is done, so
+                    // that whoever ends it finds something to end.
+                    let all = lock(&follows);
+                    if all.by.get(&f.r#as).is_none_or(|x| x.which != which) {
+                        return a.say(no(Code::CODE_NO_GAME, "you do not follow it any more"));
                     }
-                    None => a.say(no(Code::CODE_NO_GAME, "this game is gone")),
+                    match live {
+                        Some(l) => {
+                            a.say(Ok(None));
+                            l.follow(eye, by, f.stream, f.n);
+                        }
+                        None => a.say(no(Code::CODE_NO_GAME, "this game is gone")),
+                    }
                 });
                 Ok(None)
             }
@@ -295,20 +290,15 @@ impl Client {
                 Ok(None)
             }
             Some(What::Concede(x)) => {
-                let (t, seat) = self.seat(x.game)?;
-                s.at(&t, move |live| live.iter_mut().for_each(|l| l.concede(seat)));
-                Ok(Some(None))
+                self.tell(x.game, a, move |l, seat, heard| l.concede(seat, heard))
             }
             Some(What::Settings(x)) => {
-                let (t, seat) = self.seat(x.game)?;
-                s.at(&t, move |live| live.iter_mut().for_each(|l| l.set(seat, &x)));
-                Ok(Some(None))
+                self.tell(x.game, a, move |l, seat, heard| l.set(seat, &x, heard))
             }
-            Some(What::Attend(x)) => {
-                let (t, seat) = self.seat(x.game)?;
-                s.at(&t, move |live| live.iter_mut().for_each(|l| l.attend(seat)));
-                Ok(Some(None))
-            }
+            Some(What::Attend(x)) => self.tell(x.game, a, |l, seat, heard| {
+                l.attend(seat);
+                heard();
+            }),
             Some(What::Stop(x)) => {
                 hosts()?;
                 let t = s.played(&x.game).ok_or_else(|| (Code::CODE_NO_GAME, s.none("game", &x.game)))?;
@@ -323,20 +313,34 @@ impl Client {
             }
         }
     }
+    /// Has this done for whoever plays that game here. It is given what to call once it is sure to happen,
+    /// also if the engine goes down over it.
+    fn tell(&self, game: u32, a: &Answer, f: impl FnOnce(&mut Live, usize, &dyn Fn()) + Send + 'static) -> Result<Option<Option<reply::What>>, Refused> {
+        let ((t, seat), a) = (self.seat(game)?, a.clone());
+        self.server.at(&t, move |live| match live {
+            Some(l) => f(l, seat, &|| a.say(Ok(None))),
+            None => a.say(no(Code::CODE_NO_GAME, "this game is gone")),
+        });
+        Ok(None)
+    }
     fn unfollow(&self, game: u32) {
-        if let Some((t, _)) = self.follows.lock().unwrap().remove(&game) {
-            t.unfollow(self.peer, game);
+        let was = lock(&self.follows).by.remove(&game);
+        if let Some(f) = was {
+            f.table.unfollow(self.peer, game);
         }
     }
     /// Which seat it plays in the game it knows by this number.
     fn seat(&self, game: u32) -> Result<(Arc<Table>, usize), Refused> {
-        let all = self.follows.lock().unwrap();
-        let Some((t, eye)) = all.get(&game) else { return no(Code::CODE_NO_GAME, format!("you follow no game as {game}")) };
-        if *eye >= t.keys.as_ref().unwrap().seats.len() {
+        let Some(f) = lock(&self.follows).by.get(&game).cloned() else { return no(Code::CODE_NO_GAME, format!("you follow no game as {game}")) };
+        if f.eye >= f.table.keys.as_ref().unwrap().seats.len() {
             return no(Code::CODE_NOT_ALLOWED, "you only watch this game");
         }
-        Ok((t.clone(), *eye))
+        Ok((f.table, f.eye))
     }
+}
+/// What somebody calls something, as one line of the log.
+fn said(name: &str) -> String {
+    format!("{:?}", name.chars().take(100).collect::<String>())
 }
 
 fn rules(seats: usize, game: &str, deck: &str) -> Result<Rules, Refused> {
@@ -364,10 +368,10 @@ fn look_at(s: &Server, d: &Deck, kind: &str) -> Result<(game::Deck, proto::Check
         let mut out = vec![];
         for l in all {
             let line = game::Line { count: l.count, name: l.name.clone(), set: some(&l.set.to_uppercase()), number: some(&l.number) };
-            if game::printing(s.program(), &line).is_none() {
-                unknown.push(l.clone());
+            match game::printing(s.program(), &line) {
+                Some(_) => out.push(line),
+                None => unknown.push(l.clone()),
             }
-            out.push(line);
         }
         Ok(out)
     };
@@ -375,7 +379,7 @@ fn look_at(s: &Server, d: &Deck, kind: &str) -> Result<(game::Deck, proto::Check
         return no(Code::CODE_BAD_REQUEST, "that is too many cards");
     }
     let deck = game::Deck { cards: read(&d.cards)?, commanders: read(&d.commanders)?, stickers: d.stickers.clone() };
-    let faults = if unknown.is_empty() { game::faults(s.program(), kind, &deck).map_err(|e| (Code::CODE_FAILED, e))? } else { vec![] };
+    let faults = game::faults(s.program(), kind, &deck).map_err(|e| (Code::CODE_FAILED, e))?;
     Ok((deck, proto::Checked { unknown, faults, ..Default::default() }))
 }
 
@@ -394,6 +398,7 @@ fn start(s: &Arc<Server>, x: proto::Start, a: &Answer) -> Result<(), Refused> {
         return no(Code::CODE_BAD_REQUEST, "a game needs at least one person");
     }
     let mut seats: Vec<Seat> = vec![];
+    let mut wrong: Vec<String> = vec![];
     for p in &x.seats {
         if p.name.trim().is_empty() || p.name.chars().count() > 60 || p.name.contains(['<', '>', '&']) || seats.iter().any(|s| s.name == p.name) {
             return no(Code::CODE_BAD_REQUEST, "every seat needs a name of its own, of up to 60 letters and without <, > or &");
@@ -402,9 +407,12 @@ fn start(s: &Arc<Server>, x: proto::Start, a: &Answer) -> Result<(), Refused> {
         if !found.unknown.is_empty() || !found.faults.is_empty() {
             let mut why: Vec<String> = found.unknown.iter().map(|l| format!("there is no card {}", l.name)).collect();
             why.extend(found.faults);
-            return no(Code::CODE_BAD_DECK, format!("{}: {}", p.name, why.join(". ")));
+            wrong.push(format!("{}: {}", p.name, why.join(". ")));
         }
         seats.push(Seat { name: p.name.clone(), deck, skill: (p.computer > 0).then_some(p.computer.min(10) as i32) });
+    }
+    if !wrong.is_empty() {
+        return no(Code::CODE_BAD_DECK, wrong.join("\n"));
     }
     let key = || format!("{:016x}{:016x}", random(), random());
     let keys = Keys { open: x.open, seats: seats.iter().map(|_| key()).collect(), watch: key() };
@@ -412,12 +420,15 @@ fn start(s: &Arc<Server>, x: proto::Start, a: &Answer) -> Result<(), Refused> {
     let (s, it, a) = (s.clone(), t.clone(), a.clone());
     s.clone().at(&t, move |live| match s.start(&it, live) {
         Ok(()) => {
-            let game = it.game.lock().unwrap().clone().unwrap_or_default();
+            let game = lock(&it.game).clone().unwrap_or_default();
+            if !x.name.is_empty() {
+                eprintln!("[engine] game {game} is {}", said(&x.name));
+            }
             a.say(Ok(Some(proto::Started { game, keys: keys.seats, watch_key: keys.watch, ..Default::default() }.into())));
             let l = live.as_mut().unwrap();
             l.start();
             l.at(None);
-            it.stands(l, 0);
+            it.begun(l);
         }
         Err(e) => {
             s.drop_table(&it);
@@ -437,7 +448,9 @@ mod tests {
         let mut from = &b[..];
         assert_eq!(read(&mut from, 3).unwrap().unwrap(), b"abc");
         assert_eq!(read(&mut from, 3).unwrap().unwrap(), b"");
-        assert!(read(&mut from.to_vec().as_slice(), 3).is_err());
+        // It is all there, and still too long.
+        assert!(read(&mut &framed(b"abcd")[..], 3).unwrap_err().to_string().contains("a message of 4 bytes"));
+        assert!(read(&mut from.to_vec().as_slice(), 3).unwrap_err().to_string().contains("a message of 9 bytes"));
         assert!(read(&mut from, 9).is_err());
         assert!(read(&mut &b""[..], 9).unwrap().is_none());
         assert!(longest(false, true) < longest(true, false) && longest(true, false) < longest(true, true));
@@ -449,7 +462,11 @@ mod tests {
         assert_eq!(request(b"").unwrap().what, None);
         let r = Request { id: 7, what: Some(proto::Unfollow { game: 3, ..Default::default() }.into()), ..Default::default() };
         assert_eq!(request(&r.encode_to_vec()).unwrap(), r);
-        // Groups inside groups, which would go down one call for each.
+        // Groups inside groups, which would go down one call for each. They are all closed again, so it
+        // is only their number that is wrong.
+        let nested = |n: usize| [vec![0x7B; n], vec![0x7C; n]].concat();
+        assert!(request(&nested(8)).is_ok());
+        assert!(request(&nested(40)).is_err());
         assert!(request(&[0x7B; 5000]).is_err());
     }
 
