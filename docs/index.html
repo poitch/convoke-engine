@@ -20,7 +20,8 @@
   * { box-sizing: border-box; margin: 0; }
   body { font: 1.125rem/1.6 var(--text); color: #000; background: #fff; }
   a { color: inherit; text-underline-offset: 0.18em; }
-  a:focus-visible, button:focus-visible { outline: 3px solid var(--marker); outline-offset: 3px; }
+  a:focus-visible, button:focus-visible { outline: 3px solid #000; outline-offset: 3px; }
+  .hero a:focus-visible { outline-color: var(--marker); }
   .wrap { width: min(72rem, 100% - 2.5rem); margin-inline: auto; }
 
   .hero { color: #fff; background: var(--felt); padding-block: 1.5rem 4.5rem; }
@@ -138,9 +139,11 @@ const says = {
   counterGrowth: ["Counterspell", "Yours. Counters Giant Growth."],
   counterBolt: ["Counterspell", "Yours. Counters your own Lightning Bolt."],
 };
-let game;
+let game, said;
 
 function start() {
+  $("log").replaceChildren();
+  said = 0;
   game = { stack: ["bolt", "growth"], hand: true, size: 2, damage: 0, dead: false, log: ["You cast Lightning Bolt.", "Your opponent answers with Giant Growth and passes."] };
 }
 function counter(what) {
@@ -175,7 +178,10 @@ function draw(moved, grew) {
     if (grew && i === all.length - 1) li.className = "new";
     return li;
   }));
-  $("log").replaceChildren(...game.log.slice(-3).map((t) => Object.assign(document.createElement("li"), { textContent: t })));
+  // Only what is new is added, or a screen reader would read the old lines out again.
+  $("log").append(...game.log.slice(said).map((t) => Object.assign(document.createElement("li"), { textContent: t })));
+  said = game.log.length;
+  while ($("log").children.length > 3) $("log").firstElementChild.remove();
   const choices = [];
   const offer = (label, act) => choices.push([label, act]);
   if (game.stack.length) {
