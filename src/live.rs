@@ -905,6 +905,7 @@ impl Live {
     /// What there is to say to the open question without asking anybody. If there is nothing, everyone is
     /// shown the game.
     fn follows(&mut self) -> Option<Do> {
+        self.outlived();
         let next = self.wanted();
         self.more = next.is_none() && !self.over && self.began.is_some_and(|b| b.elapsed() > SLICE);
         let next = next.or_else(|| if self.more { None } else { self.passes().or_else(|| self.only()) });
@@ -1064,6 +1065,17 @@ impl Live {
             let n = vm.call_str(&state, "getTurnNum", &[])?;
             vm.int(&n)
         }).unwrap_or(0).max(0) as u32
+    }
+    /// A loop has ended if whoever went round it is out of the game.
+    fn outlived(&mut self) {
+        let Some(p) = self.round.as_ref().map(|r| self.game.players[r.seat]) else { return };
+        let still = self.aside(|vm, g| {
+            let p = vm.call_str(g, "getPlayer", &[V::Id(p)])?;
+            Ok(vm.call_str(&p, "isInGame", &[])?.truthy())
+        });
+        if still == Ok(false) {
+            self.end_round();
+        }
     }
     /// Has done with the loop somebody goes round, if anyone does.
     fn end_round(&mut self) -> bool {

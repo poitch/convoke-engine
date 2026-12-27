@@ -273,6 +273,7 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
     paying(&mut host, check)?;
     wishes(&mut host, check)?;
     loops(&mut host, check)?;
+    deadly(&mut host, check)?;
     gifts(&mut host, check)?;
     looks(&mut host, check)?;
     alone(at, key, &mut host, seats, seed, check)?;
@@ -388,11 +389,11 @@ struct Duel<'a> {
     game: String,
     views: Views,
     /// The question each has answered already.
-    done: [u32; 3],
+    done: [u32; 4],
     /// Who was asked what when, since this was last looked at.
     seen: Vec<(u32, Kind, Step, u32, bool)>,
     /// Until when the server says that each passes, one after the other.
-    passing: [Vec<Until>; 3],
+    passing: [Vec<Until>; 4],
     /// What each was told apart from the log, and how many updates came.
     notices: Vec<(u32, String)>,
     updates: usize,
@@ -402,15 +403,18 @@ const BOA: &str = "River Boa";
 const LANDS: &[&str] = &["Forest", "Swamp", "Mana Confluence"];
 impl<'a> Duel<'a> {
     fn begin(host: &'a mut Caller, name: &str, cards: &[(u32, &str)]) -> Res<Duel<'a>> {
+        Duel::of(host, name, cards, &["One", "Two"])
+    }
+    fn of(host: &'a mut Caller, name: &str, cards: &[(u32, &str)], who: &[&str]) -> Res<Duel<'a>> {
         let line = |count: u32, name: &str| proto::Line { count, name: name.into(), ..Default::default() };
         let deck = proto::Deck { commanders: vec![line(1, "Isamaru, Hound of Konda")], cards: cards.iter().map(|c| line(c.0, c.1)).collect(), ..Default::default() };
         let seat = |name: &str| proto::Seat { name: name.into(), deck: deck.clone().into(), ..Default::default() };
-        let start = proto::Start { name: name.into(), seats: vec![seat("One"), seat("Two")], deck_type: "Variant Magic - Freeform Unlimited Commander".into(), ..Default::default() };
+        let start = proto::Start { name: name.into(), seats: who.iter().map(|n| seat(n)).collect(), deck_type: "Variant Magic - Freeform Unlimited Commander".into(), ..Default::default() };
         let Some(reply::What::Started(game)) = host.ask(start)? else { return Err(format!("no game for {name}")) };
         for (i, k) in game.keys.iter().enumerate() {
             code(host, proto::Follow { r#as: i as u32 + 1, game: game.game.clone(), key: k.clone(), ..Default::default() })?;
         }
-        Ok(Duel { host, game: game.game.clone(), views: Views::new(), done: [u32::MAX; 3], seen: vec![], passing: Default::default(), notices: vec![], updates: 0, until: Instant::now() + Duration::from_secs(60) })
+        Ok(Duel { host, game: game.game.clone(), views: Views::new(), done: [u32::MAX; 4], seen: vec![], passing: Default::default(), notices: vec![], updates: 0, until: Instant::now() + Duration::from_secs(60) })
     }
     /// The next question that is open.
     fn next(&mut self) -> Res<(u32, Ask)> {
@@ -711,6 +715,37 @@ fn loops(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
     Ok(())
 }
 
+/// A loop that kills whoever goes round it. The others let all of it go by, and are asked again.
+fn deadly(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
+    let wall = "Wall of Blood";
+    let mut d = Duel::of(host, "deadly", &[(60, "Swamp"), (39, wall)], &["One", "Two", "Three"])?;
+    (1..4).try_for_each(|n| d.wish(n, None, None, true))?;
+    let a = d.main_with(1, Act::ACT_CAST, wall, 0)?;
+    let cast = d.find(1, &a, Act::ACT_CAST, wall);
+    d.times(1, &a, &cast[..1], 0)?;
+    for times in [0, 100] {
+        let a = d.main_with(1, Act::ACT_ACTIVATE, wall, 0)?;
+        let pay = d.find(1, &a, Act::ACT_ACTIVATE, wall)[0];
+        d.seen.clear();
+        d.times(1, &a, &[pay], times)?;
+    }
+    let turn = d.views[&2].state.turn.number;
+    let mut let_go = vec![];
+    let a = loop {
+        let (n, a) = d.next()?;
+        if n == 1 || a.repeats == 0 {
+            break a;
+        }
+        let_go.push(a.repeats);
+        d.times(n, &a, &[], a.repeats)?;
+    };
+    let v = &d.views[&2].state;
+    let out = v.players[0].out == Some(true);
+    check(let_go == [100, 100] && out && (a.kind == Kind::KIND_PRIORITY, a.repeats, v.turn.number) == (true, 0, turn), &format!("whoever dies of a loop ends it, and the others are asked again in the same turn: {let_go:?}, out: {out}, {:?} on turn {} after {turn}", a.kind, v.turn.number));
+    code(d.host, proto::Stop { game: d.game.clone(), ..Default::default() })?;
+    Ok(())
+}
+
 /// A loop that gives somebody something, who is asked again when it does.
 fn gifts(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
     let hippo = "Questing Phelddagrif";
@@ -791,6 +826,27 @@ fn looks(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
     d.say(1, &a, &on, once, never)?;
     let (n, a) = d.wait(|d, n, a| n == 1 && a.choices.iter().any(|c| d.views[&n].name(c.object) == "Forest" && c.act == Act::ACT_UNSPECIFIED))?;
     check(own == 0 && d.views[&n].name(a.player) == "Two", &format!("whoever searches for somebody else is told so: for {:?}, {}", d.views[&n].name(a.player), a.text));
+    code(d.host, proto::Stop { game: d.game.clone(), ..Default::default() })?;
+
+    // A hand that is shown says what is in it, and not in which order that was drawn.
+    let duress = "Duress";
+    let things = ["Ankh of Mishra", "Black Vise", "Copper Tablet", "Dingus Egg", "Howling Mine", "Icy Manipulator", "Jade Monolith", "Mana Vault", "Rod of Ruin", "Zuran Orb"].map(|n| (6, n));
+    let mut d = Duel::begin(host, "duress", &[&[(20, "Swamp"), (19, duress)], &things[..]].concat())?;
+    let a = d.main_with(1, Act::ACT_CAST, duress, 1)?;
+    let cast = d.find(1, &a, Act::ACT_CAST, duress);
+    d.say(1, &a, &cast[..1], once, never)?;
+    let (_, a) = d.wait(|d, n, a| n == 1 && a.kind == Kind::KIND_CHOOSE && a.choices.iter().any(|c| {
+        let s = &d.views[&n].state;
+        s.objects.iter().any(|o| o.id == c.object && o.zone.unwrap_or_default() == Zone::ZONE_HAND && o.owner.is_some_and(|p| p != s.players[0].id))
+    }))?;
+    let v = &d.views[&1];
+    let names = |ids: &mut dyn Iterator<Item = u32>| ids.map(|id| v.name(id)).collect::<Vec<_>>();
+    let told = v.log.iter().rev().find_map(|l| l.split(" reveals ").nth(1)).unwrap_or("").replace(&format!(" ({duress})"), "");
+    let mut numbers: Vec<u32> = a.choices.iter().map(|c| c.object).collect();
+    numbers.sort();
+    let mut shown = vec![names(&mut a.choices.iter().map(|c| c.object)), names(&mut numbers.into_iter()), told.split(", ").map(String::from).collect()];
+    shown.extend(v.state.piles.all.iter().map(|p| names(&mut p.objects.iter().copied())));
+    check(shown.len() > 3 && shown.iter().all(|s| s.len() > 1 && s.is_sorted()), &format!("a hand that is shown goes by name in the question, by number, in the log and in each pile: {shown:?}"));
     code(d.host, proto::Stop { game: d.game.clone(), ..Default::default() })?;
 
     let mut d = Duel::begin(host, "fears", &[(56, "Swamp"), (43, fears)])?;

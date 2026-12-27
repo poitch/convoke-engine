@@ -181,6 +181,10 @@ impl Place {
 /// Where a game had got to after so many of its moves: `Live::mark`.
 pub type Mark = (usize, u32);
 
+/// Says when something last happened in the game that this diary is of.
+pub fn touched(path: &Path, last: std::time::SystemTime) {
+    let _ = OpenOptions::new().append(true).open(path).and_then(|f| f.set_modified(last));
+}
 /// Opens a new file that nobody can read but whoever the engine runs as. A diary has the keys of the
 /// players in it, their decks, and what the rest of the game will be shuffled by.
 pub fn create(path: &Path) -> std::io::Result<File> {
@@ -224,17 +228,18 @@ impl Diary {
     fn add(&mut self, line: Value) {
         let owed = !self.owed.is_empty();
         self.owed.extend(format!("{line}\n").bytes());
-        match append(&self.path, &self.owed) {
-            Ok(()) => {
-                self.owed = vec![];
-                if owed {
-                    eprintln!("[engine] {}: written down again, with what was missing", self.path.display());
-                }
-            }
+        match self.write() {
+            Ok(()) if owed => eprintln!("[engine] {}: written down again, with what was missing", self.path.display()),
             // Said once, and not for every move from here on.
             Err(e) if !owed => eprintln!("[engine] {}: {e}. If the engine stops now, this game will be as it was before the last moves", self.path.display()),
-            Err(_) => {}
+            _ => {}
         }
+    }
+    /// Writes what could not be written yet.
+    fn write(&mut self) -> std::io::Result<()> {
+        append(&self.path, &self.owed)?;
+        self.owed = vec![];
+        Ok(())
     }
     /// How long it is, so that `past` can leave out what comes later.
     pub fn size(&self) -> std::io::Result<u64> {
@@ -267,35 +272,50 @@ impl Diary {
     }
     /// The game is about to be made again. If the server goes down before `back`, that may be why.
     pub fn again(&mut self) {
-        self.add(json!({"again": true}));
+        self.remark(json!({"again": true}));
     }
     pub fn back(&mut self) {
-        self.add(json!({"back": true}));
+        self.remark(json!({"back": true}));
     }
     /// For a game under suspicion: the move that is about to be made again.
     pub fn doing(&mut self, i: usize) {
-        self.add(json!({"doing": i}));
+        self.remark(json!({"doing": i}));
     }
-    /// Takes out a move and everything after it.
+    /// Adds what nobody at the table did, so the file stays as old as the last thing somebody did.
+    fn remark(&mut self, line: Value) {
+        let last = std::fs::metadata(&self.path).and_then(|m| m.modified());
+        self.add(line);
+        if let Ok(last) = last {
+            touched(&self.path, last);
+        }
+    }
+    /// Takes out a move and everything after it. That one before it was given up stays, as this can be
+    /// found out only when later ones are written down already.
     pub fn cut(&mut self, from: usize) -> std::io::Result<()> {
         let mut all = std::fs::read(&self.path)?;
         let written = all.len();
         all.append(&mut self.owed);
-        let (mut at, mut n) = (0, 0);
+        let (mut at, mut n, mut late) = (0, 0, Vec::<u8>::new());
         for l in all.split_inclusive(|b| *b == b'\n') {
-            if serde_json::from_slice::<Value>(l).is_ok_and(|v| v["user"].is_string()) {
-                if n == from {
-                    break;
-                }
-                n += 1;
+            let v: Value = serde_json::from_slice(l).unwrap_or_default();
+            n += v["user"].is_string() as usize;
+            if n <= from {
+                at += l.len();
+            } else if v["late"].as_u64().is_some_and(|i| i < from as u64) {
+                late.extend(l);
             }
-            at += l.len();
         }
         if at > written {
             self.owed = all[written..at].to_vec();
-            return Ok(());
+        } else {
+            OpenOptions::new().write(true).open(&self.path)?.set_len(at as u64)?;
         }
-        OpenOptions::new().write(true).open(&self.path)?.set_len(at as u64)
+        self.owed.extend(late);
+        // What cannot be written now goes in front of the next line.
+        if !self.owed.is_empty() {
+            let _ = self.write();
+        }
+        Ok(())
     }
 }
 /// Writes all of this at the end of a file, or none of it.
@@ -321,6 +341,11 @@ impl Made {
     /// known to have come to an end.
     pub fn pace(&self, i: usize, ended: usize) -> Option<Pace> {
         if self.late { Some(Pace::Late) } else { (i < ended).then_some(Pace::InTime) }
+    }
+    /// Whether the game was another one when this move was made, if `i` moves have been made now and
+    /// this is where that leaves it. It knew of more moves than that if one is missing.
+    pub fn differs(&self, i: usize, now: u32) -> bool {
+        self.mark.is_some_and(|(after, was)| after > i || after == i && was != now)
     }
 }
 /// A diary read back.
@@ -375,7 +400,8 @@ pub struct Left {
     pub last: SystemTime,
     /// How often the server went down while this game was being made again.
     pub tries: usize,
-    /// Which move it was at the last time, where that was written down.
+    /// Which move it was at, if that was the same one the last two times. Once may be because it was
+    /// stopped just then.
     pub doing: Option<usize>,
 }
 /// Finds the table a diary is of, and takes off a line that was being written when the server went
@@ -392,15 +418,16 @@ pub fn left(path: &Path) -> Result<Left, String> {
     }
     let first = lines(&all[..size]).next().ok_or("its first line is missing")?;
     let (place, start) = (Place::read(&first["place"]), Start::read(&first));
-    let (mut tries, mut doing) = (0, None);
+    let (mut tries, mut before, mut doing) = (0, None, None);
     // Moves start with their time, so only the few other lines are read.
     for l in all[..size].split(|b| *b == b'\n').skip(1).filter(|l| [&b"{\"again\""[..], b"{\"back\"", b"{\"doing\""].iter().any(|k| l.starts_with(k))) {
         match serde_json::from_slice::<Value>(l).unwrap_or_default() {
-            l if l["again"] == true => (tries, doing) = (tries + 1, None),
-            l if l["back"] == true => (tries, doing) = (0, None),
+            l if l["again"] == true => (tries, before, doing) = (tries + 1, doing, None),
+            l if l["back"] == true => (tries, before, doing) = (0, None, None),
             l => doing = l["doing"].as_u64().map(|i| i as usize),
         }
     }
+    let doing = doing.filter(|_| doing == before);
     Ok(Left { place: place.ok_or("it does not say which table it is of")?, start: start.ok_or("this is not a game's diary")?, size: size as u64, last, tries, doing })
 }
 
@@ -430,10 +457,21 @@ mod tests {
         assert_eq!((again.start.write(), again.moves.len()), (start.write(), d.past(size).unwrap().moves.len()));
         assert_eq!(Place::read(&serde_json::from_str::<Value>(given.lines().next().unwrap()).unwrap()["place"]).unwrap().keys, None);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+        // What is noted of bringing it back does not make it a game that was played just now.
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(9000);
+        touched(&path, long_ago);
         d.again();
         d.doing(3);
+        assert!(left(&path).unwrap().last.duration_since(long_ago).unwrap().as_secs() < 2);
+        assert_eq!((left(&path).unwrap().tries, left(&path).unwrap().doing), (1, None));
+        // It was stopped at another move, and then it is the same one twice.
+        d.again();
+        (3..5).for_each(|i| d.doing(i));
+        assert_eq!((left(&path).unwrap().tries, left(&path).unwrap().doing), (2, None));
+        d.again();
+        d.doing(4);
         let (past, l) = (read(&path).unwrap(), left(&path).unwrap());
-        assert_eq!((l.tries, l.doing, past.moves.len()), (1, Some(3), 6));
+        assert_eq!((l.tries, l.doing, past.moves.len()), (3, Some(4), 6));
         assert_eq!((past.start.seed, past.start.secret, past.start.seats[1].skill), (u64::MAX, 1 << 60 | 1, Some(6)));
         let all: Vec<&Move> = past.moves.iter().map(|m| &m.m).collect();
         assert!(matches!(all[..], [Move::Mana(_, _), Move::Answer(Answer::Text(None)), Move::Act(_, None), Move::Settings(m), Move::Answer(Answer::Int(3)), Move::Watch] if *m == Manner::default()));
@@ -450,11 +488,25 @@ mod tests {
         d.back();
         assert_eq!((left(&path).unwrap().tries, left(&path).unwrap().doing), (0, None));
         d.again();
+        d.late(3);
         d.cut(3).unwrap();
-        let (past, l) = (read(&path).unwrap(), left(&path).unwrap());
-        assert_eq!((l.tries, l.doing, past.moves.len()), (0, None, 3));
+        let l = left(&path).unwrap();
+        assert_eq!((l.tries, l.doing), (0, None));
+        // One that stays was given up after those that go were written down.
+        assert_eq!(late(read(&path).unwrap()), [false, false, true]);
         std::fs::remove_file(&path).unwrap();
         assert!(Move::read(&json!({"kind": "manaType", "value": "PINK", "playerId": "x"})).is_err());
+    }
+
+    #[test]
+    fn a_move_tells_if_the_game_is_another_one() {
+        let made = |mark| Made { user: "ann".into(), m: Move::Watch, at: None, mark, lap: None, late: false };
+        assert!(!made(None).differs(3, 8) && !made(Some((3, 8))).differs(3, 8));
+        assert!(made(Some((3, 9))).differs(3, 8));
+        // It was sent before the last one was made, so where the game was then is not known any more.
+        assert!(!made(Some((2, 9))).differs(3, 8));
+        // Two lines are gone.
+        assert!(made(Some((5, 8))).differs(3, 8));
     }
 
     #[test]
@@ -491,7 +543,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("diary-own-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         enclose(&dir.join("engine")).unwrap();
-        create(&dir.join("engine/g.jsonl")).unwrap();
+        let start = Start { rules: Rules::commander(2), seats: vec![], seed: 1, secret: 1, room: 5, think: 6, at: 7 };
+        let place = Place { table: "t".into(), game: "g".into(), chat: "c".into(), owner: "ann".into(), watchable: true, keys: None };
+        Diary::begin(dir.join("engine/g.jsonl"), &place, &start).unwrap();
         let mode = |p: &str| std::fs::metadata(dir.join(p)).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode("engine"), mode("engine/g.jsonl")), (0o700, 0o600));
         // One from before is closed too.

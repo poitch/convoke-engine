@@ -96,6 +96,8 @@ pub const LOOK_AT: &str = "Look at ";
 pub const PATCHES: &[Patch] = &[
     patch("mage.game.GameImpl", 1, LOOPING, LOOPING),
     patch("mage.players.PlayerImpl", 1, "lookMessage = \"Look at \" +", "lookMessage = \"Look at \" +"),
+    // A hand that is revealed does not tell when its cards were drawn.
+    patch("mage.players.PlayerImpl", 1, "int last = cards.size();", "cards = convoke.rules.Shown.byName(cards, game); int last = cards.size();"),
     patch("mage.view.PlayerView", 3, SEEN, SHARED),
     patch("mage.view.CardsView", 1, SEEN, SHARED),
     patch("mage.view.ExileView", 1, SEEN, SHARED),
@@ -143,6 +145,7 @@ pub const PATCHES: &[Patch] = &[
     patch("mage.abilities.AbilityImpl", 1, "if (!getModes().choose(game, this)) {", "convoke.rules.ModesOfX.count(this, game); if (!getModes().choose(game, this)) {"),
     patch("mage.abilities.Modes", 1, "if (this.getSelectedModes().size() >= MAX_MODES_TO_SELECT) {", "if (this.getSelectedModes().size() >= Math.max(MAX_MODES_TO_SELECT, this.getMinModes())) {"),
     patch("mage.abilities.ActivatedAbilityImpl", 1, "return isControlledByPlayer(playerId, game);", "return isControlledByPlayer(playerId, game) || convoke.rules.Piracy.may(this, playerId, game);"),
+    patch("mage.abilities.effects.common.DestroyAllEffect", 1, "private final FilterPermanent filter;", "public final FilterPermanent filter;"),
     patch("mage.abilities.effects.mana.ManaEffect", 1, "Mana manaToAdd = produceMana(game, source);", "Mana manaToAdd = convoke.rules.Piracy.only(produceMana(game, source), source, game);"),
     patch("mage.abilities.effects.common.PlaneswalkEffect", 1, "Plane.createRandomPlane();", "convoke.rules.PlanarChoiceAbility.next(controller, planesVisited, game);"),
     patch("mage.abilities.effects.common.RollPlanarDieEffect", 1, "controller.rollPlanarDie(outcome, source, game);", "convoke.rules.Chaos.ensues(this) ? PlanarDieRollResult.CHAOS_ROLL : controller.rollPlanarDie(outcome, source, game);"),

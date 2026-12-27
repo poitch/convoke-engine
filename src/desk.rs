@@ -8,7 +8,7 @@ use crate::auto::Cards;
 use crate::game::Question;
 use crate::ids::random;
 use crate::proto::{event::Kind, Ask, Event, Object, Over, State, Until, Update, Words, Zone};
-use crate::see::{self, Eyes, Known, Moment, Reader, WATCH};
+use crate::see::{self, Eyes, Known, Moment, Reader, Seen, WATCH};
 use crate::squash::{squash, unsquash};
 use crate::state;
 use crate::vm::run::{id_parse, Vm, R};
@@ -471,7 +471,10 @@ impl Desk {
         let mut cards = vec![];
         let mut there: FxHashSet<u32> = self.seats.iter().copied().collect();
         let mut objects = vec![];
-        for s in m.objects.iter().filter(|s| s.to & bit != 0) {
+        let mut all: Vec<&Seen> = m.objects.iter().filter(|s| s.to & bit != 0).collect();
+        let shown = if bit == WATCH && self.open { Default::default() } else { hands(&self.known, &all, self.seats.get(i).copied()) };
+        all.sort_by_key(|s| shown.get(&s.object.id));
+        for s in all {
             let mut o: Object = s.object.clone();
             if s.known & bit != 0 && s.card != 0 {
                 o.card = Some(s.card);
@@ -490,9 +493,10 @@ impl Desk {
             there.insert(o.id);
             objects.push(o);
         }
-        e.order(&mut objects);
+        e.order(&mut objects, &shown);
         e.numbers.retain(|id, _| there.contains(id));
-        let piles: Vec<_> = m.piles.iter().filter(|p| p.0 & bit != 0).map(|p| p.1.clone()).collect();
+        let mut piles: Vec<_> = m.piles.iter().filter(|p| p.0 & bit != 0).map(|p| p.1.clone()).collect();
+        piles.iter_mut().for_each(|p| p.objects.sort_by_key(|id| shown.get(id)));
         let mut new = State { whole: true, players: m.players.clone(), objects, turn: m.turn.clone().into(), ..Default::default() };
         if !piles.is_empty() {
             new.piles = crate::proto::Piles { all: piles, ..Default::default() }.into();
@@ -590,12 +594,24 @@ impl Desk {
     }
 }
 
+/// The cards of other players' hands among these, by name. In the order they are in, they would tell
+/// which was drawn last, to somebody who is only shown what is there.
+fn hands(known: &Known, all: &[&Seen], own: Option<u32>) -> FxHashMap<u32, usize> {
+    let mut by: Vec<_> = all.iter().filter(|s| s.object.zone == Some(Zone::ZONE_HAND.into()) && s.object.owner != own).map(|s| {
+        let c = known.look(s.object.card.unwrap_or(0)).unwrap_or_default();
+        ((c.name, c.set, c.number), s.object.id)
+    }).collect();
+    by.sort_by(|a, b| a.0.cmp(&b.0));
+    by.into_iter().enumerate().map(|(i, x)| (x.1, i)).collect()
+}
+
 impl Eye {
-    /// Gives everything seen from here its number in the order it came, in place of the desk's.
-    fn order(&mut self, all: &mut [Object]) {
+    /// Gives everything seen from here its number in the order it came, in place of the desk's. What is
+    /// `shown` of a hand comes last, in that order.
+    fn order(&mut self, all: &mut [Object], shown: &FxHashMap<u32, usize>) {
         let was = std::mem::take(&mut self.came);
         let mut by: Vec<&mut Object> = all.iter_mut().collect();
-        by.sort_by_key(|o| o.order);
+        by.sort_by_key(|o| (shown.get(&o.id), o.order));
         for o in by {
             let at = o.order.unwrap_or(0);
             let n = was.get(&o.id).filter(|w| w.0 == at).map_or_else(|| { self.last_came += 1; self.last_came }, |w| w.1);
@@ -650,13 +666,42 @@ mod tests {
         let mut e = Eye::default();
         let mut order = |all: &[(u32, u32)]| {
             let mut all: Vec<Object> = all.iter().map(|(id, order)| Object { id: *id, order: Some(*order), ..Default::default() }).collect();
-            e.order(&mut all);
+            e.order(&mut all, &Default::default());
             all.iter().map(|o| o.order.unwrap()).collect::<Vec<_>>()
         };
         assert_eq!(order(&[(1, 10), (2, 30), (3, 20)]), [1, 3, 2]);
         // Nine cards were drawn that are not seen from here. Then one thing went and came back.
         assert_eq!(order(&[(1, 40), (2, 30), (4, 41)]), [4, 3, 5]);
         assert_eq!(order(&[(1, 40), (2, 30), (4, 41)]), [4, 3, 5]);
+    }
+
+    #[test]
+    fn a_hand_that_is_shown_does_not_tell_when_its_cards_were_drawn() {
+        let mut d = Desk::new(false);
+        d.begin(&[1, 2], &["ann".into(), "bob".into()], 0);
+        // Bob drew them in this order.
+        let hand: Vec<Object> = ["Zuran Orb", "Mox Ruby", "Ankh of Mishra"].iter().enumerate().map(|(i, name)| {
+            let card = d.known.number(&crate::proto::Card { name: name.to_string(), ..Default::default() });
+            Object { id: 10 + i as u32, zone: Some(Zone::ZONE_HAND.into()), owner: Some(2), card: Some(card), order: Some(5 + i as u32), ..Default::default() }
+        }).collect();
+        let mut m = Moment::of(Default::default(), hand);
+        m.piles = vec![(crate::see::ALL, crate::proto::Pile { objects: vec![10, 11, 12], ..Default::default() })];
+        // By number, by when they came, by number of the card, and as they lie in the pile.
+        let mut seen = |eye: usize| {
+            d.look(eye, 1 << eye, &m, None);
+            let (s, numbers) = d.seen(eye);
+            let name = |o: &Object| s.cards.iter().find(|c| Some(c.id) == o.card).unwrap().name.clone();
+            let by = |key: &dyn Fn(&Object) -> u32| {
+                let mut all: Vec<&Object> = s.objects.iter().collect();
+                all.sort_by_key(|o| key(o));
+                all.into_iter().map(name).collect::<Vec<_>>()
+            };
+            assert_eq!(numbers.len(), 5);
+            let pile = by(&|o| s.piles.all[0].objects.iter().position(|id| *id == o.id).unwrap() as u32);
+            [by(&|o| o.id), by(&|o| o.order.unwrap()), by(&|o| o.card.unwrap()), pile]
+        };
+        assert_eq!(seen(1), [["Zuran Orb", "Mox Ruby", "Ankh of Mishra"]; 4]);
+        assert_eq!(seen(0), [["Ankh of Mishra", "Mox Ruby", "Zuran Orb"]; 4]);
     }
 
     #[test]

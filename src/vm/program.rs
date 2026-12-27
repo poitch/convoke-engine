@@ -19,6 +19,8 @@ pub enum Ct {
     Null,
     Bool,
     Int,
+    /// An `Integer`. Its values are those of an `int`, and it only matters to what `List.remove` takes out.
+    Integer,
     Long,
     Dbl,
     Char,
@@ -26,6 +28,12 @@ pub enum Ct {
     /// A lambda taking so many arguments; 255 for a method reference.
     Fun(u8),
     Cls(Cls),
+}
+impl Ct {
+    /// What it is to everything else.
+    pub fn plain(self) -> Ct {
+        if self == Ct::Integer { Ct::Int } else { self }
+    }
 }
 
 /// What an instance carries besides its fields.
@@ -491,7 +499,7 @@ impl Program {
         let mut own: Vec<&'static Method> = vec![];
         let mut ctors = vec![];
         for (i, mt) in d.methods.iter().enumerate() {
-            let params: Vec<Ct> = mt.params.iter().map(|(_, t)| self.ct(&scope, t, &mt.tparams)).collect();
+            let params: Vec<Ct> = mt.params.iter().map(|(_, t)| self.ct(&scope, t, &mt.tparams).plain()).collect();
             let native = self.natives.get(&(p.full, mt.name)).copied();
             let widen = params.iter().any(|p| matches!(p, Ct::Long | Ct::Dbl));
             let x: &'static Method = Box::leak(Box::new(Method {
@@ -505,7 +513,7 @@ impl Program {
                 varargs: mt.varargs,
                 open: mt.params.iter().enumerate().filter(|(_, (_, t))| t.dims == 0 && d.tparams.contains(&t.name)).map(|(i, _)| 1 << i).sum(),
                 elem: match mt.params.last() {
-                    Some((_, t)) if t.dims == 1 => self.ct(&scope, &Ty { dims: 0, ..t.clone() }, &mt.tparams),
+                    Some((_, t)) if t.dims == 1 => self.ct(&scope, &Ty { dims: 0, ..t.clone() }, &mt.tparams).plain(),
                     _ => Ct::Any,
                 },
                 ret: self.ct(&scope, &mt.ret, &mt.tparams),
@@ -606,11 +614,11 @@ impl Program {
             },
         }
     }
-    /// `Integer` and `int` hold the same values here, so they are one type.
+    /// A `Long` and a `long` hold the same values here, so they are one type, and so are all of these but `Integer`.
     fn boxed(&self, c: Cls) -> Ct {
         match self.name(c).str() {
             "Object" => Ct::Any,
-            "Integer" => Ct::Int,
+            "Integer" => Ct::Integer,
             "Boolean" => Ct::Bool,
             "Long" => Ct::Long,
             "Double" | "Float" => Ct::Dbl,

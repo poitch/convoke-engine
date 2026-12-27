@@ -290,23 +290,25 @@ fn plain(p: &Program, cls: &'static Class, md: &'static Method_, m: &'static Met
     let body = md.body.as_ref().ok_or("abstract method called")?.stmts()?;
     let mut c = new_comp(p, cls, md.name, m.is_static);
     c.ret = m.ret;
-    for ((n, _), t) in md.params.iter().zip(&m.params) {
-        c.declare(*n, *t);
-    }
-    c.c.nparams = c.n as usize;
+    params(&mut c, md, m);
     c.block(&body)?;
     c.op(Op::Ret);
     Ok(c.done())
 }
 type Method_ = crate::java::ast::Method;
+fn params(c: &mut Comp, md: &Method_, m: &Method) {
+    for ((n, t), ct) in md.params.iter().zip(&m.params) {
+        // An `Integer` is told from an `int` in the body, though not by who calls it.
+        let ct = if *ct == Ct::Int { c.ty(t) } else { *ct };
+        c.declare(*n, ct);
+    }
+    c.c.nparams = c.n as usize;
+}
 
 fn ctor(p: &Program, cls: &'static Class, md: &'static Method_, m: &'static Method) -> R<Code> {
     let body = md.body.as_ref().ok_or("constructor without a body")?.stmts()?;
     let mut c = new_comp(p, cls, s::init, false);
-    for ((n, _), t) in md.params.iter().zip(&m.params) {
-        c.declare(*n, *t);
-    }
-    c.c.nparams = c.n as usize;
+    params(&mut c, md, m);
     let mut rest = &body[..];
     match body.first() {
         Some(Stmt::Expr(Expr { k: E::Call(None, s::this, a), line })) => {
@@ -458,7 +460,7 @@ impl<'a> Comp<'a> {
         self.op(Op::Const(i));
     }
     fn site(&mut self, f: fn(u32) -> Op, name: Sym, cls: Cls, hints: Vec<Ct>) {
-        self.c.sites.push(Site { name, argc: hints.len() as u8, fun: hints.iter().any(|h| matches!(h, Ct::Fun(_))), hints: hints.into(), cls, cache: AtomicU64::new(u64::MAX) });
+        self.c.sites.push(Site { name, argc: hints.len() as u8, fun: hints.iter().any(|h| matches!(h, Ct::Fun(_))), hints: hints.into_iter().map(Ct::plain).collect(), cls, cache: AtomicU64::new(u64::MAX) });
         let i = self.c.sites.len() as u32 - 1;
         self.op(f(i));
     }
@@ -1072,7 +1074,7 @@ impl<'a> Comp<'a> {
                     "~" => self.op(Op::Inv),
                     _ => 0,
                 };
-                t
+                t.plain()
             }
             E::IncDec(op, pre, l) => self.incdec(op, *pre, l, true)?,
             E::Assign(op, l, r) => self.assign(op, l, r, true)?,
@@ -1086,6 +1088,7 @@ impl<'a> Comp<'a> {
                 self.patch(end);
                 match (ta, tb) {
                     (a, b) if a == b => a,
+                    (a, b) if a.plain() == b.plain() => Ct::Int,
                     (Ct::Null, x) | (x, Ct::Null) => x,
                     (Ct::Cls(a), Ct::Cls(b)) if self.p.is_a(a, b) => tb,
                     (Ct::Cls(a), Ct::Cls(b)) if self.p.is_a(b, a) => ta,
@@ -1325,7 +1328,7 @@ impl<'a> Comp<'a> {
                 "|=" => Op::Or,
                 _ => Op::Xor,
             });
-            if t == Ct::Int {
+            if t.plain() == Ct::Int {
                 self.op(Op::ToInt);
             }
         }
@@ -1474,8 +1477,11 @@ impl<'a> Comp<'a> {
         let ct = self.expr(t)?;
         let h = self.args(a)?;
         self.line = line;
-        // `list.remove((Integer) x)` takes out the number itself, not what is at that place.
-        let n = if n == s::remove && a.len() == 1 && boxed(&a[0]) { intern("removeFirstOccurrence") } else { n };
+        // `list.remove(x)` with an `Integer` takes out the number itself, not what is at that place. A class of
+        // XMage's that has a `remove` of its own means that one. What comes out of a collection is not known
+        // to be an `Integer` here, so `a.remove(b.get(0))` would go by the place. XMage has none like that.
+        let own = matches!(ct, Ct::Cls(c) if self.p.class(c).vt.contains_key(&s::remove));
+        let n = if n == s::remove && h[..] == [Ct::Integer] && !own { s::removeFirstOccurrence } else { n };
         self.site(Op::Call, n, 0, h);
         Ok(match ct {
             Ct::Cls(c) => self.returns(c, n, a.len()),
@@ -1772,13 +1778,65 @@ impl std::fmt::Debug for Code {
     }
 }
 
-/// Whether this is an `Integer` and not an `int`, which matters to `List.remove` alone. The types here do
-/// not tell them apart, since the same values are both. These are the two ways XMage writes it: all of its
-/// source was searched for others, such as an `Integer` in a variable.
-fn boxed(e: &Expr) -> bool {
-    match &e.k {
-        E::Cast(t, _) => t.dims == 0 && t.name.str() == "Integer",
-        E::Call(Some(t), s::valueOf, _) => matches!(t.k, E::Name(n) if n.str() == "Integer"),
-        _ => false,
+
+#[cfg(test)]
+mod tests {
+    use super::super::run::Vm;
+    use super::*;
+
+    /// What each of these methods of a class gives, as text.
+    fn gives(class: &str, body: &str, methods: &[&str]) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!("java-{class}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("t")).unwrap();
+        std::fs::write(dir.join(format!("t/{class}.java")), format!("package t;\nimport java.util.*;\npublic class {class} {{\n{body}\n}}\n")).unwrap();
+        let mut vm = Vm::new(Program::new(&[dir.clone()]));
+        let c = vm.prog.find_str(&format!("t.{class}")).unwrap();
+        let out = methods.iter().map(|m| match vm.call_static(c, intern(m), &[]) {
+            Ok(V::Str(s)) => s.to_string(),
+            _ => format!("{m} gives no text"),
+        });
+        let out = out.collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        out
+    }
+
+    #[test]
+    fn a_list_takes_out_an_integer_itself_and_an_int_by_its_place() {
+        let body = "
+            static Integer kept = 3;
+            static List<Integer> list() { return new ArrayList<>(Arrays.asList(3, 1, 0, 2)); }
+            static Integer three() { return 3; }
+            static String given(Integer n) { List<Integer> l = list(); l.remove(n); return l.toString(); }
+            static String field() { List<Integer> l = list(); l.remove(kept); return l.toString(); }
+            static String variable() { List<Integer> l = list(); Integer n = 3; l.remove(n); return l.toString(); }
+            static String parameter() { return given(3); }
+            static String method() { List<Integer> l = list(); l.remove(three()); return l.toString(); }
+            static String each() { List<Integer> l = list(); for (Integer n : Arrays.asList(3)) { l.remove(n); } return l.toString(); }
+            static String cast() { List<Integer> l = list(); int i = 3; l.remove((Integer) i); return l.toString(); }
+            static String valueOf() { List<Integer> l = list(); l.remove(Integer.valueOf(3)); return l.toString(); }
+            static String either() { List<Integer> l = list(); Integer n = 3; l.remove(l.isEmpty() ? kept : n); return l.toString(); }
+            static String place() { List<Integer> l = list(); int i = 3; l.remove(i); return l.toString(); }
+            static String sum() { List<Integer> l = list(); Integer n = 2; l.remove(n + 1); return l.toString(); }
+            static String minus() { List<Integer> l = list(); Integer n = -3; l.remove(-n); return l.toString(); }
+            static String mixed() { List<Integer> l = list(); Integer n = 3; l.remove(l.isEmpty() ? 0 : n); return l.toString(); }
+            static String set() { Set<Integer> s = new LinkedHashSet<>(list()); Integer n = 3; s.remove(n); return s.toString(); }
+            static class Own { String remove(Integer n) { return \"own \" + n; } }
+            static String own() { Integer n = 3; return new Own().remove(n); }";
+        let itself = ["field", "variable", "parameter", "method", "each", "cast", "valueOf", "either", "set"];
+        assert_eq!(gives("Itself", body, &itself).iter().zip(itself).filter(|g| g.0 != "[1, 0, 2]").collect::<Vec<_>>(), []);
+        let place = ["place", "sum", "minus", "mixed"];
+        assert_eq!(gives("Places", body, &place).iter().zip(place).filter(|g| g.0 != "[3, 1, 0]").collect::<Vec<_>>(), []);
+        assert_eq!(gives("Owns", body, &["own"]), ["own 3"]);
+    }
+
+    #[test]
+    fn an_unknown_exception_is_not_caught() {
+        let body = "
+            static String first() {
+                try {
+                    try { throw new IllegalStateException(\"x\"); } catch (NobodyKnowsThis e) { return \"unknown\"; }
+                } catch (IllegalStateException e) { return \"its own\"; }
+            }";
+        assert_eq!(gives("Catches", body, &["first"]), ["its own"]);
     }
 }

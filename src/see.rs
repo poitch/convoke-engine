@@ -26,7 +26,7 @@ pub struct Known {
     pub rounds: Rounds,
 }
 impl Known {
-    fn number(&mut self, c: &Card) -> u32 {
+    pub fn number(&mut self, c: &Card) -> u32 {
         self.looks.insert_full(c.encode_to_vec().into()).0 as u32 + 1
     }
     pub fn look(&self, n: u32) -> Option<Card> {

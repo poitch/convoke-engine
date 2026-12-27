@@ -1,5 +1,6 @@
 //! The router's side of the new protocol. A client has one connection to the router, and the router
-//! has one for it to each engine that has a game of the client's. Updates pass through unread.
+//! has one for it to each engine that has a game of the client's. Of an update it reads which game it
+//! is of, and no more.
 //!
 //! When an engine goes down, so does the connection of each client that was talking to it. It dials
 //! again as it would for any other reason and says what it still has of each game. That way there
@@ -14,7 +15,7 @@ use buffa::Message;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -29,35 +30,46 @@ struct Relay {
     hello: Hello,
     lines: Vec<Mutex<Option<TcpStream>>>,
     follows: Mutex<Follows>,
-    done: AtomicBool,
 }
 #[derive(Default)]
 struct Follows {
-    /// Which engine has the game it knows by a number.
-    by: HashMap<u32, usize>,
+    /// Which engine has the game it knows by a number, and with which request it asked for that.
+    by: HashMap<u32, (u64, usize)>,
     /// The games it has asked to follow, and which engine has yet to say whether it may.
     asked: Vec<Asked>,
+    last: u64,
 }
 struct Asked {
+    /// Counts these requests. Engines answer in any order, and the client means the last it was allowed.
+    n: u64,
     id: u32,
     game: u32,
     of: usize,
 }
 impl Follows {
+    fn ask(&mut self, id: u32, game: u32, of: usize) {
+        self.last += 1;
+        self.asked.push(Asked { n: self.last, id, game, of });
+    }
     /// Where the game is that it means by this number now, which is the one it asked for last.
     fn at(&self, game: u32) -> Option<usize> {
-        self.asked.iter().rev().find(|a| a.game == game).map(|a| a.of).or_else(|| self.by.get(&game).copied())
+        let asked = self.asked.iter().filter(|a| a.game == game).map(|a| (a.n, a.of));
+        asked.chain(self.by.get(&game).copied()).max().map(|x| x.1)
     }
-    /// An engine has answered this request. If that lets it follow a game, whatever it followed by that
-    /// number until now has ended, and this is the engine that has to be told.
+    /// An engine has answered this request. If the client is not to have what an engine sends by that
+    /// number any more, this is the one that has to be told.
     fn answered(&mut self, of: usize, id: u32, yes: bool) -> Option<(u32, usize)> {
         let a = self.asked.remove(self.asked.iter().position(|a| (a.id, a.of) == (id, of))?);
-        let was = if yes { self.by.insert(a.game, of)? } else { return None };
-        (was != of).then_some((a.game, was))
+        let was = self.by.get(&a.game).copied();
+        let is = was.max(yes.then_some((a.n, of)))?;
+        self.by.insert(a.game, is);
+        // One that it has asked for the next already ends the first by itself, and would end that one now.
+        let next = |i: usize| self.asked.iter().any(|x| (x.game, x.of) == (a.game, i));
+        was.map(|w| w.1).into_iter().chain([of]).find(|i| *i != is.1 && !next(*i)).map(|i| (a.game, i))
     }
     /// Ends this one. Every engine that has something of it, or will, has to be told.
     fn end(&mut self, game: u32) -> Vec<usize> {
-        let mut out: Vec<usize> = self.by.remove(&game).into_iter().collect();
+        let mut out: Vec<usize> = self.by.remove(&game).map(|x| x.1).into_iter().collect();
         self.asked.retain(|a| {
             if a.game == game && !out.contains(&a.of) {
                 out.push(a.of);
@@ -95,7 +107,7 @@ pub fn serve(router: Arc<Router>, mut from: BufReader<TcpStream>, socket: TcpStr
     let answer = Answer { id, out: out.clone() };
     let lines = (0..router.size()).map(|_| Default::default()).collect();
     let Ok(own) = socket.try_clone() else { return };
-    let c = Arc::new(Relay { router, out, socket: own, hello, lines, follows: Default::default(), done: AtomicBool::new(false) });
+    let c = Arc::new(Relay { router, out, socket: own, hello, lines, follows: Default::default() });
     // Any engine can say what this client may do.
     let start = Instant::now();
     let welcome = loop {
@@ -128,7 +140,7 @@ pub fn serve(router: Arc<Router>, mut from: BufReader<TcpStream>, socket: TcpStr
         }
     }
     c.router.client(-1);
-    c.done.store(true, Ordering::SeqCst);
+
     for l in &c.lines {
         if let Some(s) = lock(l).take() {
             let _ = s.shutdown(Shutdown::Both);
@@ -160,7 +172,7 @@ impl Relay {
             Some(What::Follow(f)) => {
                 let i = of(&f.game)?;
                 // Following by a number in use ends the first, but only once it may follow this one.
-                lock(&self.follows).asked.push(Asked { id: r.id, game: f.r#as, of: i });
+                lock(&self.follows).ask(r.id, f.r#as, i);
                 return self.forward(i, raw).map(|()| None).inspect_err(|_| {
                     lock(&self.follows).answered(i, r.id, false);
                 });
@@ -192,29 +204,37 @@ impl Relay {
         };
         self.forward(i, raw).map(|()| None)
     }
-    /// Has an engine send no more of a game. That it has done so is not passed on.
-    fn unfollow(self: &Arc<Relay>, i: usize, game: u32) {
+    /// Has an engine send no more of a game. That it has done so is not passed on. One that there is no
+    /// connection to sends nothing.
+    fn unfollow(&self, i: usize, game: u32) {
         let b = Request { what: Some(Unfollow { game, ..Default::default() }.into()), ..Default::default() };
-        let _ = self.forward(i, &b.encode_to_vec());
+        let _ = self.send(i, &b.encode_to_vec());
     }
-    /// Whether the client is to have this, which that engine sent.
-    fn lets(self: &Arc<Relay>, i: usize, b: &[u8]) -> bool {
+    /// Hands on what that engine sent, if the client is to have it. What it follows stays as it is
+    /// meanwhile: nothing of a game comes after the client has turned to another, and no engine is told
+    /// to end what the client has only just asked it for.
+    fn hand_on(&self, i: usize, b: &[u8]) {
+        let mut all = lock(&self.follows);
         if let Some(game) = game_of(b) {
-            // It may have been on its way when the client turned to another game.
-            return lock(&self.follows).by.get(&game) == Some(&i);
-        }
-        if !lock(&self.follows).asked.is_empty() {
+            if all.by.get(&game).is_none_or(|b| b.1 != i) {
+                return;
+            }
+        } else if b == DONE {
+            return;
+        } else if !all.asked.is_empty() {
             if let Ok(Packet { what: Some(packet::What::Reply(r)), .. }) = Packet::decode_from_slice(b) {
-                let ended = lock(&self.follows).answered(i, r.id, !r.error.is_set());
-                if let Some((game, was)) = ended {
+                if let Some((game, was)) = all.answered(i, r.id, !r.error.is_set()) {
                     self.unfollow(was, game);
                 }
             }
         }
-        b != DONE
+        (self.out)(framed(b));
     }
     fn forward(self: &Arc<Relay>, i: usize, body: &[u8]) -> Result<(), Refused> {
         self.open(i)?;
+        self.send(i, body)
+    }
+    fn send(&self, i: usize, body: &[u8]) -> Result<(), Refused> {
         let l = lock(&self.lines[i]);
         let mut to = l.as_ref().ok_or_else(|| away("it has just gone"))?;
         to.write_all(&framed(body)).map_err(|e| {
@@ -228,6 +248,7 @@ impl Relay {
         if l.is_some() {
             return Ok(None);
         }
+
         let mut s = dial(self.router.address(i)).map_err(away)?;
         let _ = (s.set_write_timeout(Some(Duration::from_secs(SILENT))), s.set_read_timeout(Some(Duration::from_secs(SILENT))));
         let hello = Request { what: Some(self.hello.clone().into()), ..Default::default() };
@@ -273,7 +294,7 @@ impl Relay {
                 let _ = socket.set_read_timeout(Some(Duration::from_secs(SILENT)));
             }
             match read(&mut from, 1 << 28) {
-                Ok(Some(b)) => if self.lets(i, &b) { (self.out)(framed(&b)) },
+                Ok(Some(b)) => self.hand_on(i, &b),
                 _ => return,
             }
         }
@@ -314,25 +335,58 @@ mod tests {
     #[test]
     fn a_game_ends_when_another_may_be_followed_by_its_number() {
         let mut f = Follows::default();
-        let ask = |f: &mut Follows, id, game, of| f.asked.push(Asked { id, game, of });
-        ask(&mut f, 1, 7, 0);
+        f.ask(1, 7, 0);
         assert_eq!((f.at(7), f.at(8)), (Some(0), None));
         assert_eq!(f.answered(0, 1, true), None);
         // The next one is refused, and the first goes on.
-        ask(&mut f, 2, 7, 1);
-        assert_eq!((f.at(7), f.by[&7]), (Some(1), 0));
-        assert_eq!(f.answered(1, 2, false), None);
+        f.ask(2, 7, 1);
+        assert_eq!((f.at(7), f.by[&7].1), (Some(1), 0));
+        f.answered(1, 2, false);
         assert_eq!(f.at(7), Some(0));
         // The one after that is not.
-        ask(&mut f, 3, 7, 1);
+        f.ask(3, 7, 1);
         assert_eq!(f.answered(0, 3, true), None);
         assert_eq!(f.answered(1, 3, true), Some((7, 0)));
-        assert_eq!(f.by[&7], 1);
+        assert_eq!(f.by[&7].1, 1);
         // On the same engine it is the engine's to end the first.
-        ask(&mut f, 4, 7, 1);
+        f.ask(4, 7, 1);
         assert_eq!(f.answered(1, 4, true), None);
-        ask(&mut f, 5, 7, 2);
+        f.ask(5, 7, 2);
         assert_eq!(f.end(7), [1, 2]);
         assert_eq!((f.at(7), f.answered(2, 5, false)), (None, None));
+    }
+
+    #[test]
+    fn the_game_asked_for_last_is_followed_whoever_answers_first() {
+        // From one engine to another and back, before either has answered.
+        let there_and_back = || {
+            let mut f = Follows::default();
+            f.ask(1, 7, 0);
+            f.answered(0, 1, true);
+            f.ask(2, 7, 1);
+            f.ask(3, 7, 0);
+            f
+        };
+        let mut f = there_and_back();
+        assert_eq!(f.answered(1, 2, true), None);
+        assert_eq!((f.by[&7].1, f.at(7)), (1, Some(0)));
+        assert_eq!(f.answered(0, 3, true), Some((7, 1)));
+        assert_eq!(f.by[&7].1, 0);
+        // The other way round, and if the last is refused.
+        let mut f = there_and_back();
+        assert_eq!(f.answered(0, 3, true), None);
+        assert_eq!(f.answered(1, 2, true), Some((7, 1)));
+        assert_eq!((f.by[&7].1, f.at(7)), (0, Some(0)));
+        let mut f = there_and_back();
+        f.answered(1, 2, true);
+        assert_eq!(f.answered(0, 3, false), Some((7, 0)));
+        assert_eq!((f.by[&7].1, f.at(7)), (1, Some(1)));
+        // Two others, and the last answers first.
+        let mut f = there_and_back();
+        f.ask(4, 7, 2);
+        assert_eq!(f.answered(2, 4, true), None);
+        assert_eq!(f.answered(1, 2, true), Some((7, 1)));
+        assert_eq!(f.answered(0, 3, true), Some((7, 0)));
+        assert_eq!((f.by[&7].1, f.at(7)), (2, Some(2)));
     }
 }

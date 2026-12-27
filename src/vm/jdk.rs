@@ -297,6 +297,7 @@ pub fn returns(p: &Program, cls: Cls, n: Sym) -> Ct {
         }
         s::size | s::length | s::ordinal | s::hashCode | s::indexOf | s::intValue | s::getAsInt => Ct::Int,
         s::isEmpty | s::contains | s::containsKey | s::equals | s::startsWith | s::endsWith | s::anyMatch | s::noneMatch | s::allMatch | s::isPresent => Ct::Bool,
+        s::valueOf if cls == c::Integer => Ct::Integer,
         _ if cls == c::Math && matches!(n, s::max | s::min) => Ct::Any,
         _ => Ct::Any,
     }

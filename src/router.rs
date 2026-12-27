@@ -13,7 +13,7 @@ use crate::door;
 use crate::ids;
 use crate::post::{admit, requests, sender};
 use crate::relay;
-use crate::server::PATIENCE;
+use crate::server::{CLOSED, PATIENCE};
 use crate::wire::{dial, hello, Wire};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -145,21 +145,22 @@ impl Router {
         }
     }
 
-    /// The engine that has this table or game. If two addresses have had it, the one that is up.
+    /// The engine that has this table or game. If two addresses have had it, the one that is up, or that
+    /// was last.
     pub fn find(&self, id: &str) -> Place {
         let Some(name) = ids::engine(id) else { return Place::Nowhere(format!("no table or game {id}")) };
-        let (mut down, mut unknown) = (None, false);
+        let (mut down, mut unknown): (Option<(Instant, usize)>, _) = (None, false);
         for (i, e) in self.engines.iter().enumerate() {
             let s = e.seen.lock().unwrap();
             match &s.name {
                 Some(n) if n == name && s.up => return Place::At(i),
-                Some(n) if n == name => down = Some(i),
+                Some(n) if n == name => down = down.max(Some((s.since, i))),
                 None => unknown |= s.since.elapsed() < self.wait,
                 _ => {}
             }
         }
         match down {
-            Some(i) => Place::At(i),
+            Some((_, i)) => Place::At(i),
             None if unknown => Place::Unknown,
             None => Place::Nowhere(format!("{id} is on {}, which is not one of these", ids::called(name))),
         }
@@ -290,8 +291,8 @@ enum Asked {
     Client(Value),
     /// The router's own, whatever comes of it.
     Quiet,
-    /// The router's own: whether an engine that went down still has this game.
-    Check(String),
+    /// The router's own: whether an engine that went down still has this game, as this user.
+    Check(String, String),
 }
 #[derive(Default)]
 struct Line {
@@ -307,6 +308,16 @@ struct Game {
     users: BTreeSet<String>,
     /// Its engine went down, and it is not known yet whether the game is still there.
     check: bool,
+}
+/// This user may not see this game. Whoever asks for one while its engine is away is only known to
+/// want to.
+fn shut_out(games: &mut HashMap<String, Game>, game: &str, user: &str) {
+    let Some(g) = games.get_mut(game) else { return };
+    g.users.remove(user);
+    g.check = true;
+    if g.users.is_empty() {
+        games.remove(game);
+    }
 }
 struct Client {
     router: Arc<Router>,
@@ -445,7 +456,7 @@ impl Client {
             return false;
         }
         if let Some(u) = text(r, "user") {
-            let ours = matches!(asked, Asked::Check(_)) || self.users.lock().unwrap().contains(u);
+            let ours = matches!(asked, Asked::Check(..)) || self.users.lock().unwrap().contains(u);
             if ours && l.known.insert(u.into()) {
                 self.tell(&mut l, json!({"op": "login", "user": u}), Asked::Quiet);
             }
@@ -506,8 +517,11 @@ impl Client {
                 let asked = self.lines[i].lock().unwrap().asked.remove(id);
                 match asked {
                     Some(Asked::Quiet) => continue,
-                    Some(Asked::Check(game)) => {
-                        if !ok {
+                    Some(Asked::Check(game, user)) => {
+                        if !ok && String::from_utf8_lossy(&line).contains(CLOSED) {
+                            // The game is there, and somebody else has to be asked for.
+                            shut_out(&mut self.games.lock().unwrap(), &game, &user);
+                        } else if !ok {
                             self.over(&game);
                         }
                         continue;
@@ -581,7 +595,7 @@ impl Client {
                     // Before it is sent, as the engine may go down again at once.
                     mark(&id, false);
                     // Asking for a game is also what makes an engine show it to a new connection.
-                    if self.forward(i, &json!({"op": "snapshot", "user": user, "gameId": id}), Asked::Check(id.clone())) {
+                    if self.forward(i, &json!({"op": "snapshot", "user": user, "gameId": id}), Asked::Check(id.clone(), user.clone())) {
                         continue;
                     }
                     mark(&id, true);
@@ -638,10 +652,23 @@ mod tests {
         assert_eq!(r.find(&ids::new("")), Place::At(1));
         assert!(matches!(r.find(&ids::new("b")), Place::Nowhere(w) if w.contains("engine b")));
         assert!(matches!(r.find("nonsense"), Place::Nowhere(_)));
+        // Neither is, and it is asked for where it was last.
         r.engines[2].seen.lock().unwrap().up = false;
-        assert!(matches!(r.find(&ids::new("a")), Place::At(_)));
+        for last in [0, 2] {
+            r.engines[last].seen.lock().unwrap().since = Instant::now();
+            assert_eq!(r.find(&ids::new("a")), Place::At(last));
+        }
         let r = router(&[("a", true, json!({})), ("?", false, json!({}))]);
         assert_eq!(r.find(&ids::new("b")), Place::Unknown);
+    }
+
+    #[test]
+    fn somebody_who_may_not_see_a_game_does_not_end_it() {
+        let game = |users: &[&str]| Game { users: users.iter().map(|u| u.to_string()).collect(), ..Default::default() };
+        let mut games: HashMap<String, Game> = [("one".into(), game(&["ann", "bob"])), ("two".into(), game(&["ann"]))].into();
+        shut_out(&mut games, "one", "ann");
+        shut_out(&mut games, "two", "ann");
+        assert!(games["one"].check && games["one"].users.iter().eq(["bob"]) && !games.contains_key("two"));
     }
 
     #[test]

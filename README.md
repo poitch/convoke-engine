@@ -88,12 +88,16 @@ computers as long as they had to think.
 - Every move notes how the game stood before it. A game that comes out differently,
   because the cards or the engine have changed since, is given up and not continued:
   let games end before upgrading. Its diary is moved to `lost`.
-- A move that brings the server down is left out, so it cannot do so for ever.
+- A move that brings the server down time and again is left out, so it cannot do so for ever.
 - Lines of chat are not kept. A power cut can also cost the last moves, and then the
   game is a little further back.
 
+- While the disk cannot be written, games go on and what is missing is kept in memory.
+  It is written as soon as that is possible, but would not survive a crash until then.
+
 The files hold the players' decks. One is deleted when everybody has left its game, or
-moved to `over` with `--keep`.
+nobody has played it for 24 hours, not counting those the server was down. With `--keep`
+it is moved to `over`.
 
 `convoke-engine notate <diary>` writes a game down for people: who played, cast and attacked
 what, turn by turn. [docs/notation.md](docs/notation.md) says how to read it. It has no decks

@@ -66,8 +66,10 @@ the same machine runs them, and each replacement has to keep them passing.
   both down, some 100 bytes for each move, and that is all there is to save. A copy of
   the game's memory would come back sooner, but it is full of numbers that only mean
   something to the process that made it.
-- A move is written before it is made and before its sender hears that it was taken.
-  What has been acknowledged is there after a crash.
+- A move is written before it is made and before its sender hears that it was taken, so
+  it is there after a crash. An answer that takes several moves, such as one that names
+  all attackers, is acknowledged with the first of them. If the disk cannot be written,
+  the game goes on, and what is missing is written once it can be.
 - To have the game again its moves are made with nobody watching. Views are most of
   the work of a move, so that takes about a third of the time.
 - With each move goes a checksum of where the game stood: its random numbers, the ids
@@ -76,7 +78,7 @@ the same machine runs them, and each replacement has to keep them passing.
 - If the thread goes down with a move, the game is made again without it, at once. If
   the whole server does, the next one tries once in good faith. Games that were coming
   back when that failed too are tried last and one at a time, noting each of their
-  last moves first, so that the third start knows which to leave out.
+  last moves first. One at which that ends twice is left out by the start after that.
 - `crash` checks all of this from outside, with a server that is killed and players
   that compare what they are shown before and after.
 
@@ -88,7 +90,8 @@ the same machine runs them, and each replacement has to keep them passing.
   them every second, and which games a client has it hears in passing. So there can be
   more than one, and losing one costs a client no more than dialling again.
 - A client has a connection of its own to each engine, so an engine sees the same as
-  without a router, and lines are passed on without reading more than their first words.
+  without a router, and what it sends is passed on without reading more of it than what
+  game it is about.
 - An engine that goes down is the router's to deal with, as a client that is cut off
   would ask for all its games again, on every engine. It asks for that engine's only.
 - An engine shows its open questions again to every connection that is new to a game,

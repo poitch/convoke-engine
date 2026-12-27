@@ -8,6 +8,7 @@ import java.util.UUID;
 import mage.abilities.Mode;
 import mage.abilities.SpellAbility;
 import mage.abilities.effects.Effect;
+import mage.abilities.effects.common.DestroyAllEffect;
 import mage.abilities.effects.common.DestroyTargetEffect;
 import mage.constants.SubType;
 import mage.filter.StaticFilters;
@@ -17,10 +18,9 @@ import mage.game.stack.Spell;
 import mage.target.Target;
 
 /**
- * Whether a spell would destroy a land of a player. What destroys its targets says which those are. Of anything else
- * nothing tells before it happens: the filter of what destroys "all" of something is its own, and many cards have an
- * effect of their own. So for those this reads what the spell says it destroys, and compares that with its targets
- * and with the lands.
+ * Whether a spell would destroy a land of a player. What destroys its targets, or all that a filter lets through, says
+ * which those are. Many cards have an effect of their own, though, and of those nothing tells before it happens. So
+ * for them this reads what the spell says it destroys, and compares that with its targets and with the lands.
  */
 public final class WouldDestroy {
 
@@ -29,8 +29,11 @@ public final class WouldDestroy {
 
     public static boolean aLand(Spell spell, UUID playerId, Game game) {
         List<Permanent> lands = game.getBattlefield().getAllActivePermanents(StaticFilters.FILTER_LAND, playerId, game);
-        for (SpellAbility ability : spell.getSpellAbilities()) {
-            for (UUID modeId : ability.getModes().getSelectedModes()) {
+        for (SpellAbility each : spell.getSpellAbilities()) {
+            SpellAbility ability = each.copy();
+            for (UUID modeId : each.getModes().getSelectedModes()) {
+                // An effect finds the targets of the mode that is active.
+                ability.getModes().setActiveMode(modeId);
                 Mode mode = ability.getModes().get(modeId);
                 Set<UUID> targets = new HashSet<>();
                 for (Target target : mode.getTargets()) {
@@ -40,6 +43,15 @@ public final class WouldDestroy {
                     if (effect instanceof DestroyTargetEffect) {
                         List<UUID> destroyed = effect.getTargetPointer().getTargets(game, ability);
                         if (lands.stream().anyMatch(land -> destroyed.contains(land.getId()))) {
+                            return true;
+                        }
+                        continue;
+                    }
+                    if (effect instanceof DestroyAllEffect) {
+                        List<Permanent> destroyed = game.getBattlefield().getActivePermanents(
+                                ((DestroyAllEffect) effect).filter, ability.getControllerId(), ability, game
+                        );
+                        if (lands.stream().anyMatch(land -> destroyed.stream().anyMatch(one -> one.getId().equals(land.getId())))) {
                             return true;
                         }
                         continue;

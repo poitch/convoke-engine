@@ -52,7 +52,7 @@ const STOPS: usize = 5;
 /// How often the server notes that it is still running, for the next one to know since when it was not.
 const BEAT: Duration = Duration::from_secs(60);
 const COMING: &str = "this game is coming back after the server went down; try again in a moment";
-const CLOSED: &str = "this game is not open to spectators";
+pub const CLOSED: &str = "this game is not open to spectators";
 const GONE: &str = "its table is gone";
 /// The questions, and the two messages that say there is none.
 const PROMPTS: &[&str] = &[
@@ -198,8 +198,6 @@ struct Waiting {
 /// What was left of a game when the server went down.
 struct Left {
     size: u64,
-    /// When something last happened in it, had the server not been down in the meantime.
-    last: std::time::SystemTime,
     careful: bool,
 }
 
@@ -546,17 +544,22 @@ impl Server {
             // Nobody could play while the server was down, so that does not count.
             let age = l.last.elapsed().unwrap_or_default().saturating_sub(diaries.down);
             if age > self.config.idle {
+                eprintln!("[engine] {}: nobody has played for {} hours, so it is not brought back", path.display(), age.as_secs() / 3600);
                 self.done_with(&path);
                 continue;
             }
-            // Twice is no accident. The second time says which move it was, if it came that far.
-            let cut = l.doing.filter(|_| l.tries > 1);
+            // Twice at the same move is no accident.
+            let cut = l.doing;
             if cut.is_some_and(|i| i == 0 || Diary::at(path.clone()).cut(i).is_err()) || cut.is_none() && l.tries > STOPS {
                 lost("the server went down whenever it was made again");
                 continue;
             }
+            // The next server cannot know how long there was none before this one.
+            diary::touched(&path, std::time::SystemTime::now().checked_sub(age).unwrap_or(l.last));
             found.push((path, l, age, cut.is_some()));
         }
+        // Not before all of them are told, or the rest would be as old as they look to the next one.
+        diaries.beat();
         // What was touched last is most likely waited for.
         found.sort_by_key(|f| f.2);
         for (path, l, age, cut) in found {
@@ -568,7 +571,7 @@ impl Server {
             t.game = Mutex::new(Some(l.place.game.clone()));
             t.diary = Mutex::new(Some(Diary::at(path)));
             t.away = AtomicBool::new(true);
-            t.left = Mutex::new(Some(Left { size, last: std::time::SystemTime::now().checked_sub(age).unwrap_or(l.last), careful }));
+            t.left = Mutex::new(Some(Left { size, careful }));
             t.told = AtomicU64::new(0);
             lock(&t.inbox).busy = true;
             t.touched = Mutex::new(Instant::now().checked_sub(age).unwrap_or_else(Instant::now));
@@ -619,11 +622,7 @@ impl Server {
         match self.again(t, left.size, left.careful) {
             Ok(l) => {
                 self.returned(t, live.insert(l));
-                // As if nothing had happened, or a game that everybody has left would never end.
-                note(&|d| {
-                    d.back();
-                    let _ = std::fs::OpenOptions::new().append(true).open(&d.path).and_then(|f| f.set_modified(left.last));
-                });
+                note(&|d| d.back());
             }
             Err(e) => self.lost(t, &e),
         }
@@ -1438,14 +1437,18 @@ impl Diaries {
             Err(std::fs::TryLockError::WouldBlock) => return Err(format!("another engine of this name is using {}", dir.display())),
             Err(std::fs::TryLockError::Error(x)) => return Err(e(x)),
         }
-        let d = Diaries { dir: dir.into(), held, down: last.and_then(|t| t.elapsed().ok()).unwrap_or_default() };
-        d.beat();
-        Ok(d)
+        // As it was, until the games know how long there was no server.
+        if let Some(last) = last {
+            held.set_modified(last).map_err(e)?;
+        }
+        Ok(Diaries { dir: dir.into(), held, down: last.and_then(|t| t.elapsed().ok()).unwrap_or_default() })
     }
+    /// The server runs.
     fn beat(&self) {
         let _ = self.held.set_modified(std::time::SystemTime::now());
     }
 }
+
 /// Moves a diary out of the way, into a directory of this name beside it.
 fn aside(diary: &std::path::Path, to: &str) {
     let dir = diary.with_file_name(to);
@@ -1512,6 +1515,12 @@ mod tests {
         std::fs::write(dir.join("g.jsonl"), "x").unwrap();
         aside(&dir.join("g.jsonl"), "lost");
         assert!(dir.join("lost/g.jsonl").exists() && Diaries::hold(&dir).is_ok());
+        // One that is stopped before it has looked at the games leaves the next one to find them.
+        let two = Duration::from_secs(48 * 3600);
+        diary::touched(&dir.join("lock"), std::time::SystemTime::now() - two);
+        assert!(Diaries::hold(&dir).unwrap().down >= two && Diaries::hold(&dir).unwrap().down >= two);
+        Diaries::hold(&dir).unwrap().beat();
+        assert!(Diaries::hold(&dir).unwrap().down < two);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

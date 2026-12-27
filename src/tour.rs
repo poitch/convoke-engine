@@ -95,6 +95,7 @@ pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
         }
         r.is_ok()
     };
+    ranks(addr, seats, seed, &mut report);
     let names: Vec<String> = (0..seats.len()).map(|i| format!("guest_{seed}_{i}")).collect();
     let mut t = match sit(addr, seats, &names, seed) {
         Ok(t) => t,
@@ -229,6 +230,71 @@ pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
         if end.contains(&names[stays]) { Ok(end) } else { Err(end) }
     })());
     failed
+}
+
+/// What only the owner of a table may do, and what only its players may: each is tried by somebody who
+/// may not and then by somebody who may.
+fn ranks(addr: &str, seats: &[Seat], seed: u64, report: &mut dyn FnMut(&str, Res<String>) -> bool) {
+    let names = ["owner", "player", "computer"].map(|n| format!("{n}_{seed}"));
+    let (owner, player, stranger) = (&names[0], &names[1], format!("stranger_{seed}"));
+    let three: Vec<Seat> = [None, None, Some(1)].into_iter().zip(seats.iter().cycle()).map(|(skill, s)| Seat { skill, ..s.clone() }).collect();
+    let (mut create, mut joins) = table_requests(&three, &names, "a closed table");
+    create["spectators"] = json!(false);
+    let mut wire = None;
+    let opened = (|| {
+        let mut w = Wire::open(addr)?;
+        for u in [owner, player, &stranger] {
+            w.ask(json!({"op": "login", "user": u}))?;
+        }
+        let table = w.ask(create)?["tableId"].clone();
+        for j in &mut joins {
+            j["tableId"] = table.clone();
+        }
+        for j in &joins[..2] {
+            w.ask(j.clone())?;
+        }
+        wire = Some(w);
+        Ok(table)
+    })();
+    let table = match opened {
+        Ok(t) => t,
+        Err(e) => {
+            report("a closed table is opened", Err(e));
+            return;
+        }
+    };
+    let w = wire.as_mut().unwrap();
+    // What it says to one who may not, if it then lets one who may.
+    let both = |no: Res<Value>, yes: Res<Value>| match (no, yes) {
+        (Err(why), Ok(_)) if why.contains(": only the owner") || why.contains(": Only the owner") || why.contains(": this game is not open") => Ok(why),
+        (no, yes) => Err(format!("one who may not hears {no:?}, and one who may {yes:?}")),
+    };
+    let mut by = joins[2].clone();
+    by["user"] = json!(player);
+    let (no, yes) = (w.ask(by), w.ask(joins[2].clone()));
+    report("only the owner of a table brings a computer", both(no, yes));
+    let op = |w: &mut Wire, op: &str, on: (&str, &Value), no: &str, yes: &str| {
+        let mut ask = |user: &str| {
+            let mut r = json!({"op": op, "user": user, "message": "hello"});
+            r[on.0] = on.1.clone();
+            w.ask(r)
+        };
+        let (no, yes) = (ask(no), ask(yes));
+        both(no, yes)
+    };
+    report("only the owner of a table starts its match", op(w, "startMatch", ("tableId", &table), player, owner));
+    let begun = w.event("the start of the game", 20, |e| of(e, "method") == "START_GAME" && of(e, "user") == player);
+    match begun {
+        Ok(e) => {
+            let its = ("gameId", &e["data"]["gameId"]);
+            report("only its players are shown a closed game", op(w, "snapshot", its, &stranger, player));
+            report("only its players talk at one", op(w, "chat", its, &stranger, player));
+        }
+        Err(e) => {
+            report("a closed game begins", Err(e));
+        }
+    }
+    report("only the owner of a table removes it", op(w, "removeTable", ("tableId", &table), player, owner));
 }
 
 fn sit(addr: &str, seats: &[Seat], names: &[String], seed: u64) -> Res<Tour> {

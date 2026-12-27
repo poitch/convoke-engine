@@ -186,9 +186,11 @@ Still to come: a line that says which lines before it no longer hold, when a cas
 ### Behind a router
 
 A client speaks to a router as to an engine. The router reads as much of a request as it takes to
-find the game, and passes updates on unread. If an engine cannot be reached, requests for its games
-are refused with `CODE_AWAY`, and the client is cut off if it was following one; it dials again and
-goes on from what it had.
+find the game, and no more of an update than which game it is of. If an engine cannot be reached,
+requests for its games are refused with `CODE_AWAY`, and the client is cut off if it was following
+one; it dials again and goes on from what it had. An engine that stays away for longer than the
+router's `--wait` is given up, and then the answer is `CODE_NO_GAME`. While no engine at all can be
+reached, `Hello` itself is refused with `CODE_AWAY`.
 
 ## Still to come
 

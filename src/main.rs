@@ -83,7 +83,7 @@ fn main() {
         Some("bench") => bench(&args[1..]),
         Some("natives") => natives(&args[1..]),
         _ => {
-            eprintln!("usage: convoke-engine serve [--port n] [--threads n] [--sleep secs] [--name name] [--diary dir [--keep]] | route <host:port>... [--port n] [--wait secs] | status [--at host:port] | drain [--at host:port] [--undo] | replay <diary> [--moves n] [--quiet] | bots <deck>...|--random [--new] [--at host:port] [--games n] [--threads n] [--seed n] [--secs n] | crash <deck>...|--random [--new] [--routed] [--games n] [--kills n] [--play secs] [--threads n] [--seed n] | listen <host:port> <game> [key] [--raw] | load <deck>...|--random --at host:port [--pids a,b] [--games n] [--pace ms] [--warm n] [--secs n] | parse <dir>... | cards [name part] | check [package]... | play <deck>...|--random [--seed n] [--turns n] [--secs n] [--quiet] [--profile] | test [name part] [--part i/n] [--threads n] [--secs n] [--out file] | games <deck>...|--random [--games n] [--threads n] [--seed n] [--secs n]");
+            eprintln!("usage: convoke-engine serve [--port n] [--threads n] [--sleep secs] [--name name] [--diary dir [--keep]] | route <host:port>... [--port n] [--wait secs] | status [--at host:port] | drain [--at host:port] [--undo] | replay <diary> [--moves n] [--quiet] | notate <diary> [--diary] [--left] | bots <deck>...|--random [--new] [--at host:port] [--games n] [--threads n] [--seed n] [--secs n] | crash <deck>...|--random [--new] [--routed] [--games n] [--kills n] [--play secs] [--threads n] [--seed n] | tour <deck>...|--random [--new] [--seed n] | bench <deck>...|--random [--new] [--answers n] [--secs n] [--seed n] [--profile] | natives [--against file] | listen <host:port> <game> [key] [--raw] | load <deck>...|--random --at host:port [--pids a,b] [--games n] [--pace ms] [--warm n] [--secs n] | parse <dir>... | cards [name part] | check [package]... | play <deck>...|--random [--seed n] [--turns n] [--secs n] [--quiet] [--profile] | test [name part] [--part i/n] [--threads n] [--secs n] [--out file] | games <deck>...|--random [--games n] [--threads n] [--seed n] [--secs n]");
             std::process::exit(2);
         }
     }
@@ -238,8 +238,9 @@ fn replay(args: &[String]) {
         let (n, ended, began) = (past.moves.len(), past.ended(), std::time::Instant::now());
         let (mut slow, mut big, mut same) = ((Duration::ZERO, 0), (0, 0), true);
         for (i, x) in past.moves.into_iter().enumerate().take(most) {
-            if let Some((after, was)) = x.mark.filter(|k| k.0 == i && k.1 != l.mark()) {
-                println!("after move {after} the game is not what it was: {:08x}, not {was:08x}", l.mark());
+            if x.differs(i, l.mark()) {
+                let (after, was) = x.mark.unwrap_or_default();
+                println!("after move {i} the game is not what it was: {:08x}, and it was {was:08x} after move {after}", l.mark());
                 same = false;
                 break;
             }
@@ -328,8 +329,8 @@ fn notate(args: &[String]) {
         l.start();
         let ended = past.ended();
         for (i, x) in past.moves.into_iter().enumerate() {
-            if x.mark.is_some_and(|k| k.0 == i && k.1 != l.mark()) {
-                eprintln!("{path}: after move {i} the game is not what it was. Another build of the engine wrote it.");
+            if x.differs(i, l.mark()) {
+                eprintln!("{path}: after move {i} the game is not what it was. Another build of the engine wrote it, or a line is missing.");
                 std::process::exit(1);
             }
             l.recalls(x.pace(i, ended));
