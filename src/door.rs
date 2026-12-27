@@ -170,7 +170,9 @@ pub fn speaks(from: &mut BufReader<TcpStream>, socket: &TcpStream) -> Option<boo
     Some(new)
 }
 pub fn request(b: &[u8]) -> Result<Request, String> {
-    buffa::DecodeOptions::new().with_recursion_limit(16).decode_from_slice::<Request>(b).map_err(|e| format!("not a request: {e}"))
+    let r = buffa::DecodeOptions::new().with_recursion_limit(16).decode_from_slice::<Request>(b).map_err(|e| format!("not a request: {e}"))?;
+    // Whoever sent it could not tell which answer is to it.
+    if r.id == 0 { Err("a request needs an id, from 1".into()) } else { Ok(r) }
 }
 /// The longest request there is from somebody of whom this is known.
 pub fn longest(known: bool, host: bool) -> usize {
@@ -308,8 +310,13 @@ impl Client {
                 // it with the next thing that happens.
                 if s.at_work(&t) && lock(&t.desk).has_begun() {
                     begin(&self.follows, self.peer, f.r#as, which, &a, || {
-                        let shown = lock(&t.desk).follow(eye, by, f.stream, f.n);
-                        s.at(&t, move |live| if let Some(l) = live.as_mut().filter(|_| !shown) { l.joined() });
+                        let (shown, it) = (lock(&t.desk).follow(eye, by, f.stream, f.n), t.clone());
+                        s.at(&t, move |live| match live {
+                            Some(_) if shown => {}
+                            Some(l) => l.joined(),
+                            // It has been given up, maybe before they followed it.
+                            None => lock(&it.desk).gone(GONE),
+                        });
                     });
                     return Ok(None);
                 }
@@ -550,12 +557,14 @@ mod tests {
     #[test]
     fn what_is_no_request_is_refused() {
         assert!(request(&[0xFF; 20]).is_err());
-        assert_eq!(request(b"").unwrap().what, None);
+        let r = Request { what: Some(proto::Hello::default().into()), ..Default::default() };
+        assert!(request(b"").is_err() && request(&r.encode_to_vec()).is_err());
+        assert_eq!(request(&Request { id: 1, ..Default::default() }.encode_to_vec()).unwrap().what, None);
         let r = Request { id: 7, what: Some(proto::Unfollow { game: 3, ..Default::default() }.into()), ..Default::default() };
         assert_eq!(request(&r.encode_to_vec()).unwrap(), r);
         // Groups inside groups, which would go down one call for each. They are all closed again, so it
         // is only their number that is wrong.
-        let nested = |n: usize| [vec![0x7B; n], vec![0x7C; n]].concat();
+        let nested = |n: usize| [vec![8, 1], vec![0x7B; n], vec![0x7C; n]].concat();
         assert!(request(&nested(8)).is_ok());
         assert!(request(&nested(40)).is_err());
         assert!(request(&[0x7B; 5000]).is_err());

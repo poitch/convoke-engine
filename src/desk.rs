@@ -7,7 +7,7 @@ use crate::ask::{self, Open, Said};
 use crate::auto::Cards;
 use crate::game::Question;
 use crate::ids::random;
-use crate::proto::{event::Kind, Ask, Event, Object, Over, State, Until, Update, Words, Zone};
+use crate::proto::{event::Kind, Ask, Event, Object, Over, Player, State, Until, Update, Words, Zone};
 use crate::see::{self, Eyes, Known, Moment, Reader, Seen, WATCH};
 use crate::squash::{num, squash, unsquash};
 use crate::state;
@@ -86,10 +86,15 @@ struct Eye {
     last_came: u32,
     /// What they have, without the cards.
     now: State,
+    /// The things in it of which they see only the back, by the game's ids.
+    backs: FxHashSet<u32>,
     /// Not told yet.
     news: Vec<Event>,
     /// How many of the last lines of the log are still in there.
     behind: usize,
+    /// How many numbers had been given out when each line of the log before those was told. Where that was
+    /// before anybody looked from here, it is as many as there are players.
+    given: VecDeque<u32>,
     asked: Option<Ask>,
     /// The same question in the game's terms. It can be read again.
     open: Option<Open>,
@@ -225,14 +230,10 @@ impl Desk {
             // Cards that nothing has now will get a new number if they come back.
             let used: FxHashSet<u32> = e.now.objects.iter().filter_map(|o| o.card).collect();
             e.cards.retain(|_, n| used.contains(n));
-            let mut state = e.now.clone();
-            state.whole = true;
-            state.cards = e.cards.iter().filter_map(|(look, n)| self.known.look(*look).map(|c| crate::proto::Card { id: *n, ..c })).collect();
-            state.cards.sort_by_key(|c| c.id);
+            let state = State { whole: true, cards: e.all_cards(&self.known), ..e.now.clone() };
             // What nobody here has been told yet comes with the next update, to this one as well.
-            let told = self.log.len().saturating_sub(e.behind);
             let u = Update {
-                stream: e.stream, n: e.n, state: state.into(), events: self.log.iter().take(told).map(|x| numbered(x, &e.numbers)).collect(),
+                stream: e.stream, n: e.n, state: state.into(), events: e.told(&self.log),
                 ask: e.asked.clone().map_or(Default::default(), Into::into),
                 over: self.over.as_ref().filter(|_| e.over).map_or(Default::default(), |o| over(o, &e.numbers).into()),
                 passing: (e.passing != Until::UNTIL_UNSPECIFIED).then(|| e.passing.into()), ..Default::default()
@@ -334,6 +335,17 @@ impl Desk {
             }
         }
     }
+    /// These things were shuffled, so nobody can tell any more which of them is which. Each gets a new
+    /// number once it is seen again, as something that has only just come, and nothing that was said
+    /// before is about it.
+    pub fn shuffled(&mut self, all: &FxHashSet<u32>) {
+        self.wake();
+        let held = self.going.iter_mut().flat_map(|g| &mut g.held);
+        let said = self.log.iter_mut().chain(held).chain(self.eyes.iter_mut().flat_map(|e| &mut e.news));
+        said.flat_map(|e| &mut e.words).filter(|w| all.contains(&w.object)).for_each(|w| w.object = 0);
+        self.eyes.iter_mut().for_each(|e| e.numbers.retain(|id, _| !all.contains(id)));
+        self.came.retain(|id, _| !all.contains(id));
+    }
     /// The game has ended.
     pub fn end(&mut self, winners: Vec<u32>, text: &str) {
         self.over = Some(Over { winners, text: text.into(), ..Default::default() });
@@ -349,20 +361,24 @@ impl Desk {
             if e.over || e.followers.is_empty() {
                 continue;
             }
-            if e.stream == 0 {
-                e.stream = random() as u32 | 1;
-            }
             e.over = true;
-            let u = Update { no_ask: e.asked.take().is_some(), over: over(o, &e.numbers).into(), ..Default::default() };
+            let mut u = Update { no_ask: e.asked.take().is_some(), ..Default::default() };
+            if e.stream == 0 {
+                e.begin(&self.seats, self.log.len());
+                (e.over, u.events) = (true, e.told(&self.log));
+                // Those that it speaks of. There is no more to be seen of them.
+                let players = (1..).zip(&self.names).map(|(id, name)| Player { id, name: Some(name.clone()), ..Default::default() });
+                e.now = State { whole: true, players: players.collect(), ..Default::default() };
+                u.state = e.now.clone().into();
+            }
+            u.over = over(o, &e.numbers).into();
             e.send(u);
         }
     }
     /// What somebody has who looks from here, with all the cards, and what things are called there.
     pub fn seen(&self, eye: usize) -> (State, FxHashMap<u32, u32>) {
         let e = &self.eyes[eye];
-        let mut s = e.now.clone();
-        s.cards = e.cards.iter().filter_map(|(look, n)| self.known.look(*look).map(|c| crate::proto::Card { id: *n, ..c })).collect();
-        (s, e.numbers.clone())
+        (State { cards: e.all_cards(&self.known), ..e.now.clone() }, e.numbers.clone())
     }
     /// The open question as this seat has it, and in the game's terms.
     pub fn asked(&self, seat: usize) -> Option<(Ask, Open)> {
@@ -468,15 +484,12 @@ impl Desk {
         let e = &mut self.eyes[i];
         let fresh = e.stream == 0;
         if fresh {
-            *e = Eye { followers: std::mem::take(&mut e.followers), stream: random() as u32 | 1, ..Default::default() };
-            for p in &self.seats {
-                e.last += 1;
-                e.numbers.insert(*p, e.last);
-            }
+            e.begin(&self.seats, self.log.len());
         }
         let mut cards = vec![];
         let mut there: FxHashSet<u32> = self.seats.iter().copied().collect();
         let mut objects = vec![];
+        e.backs.clear();
         let mut all: Vec<&Seen> = m.objects.iter().filter(|s| s.to & bit != 0).collect();
         let shown = if bit == WATCH && self.open { Default::default() } else { hands(&self.known, &all, self.seats.get(i).copied()) };
         all.sort_by_key(|s| shown.get(&s.object.id));
@@ -484,6 +497,10 @@ impl Desk {
             let mut o: Object = s.object.clone();
             if s.known & bit != 0 && s.card != 0 {
                 o.card = Some(s.card);
+            } else if o.face_down == Some(true) {
+                // The mark would tell it from others that it was shuffled with.
+                o.commander = None;
+                e.backs.insert(o.id);
             }
             if let Some(look) = o.card.filter(|c| *c != 0) {
                 o.card = Some(*e.cards.entry(look).or_insert_with(|| {
@@ -514,17 +531,18 @@ impl Desk {
         let mut u = Update::default();
         if fresh {
             u.state = State { cards, ..new.clone() }.into();
-            u.events = self.log.iter().map(|x| numbered(x, numbers)).collect();
+            u.events = e.told(&self.log);
         } else {
             let mut d = state::since(&e.now, &new);
             if !cards.is_empty() {
                 d.get_or_insert_default().cards = cards;
             }
             u.state = d.map_or(Default::default(), Into::into);
-            u.events = e.news.iter().map(|x| numbered(x, numbers)).collect();
+            u.events = e.news.iter().map(|x| e.line(x, e.last)).collect();
         }
         e.news.clear();
-        e.behind = 0;
+        e.given.extend(std::iter::repeat_n(e.last, std::mem::take(&mut e.behind)));
+        e.given.drain(..e.given.len().saturating_sub(LOG));
         let ask = open.map(|(o, q)| {
             let mut a = Ask { q, ..o.ask.clone() };
             state::renumber_ask(&mut a, &mut number);
@@ -570,6 +588,7 @@ impl Desk {
         for e in self.eyes.iter_mut().filter(|e| e.stream != 0) {
             put(&list(&mut std::mem::take(&mut e.numbers).into_iter().chain(std::iter::once((0, 0))).chain(std::mem::take(&mut e.cards)).flat_map(|(a, b)| [a, b])));
             put(&list(&mut std::mem::take(&mut e.came).into_iter().flat_map(|(a, b)| [a, b.0, b.1])));
+            put(&list(&mut std::mem::take(&mut e.given).into_iter()));
             put(&std::mem::take(&mut e.now).encode_to_vec());
             (e.open, e.recent) = Default::default();
         }
@@ -595,6 +614,7 @@ impl Desk {
             let mut part = || parts.next().unwrap_or(&[]).iter().copied().collect();
             (e.numbers, e.cards) = (part(), part());
             e.came = list(next().unwrap()).chunks_exact(3).map(|x| (x[0], (x[1], x[2]))).collect();
+            e.given = list(next().unwrap()).into();
             e.now = State::decode_from_slice(next().unwrap()).unwrap_or_default();
         }
         self.known.wake(std::iter::from_fn(next));
@@ -613,6 +633,36 @@ fn hands(known: &Known, all: &[&Seen], own: Option<u32>) -> FxHashMap<u32, usize
 }
 
 impl Eye {
+    /// For those who follow from here and have not been told anything, with so many lines in the log.
+    fn begin(&mut self, seats: &[u32], lines: usize) {
+        let last = seats.len() as u32;
+        *self = Eye {
+            followers: std::mem::take(&mut self.followers), stream: random() as u32 | 1,
+            numbers: seats.iter().copied().zip(1..).collect(), last, given: vec![last; lines].into(), ..Default::default()
+        };
+    }
+    /// The lines of the log that have been told here, or were before anybody looked.
+    fn told(&self, log: &VecDeque<Event>) -> Vec<Event> {
+        let n = log.len().saturating_sub(self.behind);
+        log.iter().take(n).zip(self.given.iter().skip(self.given.len().saturating_sub(n))).map(|(x, last)| self.line(x, *last)).collect()
+    }
+    /// A line as it is told here. What it names has its number, if that is not a later one than `last`:
+    /// what got one since may have come out of a hand or a library, and nobody can tell that it was in there.
+    /// Nor does a line say of something that lies face down that it is what was named.
+    fn line(&self, e: &Event, last: u32) -> Event {
+        let mut e = e.clone();
+        for w in &mut e.words {
+            let n = self.numbers.get(&w.object).filter(|n| **n <= last && !self.backs.contains(&w.object));
+            w.object = n.copied().unwrap_or(0);
+        }
+        e
+    }
+    /// Every card that has a number here.
+    fn all_cards(&self, known: &Known) -> Vec<crate::proto::Card> {
+        let mut all: Vec<_> = self.cards.iter().filter_map(|(look, n)| known.look(*look).map(|c| crate::proto::Card { id: *n, ..c })).collect();
+        all.sort_by_key(|c| c.id);
+        all
+    }
     /// Gives everything seen from here its number in the order it came, in place of the desk's. What is
     /// `shown` of a hand comes last, in that order.
     fn order(&mut self, all: &mut [Object], shown: &FxHashMap<u32, usize>) {
@@ -653,11 +703,6 @@ impl Eye {
     }
 }
 
-fn numbered(e: &Event, numbers: &FxHashMap<u32, u32>) -> Event {
-    let mut e = e.clone();
-    e.words.iter_mut().for_each(|w| w.object = numbers.get(&w.object).copied().unwrap_or(0));
-    e
-}
 fn over(o: &Over, numbers: &FxHashMap<u32, u32>) -> Over {
     Over { winners: o.winners.iter().filter_map(|w| numbers.get(w).copied()).collect(), ..o.clone() }
 }
@@ -709,6 +754,142 @@ mod tests {
         };
         assert_eq!(seen(1), [["Zuran Orb", "Mox Ruby", "Ankh of Mishra"]; 4]);
         assert_eq!(seen(0), [["Ankh of Mishra", "Mox Ruby", "Zuran Orb"]; 4]);
+    }
+
+    /// Somebody at this eye, and the updates they are sent.
+    fn join(d: &mut Desk, eye: usize) -> Arc<Mutex<Vec<Update>>> {
+        let heard: Arc<Mutex<Vec<Update>>> = Default::default();
+        let to = heard.clone();
+        let out: Out = Arc::new(move |p| match Packet::decode_from_slice(&p[4..]).unwrap().what {
+            Some(What::Update(u)) => lock(&to).push(*u),
+            _ => panic!("not an update"),
+        });
+        d.follow(eye, Follower { peer: Arc::as_ptr(&heard) as u64, game: 1, out }, 0, 0);
+        heard
+    }
+    /// What things a line of the log names here, by the text.
+    fn named(u: &Update) -> Vec<(&str, u32)> {
+        u.events.iter().flat_map(|e| &e.words).filter(|w| w.object != 0).map(|w| (w.text.as_str(), w.object)).collect()
+    }
+
+    #[test]
+    fn nobody_can_follow_a_card_through_a_shuffle() {
+        let mut d = Desk::new(false);
+        d.begin(&[1, 2], &["ann".into(), "bob".into()], 0);
+        let card = d.known.number(&crate::proto::Card { name: "Forest".into(), ..Default::default() });
+        let of = |zone: Zone| Moment::of(Default::default(), [10, 11].map(|id| Object { id, zone: Some(zone.into()), card: Some(card), ..Default::default() }).into());
+        let say = |d: &mut Desk, id: u32| d.tell(Kind::KIND_LOG, &format!("<font object_id='{}'>Forest</font> is seen", id_text(id, 0)), None);
+        let show = |d: &mut Desk| {
+            let mut m = of(Zone::ZONE_BATTLEFIELD);
+            d.order(&mut m);
+            d.look(0, 1, &m, None);
+            d.seen(0).0.objects.iter().map(|o| (o.id, o.order.unwrap())).collect::<Vec<_>>()
+        };
+        let ann = join(&mut d, 0);
+        let was = show(&mut d);
+        assert_eq!(was.iter().map(|o| o.1).collect::<Vec<_>>(), [1, 2]);
+        // One is shuffled into the library and comes out before anybody is shown anything. The other is not.
+        say(&mut d, 10);
+        say(&mut d, 11);
+        d.shuffled(&[10, 99].into_iter().collect());
+        let now = show(&mut d);
+        // They are listed by their numbers.
+        assert_eq!((now[0], now[1].1), (was[1], 3));
+        assert!(was.iter().all(|w| w.0 != now[1].0), "{was:?} {now:?}");
+        assert_eq!(lock(&ann)[1].state.gone, [was[0].0]);
+        assert_eq!(named(&lock(&ann)[1]), [("Forest", was[1].0)]);
+        // Nor does the log say it to whoever comes later.
+        assert_eq!(named(&lock(&join(&mut d, 0))[0]), [("Forest", was[1].0)]);
+    }
+
+    #[test]
+    fn a_line_does_not_say_what_lies_face_down() {
+        let mut d = Desk::new(false);
+        d.begin(&[1, 2], &["ann".into(), "bob".into()], 0);
+        let card = |name: &str, power: &str| crate::proto::Card { name: name.into(), rules: vec![power.into()], ..Default::default() };
+        let back = card("", "2/2");
+        let mut m = Moment::of(Default::default(), vec![Object { id: 10, zone: Some(Zone::ZONE_BATTLEFIELD.into()), face_down: Some(true), commander: Some(true), card: Some(d.known.number(&back)), ..Default::default() }]);
+        let real = d.known.number(&crate::proto::Card { other: card("Exalted Angel", "4/5").into(), ..back });
+        (m.objects[0].card, m.objects[0].known) = (real, 1);
+        let heard = [0, 1].map(|eye| join(&mut d, eye));
+        (0..2).for_each(|eye| d.look(eye, 1 << eye, &Moment::of(Default::default(), vec![]), None));
+        // Ann shows it from her hand and then plays it with its face down, which she may look at.
+        d.tell(Kind::KIND_LOG, &format!("<font color='#20B2AA'>ann</font> reveals <font object_id='{}'>Exalted Angel</font>", id_text(10, 0)), None);
+        for (eye, sees) in [(0, true), (1, false)] {
+            d.look(eye, 1 << eye, &m, None);
+            let later = join(&mut d, eye);
+            for u in [&lock(&heard[eye])[1], &lock(&later)[0]] {
+                let it = &u.state.objects[0];
+                assert_eq!(it.commander, sees.then_some(true));
+                assert_eq!(named(u), if sees { vec![("ann", 1), ("Exalted Angel", it.id)] } else { vec![("ann", 1)] }, "{eye}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_from_before_does_not_say_where_a_card_is_again() {
+        let mut d = Desk::new(false);
+        d.begin(&[1, 2], &["ann".into(), "bob".into()], 0);
+        let of = |ids: &[u32]| Moment::of(Default::default(), ids.iter().map(|id| Object { id: *id, zone: Some(Zone::ZONE_BATTLEFIELD.into()), ..Default::default() }).collect());
+        let plays = |d: &mut Desk, id: u32, name: &str| d.tell(Kind::KIND_LOG, &format!("<font color='#20B2AA'>ann</font> plays <font object_id='{}'>{name}</font>", id_text(id, 0)), None);
+        let ann = join(&mut d, 0);
+        d.look(0, 1, &of(&[]), None);
+        // The first goes back to her hand and is played again, and nobody can tell that it is the same.
+        for (there, id, name) in [(&[10][..], 10, "one"), (&[10, 11], 11, "two"), (&[11], 0, "none"), (&[11, 10], 10, "one again")] {
+            plays(&mut d, id, name);
+            d.look(0, 1, &of(there), None);
+        }
+        let names = |u: &Update| named(u).into_iter().filter(|w| w.0 != "ann").map(|w| (w.0.to_string(), w.1)).collect::<Vec<_>>();
+        let told: Vec<_> = lock(&ann).iter().flat_map(names).collect();
+        assert_eq!(told, [("one".into(), 3), ("two".into(), 4), ("one again".into(), 5)]);
+        // One more line is not told yet. It comes with the next update.
+        plays(&mut d, 11, "two once more");
+        d.sleep();
+        assert_eq!(names(&lock(&join(&mut d, 0))[0]), told[1..]);
+        // To those who saw nothing of it, no line says it. It still says who did it.
+        let first = join(&mut d, 1);
+        d.look(1, 2, &of(&[11, 10]), None);
+        for heard in [first, join(&mut d, 1)] {
+            let u = &lock(&heard)[0];
+            assert_eq!((names(u), named(u).len(), u.state.objects.len()), (vec![], 5, 2));
+        }
+    }
+
+    #[test]
+    fn old_lines_are_told_as_they_were_however_long_the_log() {
+        let mut d = Desk::new(false);
+        d.begin(&[1, 2], &["ann".into(), "bob".into()], 0);
+        let of = |ids: &[u32]| Moment::of(Default::default(), ids.iter().map(|id| Object { id: *id, zone: Some(Zone::ZONE_BATTLEFIELD.into()), ..Default::default() }).collect());
+        let say = |d: &mut Desk, i: usize| d.tell(Kind::KIND_LOG, &format!("<font object_id='{}'>{i}</font>", id_text(10, 0)), None);
+        join(&mut d, 0);
+        // It comes and goes, and has another number each time.
+        for i in 0..LOG + 9 {
+            d.look(0, 1, &of(&[]), None);
+            say(&mut d, i);
+            d.look(0, 1, &of(&[10]), None);
+        }
+        for more in 0..3 {
+            let later = join(&mut d, 0);
+            let u = &lock(&later)[0];
+            assert_eq!((u.events.len(), named(u)), (LOG - more, vec![((LOG + 8).to_string().as_str(), u.state.objects[0].id)]));
+            say(&mut d, 0);
+        }
+    }
+
+    #[test]
+    fn whoever_follows_a_game_that_is_gone_is_told_what_was_said() {
+        let mut d = Desk::new(false);
+        d.begin(&[7, 8], &["ann".into(), "bob".into()], 0);
+        d.tell(Kind::KIND_LOG, "<font color='#20B2AA'>ann</font> is there", None);
+        let first = join(&mut d, 0);
+        d.end(vec![8], "bob won");
+        d.gone("nobody plays");
+        for heard in [first, join(&mut d, 0)] {
+            let u = &lock(&heard)[0];
+            let players: Vec<_> = u.state.players.iter().map(|p| (p.id, p.name.as_deref().unwrap())).collect();
+            assert_eq!((players, named(u)), (vec![(1, "ann"), (2, "bob")], vec![("ann", 1)]));
+            assert_eq!((&u.over.winners[..], u.over.text.as_str()), (&[2][..], "bob won"));
+        }
     }
 
     #[test]

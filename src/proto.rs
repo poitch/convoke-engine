@@ -18,7 +18,7 @@ pub enum Code {
     CODE_BAD_ANSWER = 5i32,
     /// A deck cannot be played. Check says why.
     CODE_BAD_DECK = 6i32,
-    /// The server takes no more games just now.
+    /// The server takes no more games just now, or a player already follows as many as they may at once.
     CODE_FULL = 7i32,
     /// Something went wrong in the engine.
     CODE_FAILED = 8i32,
@@ -591,7 +591,7 @@ impl ::buffa::Enumeration for Always {
 }
 #[derive(Clone, PartialEq, Default)]
 pub struct Request {
-    /// Yours to choose, from 1. The Reply has the same.
+    /// Yours to choose, from 1. The Reply has the same. Whoever sends one without is told so and hung up on.
     ///
     /// Field 1: `id`
     pub id: u32,
@@ -5698,7 +5698,9 @@ pub mod event {
 pub struct Words {
     /// Field 1: `text`
     pub text: ::buffa::alloc::string::String,
-    /// What the text names, if it is something you can see.
+    /// What the text names, if it is something you can see. Not something of which you see only the back: a
+    /// line that names it would say which card it is. In a line that comes with a whole state it is set only
+    /// for players, and for what has been in sight of your seat, while somebody followed from it, ever since.
     ///
     /// Field 2: `object`
     pub object: u32,
@@ -5834,8 +5836,9 @@ pub const __WORDS_TEXT_ANY: ::buffa::type_registry::TextAnyEntry =
 /// by not being there says so. Then take over `turn` and `piles` if they are set.
 ///
 /// Players and objects share their numbers, so a target needs only one. A number means the same thing
-/// for as long as you can see it, from one zone to another. When something is hidden again, as in a
-/// library, its number is not used any more, so that nobody can follow a card through a shuffle.
+/// for as long as you can see it, from one zone to another. Once an update has shown you that something is
+/// hidden again, its number is not used any more. Nor is that of a card that was shuffled, in a library or a
+/// face-down pile, even if you can see it again by the next update: nobody can follow a card through a shuffle.
 #[derive(Clone, PartialEq, Default)]
 pub struct State {
     /// Field 1: `whole`
@@ -7151,7 +7154,8 @@ pub struct Object {
     ///
     /// Field 5: `controller`
     pub controller: ::core::option::Option<u32>,
-    /// Higher the later it came to its zone. The top of the stack or a graveyard has the highest.
+    /// Higher the later it came to its zone, or was shuffled into its place there. The top of the stack or a
+    /// graveyard has the highest.
     ///
     /// Field 6: `order`
     pub order: ::core::option::Option<u32>,
@@ -7171,6 +7175,8 @@ pub struct Object {
     pub phased_out: ::core::option::Option<bool>,
     /// Field 13: `copy`
     pub copy: ::core::option::Option<bool>,
+    /// Not said of something of which you see only the back.
+    ///
     /// Field 14: `commander`
     pub commander: ::core::option::Option<bool>,
     /// As they are now, for a creature. A planeswalker's loyalty is a counter.
@@ -7193,11 +7199,12 @@ pub struct Object {
     pub attacking: ::core::option::Option<u32>,
     /// Field 21: `blocking`
     pub blocking: ::buffa::MessageField<Ids, ::buffa::Inline<Ids>>,
-    /// Of a spell or an ability.
+    /// Of a spell or an ability. Without what has been in another zone since, which makes it something else.
     ///
     /// Field 22: `targets`
     pub targets: ::buffa::MessageField<Ids, ::buffa::Inline<Ids>>,
-    /// What an ability is from.
+    /// What an ability is from. 0 if that has moved since and does not lie open where it went, or if it has
+    /// moved more than once, except for a commander in the command zone.
     ///
     /// Field 23: `source`
     pub source: ::core::option::Option<u32>,
@@ -10766,8 +10773,9 @@ pub struct Answer {
     pub always: ::buffa::EnumValue<Always>,
     /// How often to go round a loop, with this time: up to 1000. You go round it once by hand, and when it
     /// comes to its beginning again, say this. The rest is played without asking you, until it is done, a
-    /// question comes that none of those answers fits, or somebody does something about it. If you are asked
-    /// about a loop of somebody else, how many rounds to let go by.
+    /// question comes that none of those answers fits, somebody does something about it, or it has taken 60
+    /// seconds, after which you can say it again. If you are asked about a loop of somebody else, how many
+    /// rounds to let go by.
     ///
     /// Field 6: `times`
     pub times: u32,

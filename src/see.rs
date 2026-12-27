@@ -314,8 +314,9 @@ impl<'a> Reader<'a> {
         Ok(self.words(&l)?.concat())
     }
 
-    /// How a card, a permanent or a spell reads now, and what XMage adds about it.
-    fn look(&mut self, c: &V) -> R<(Card, Vec<String>)> {
+    /// How a card, a permanent or a spell reads now, and what XMage adds about it. For one that lies face
+    /// down that is not what it notes on commanders, which would say that this is one.
+    fn look(&mut self, c: &V, hidden: bool) -> R<(Card, Vec<String>)> {
         let (permanent, token) = (self.vm.is_a(c, self.c.permanent)?, self.vm.is_a(c, self.c.token)?);
         let types = self.now(c, "getCardType")?;
         let (supertypes, subtypes) = (self.now(c, "getSuperType")?, self.now(c, "getSubtype")?);
@@ -364,22 +365,26 @@ impl<'a> Reader<'a> {
         let mut noted = vec![];
         if permanent {
             let info = self.vm.field_str(c, "info")?;
-            noted.extend(self.map(&info)?.into_iter().map(|x| x.1));
+            noted.extend(self.map(&info)?);
         }
         let (state, id) = (self.state.clone(), self.get(c, "getId")?);
         let about = self.vm.call_str(&state, "getCardState", &[id])?;
         if !about.is_null() {
             let info = self.get(&about, "getInfo")?;
-            noted.extend(self.map(&info)?.into_iter().map(|x| x.1));
+            noted.extend(self.map(&info)?);
         }
-        let noted: Vec<String> = noted.iter().map(|x| self.vm.str(x)).collect::<R<_>>()?;
+        let noted: Vec<(String, String)> = noted.iter().map(|x| Ok((self.vm.str(&x.0)?, self.vm.str(&x.1)?))).collect::<R<_>>()?;
         let option = self.vm.is_a(c, self.c.option)?;
         let rules = self.now(c, if option { "getSharedRules" } else { "getRules" })?;
         let mut hints = false;
         for r in self.list(&rules)? {
             let r = self.vm.str(&r)?;
             hints |= r.contains("<hintstart/>");
-            let to = if hints || noted.contains(&r) { &mut notes } else { &mut card.rules };
+            let note = noted.iter().find(|n| n.1 == r);
+            if hidden && note.is_some_and(|n| n.0.starts_with("Commander")) {
+                continue;
+            }
+            let to = if hints || note.is_some() { &mut notes } else { &mut card.rules };
             let r = plain(&r);
             if !r.is_empty() {
                 to.push(r);
@@ -389,12 +394,12 @@ impl<'a> Reader<'a> {
     }
     /// The same for a card with two sides, two halves or an adventure, with the other part in it.
     fn whole(&mut self, c: &V) -> R<(Card, Vec<String>)> {
-        let (mut card, notes) = self.look(c)?;
+        let (mut card, notes) = self.look(c, false)?;
         if self.vm.is_a(c, self.c.split)? {
             let (left, right) = (self.get(c, "getLeftHalfCard")?, self.get(c, "getRightHalfCard")?);
             // XMage has the costs of both in one, and the rules of the right half after the left's.
             card.cost = self.symbols(&left)?;
-            let right = self.look(&right)?.0;
+            let right = self.look(&right, false)?.0;
             for r in right.rules.iter().rev() {
                 if let Some(i) = card.rules.iter().rposition(|x| x == r) {
                     card.rules.remove(i);
@@ -419,7 +424,7 @@ impl<'a> Reader<'a> {
             V::Null
         };
         if self.vm.is_a(&other, self.c.card)? {
-            let mut o = self.look(&other)?.0;
+            let mut o = self.look(&other, false)?.0;
             o.back = self.vm.is_a(c, self.c.double)?;
             card.other = o.into();
         }
@@ -519,7 +524,7 @@ impl<'a> Reader<'a> {
         let id = self.main(own)?;
         let (owner, controller) = (self.id(p, "getOwnerId")?, self.id(p, "getControllerId")?);
         let hidden = self.now(p, "isFaceDown")?.truthy();
-        let (mut card, notes) = if hidden { self.look(p)? } else { self.whole(p)? };
+        let (mut card, notes) = if hidden { self.look(p, true)? } else { self.whole(p)? };
         if hidden {
             // XMage has a picture for these, which is not a printing.
             (card.name, card.set, card.number, card.image) = Default::default();
@@ -574,7 +579,7 @@ impl<'a> Reader<'a> {
             let as_cast = self.now(&ability, "getCharacteristics")?;
             let as_cast = if as_cast.is_null() { x.clone() } else { as_cast };
             let hidden = self.now(x, "isFaceDown")?.truthy();
-            let (mut card, notes) = self.look(&as_cast)?;
+            let (mut card, notes) = self.look(&as_cast, hidden)?;
             let (mut known, mut below) = (0, 0);
             if hidden {
                 (card.name, card.set, card.number, card.image) = Default::default();
@@ -594,8 +599,10 @@ impl<'a> Reader<'a> {
             (ability, known, below)
         } else {
             let ability = self.get(x, "getStackAbility")?;
-            let main = self.main(source)?;
-            o.source = Some(main);
+            o.source = Some(match host::call_static(self.vm, "convoke.Look", "source", &[ability.clone(), g.clone()])? {
+                V::Id(id) => self.main(id)?,
+                _ => 0,
+            });
             let from = self.vm.call_str(&g, "getObject", &[V::Id(source)])?;
             let mut card = Card::default();
             let mut name = String::new();
@@ -960,11 +967,9 @@ impl<'a> Reader<'a> {
         for x in if to & self.need != 0 { extra } else { &[] } {
             self.pile(x.title.clone(), &x.cards, to, true)?;
         }
-        // Wherever they are, except for one in exile that nobody may know.
+        // Wherever they are.
         for o in self.out.objects.iter_mut().map(|s| &mut s.object).filter(|o| commanders.contains(&o.id)) {
-            if o.face_down != Some(true) || o.zone != Some(Zone::ZONE_EXILE.into()) {
-                o.commander = Some(true);
-            }
+            o.commander = Some(true);
         }
         self.combat()?;
         self.stickers()?;

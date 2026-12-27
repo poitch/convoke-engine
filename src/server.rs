@@ -327,10 +327,6 @@ impl live::Scribe for Scribe {
             d.note(user, m, at, s.mark.map(|m| (s.made, m)));
         }
         s.making = true;
-        drop((s, diary));
-        if let Ok(m) = Move::read(m) {
-            trip(&m);
-        }
         *lock(&self.from) = Instant::now();
     }
     fn after(&self, mark: u32, over: bool, late: bool) {
@@ -740,7 +736,6 @@ impl Server {
                 lock(&t.desk).at_lap(x.lap.as_ref());
             }
             lock(&t.stand).making = true;
-            trip(&x.m);
             l.recalls(x.pace(i, ended));
             x.m.make(&mut l, &x.user);
             let late = l.was_late() && !x.late;
@@ -1390,7 +1385,6 @@ impl Server {
             let from = Instant::now();
             // The log says when this was asked for, which is also what the diary says.
             l.at(Some(at));
-            trip(&m);
             m.make(l, &user);
             l.at(None);
             it.made(l.mark(), l.over, l.was_late());
@@ -1469,19 +1463,6 @@ impl Server {
     }
 }
 
-/// With TRIP=1 there are two answers that bring down the thread, or all of the server, as an error
-/// in the engine might. For the crash test.
-fn trip(m: &Move) {
-    if let Move::Answer(crate::vm::run::Answer::Text(Some(x))) = m {
-        if x.starts_with("trip ") && std::env::var_os("TRIP").is_some() {
-            match x.as_str() {
-                "trip thread" => panic!("tripped"),
-                _ => std::process::abort(),
-            }
-        }
-    }
-}
-
 /// Where a server keeps the diaries of its games. Nobody else can read them, and no other server
 /// can use them for as long as this one runs.
 struct Diaries {
@@ -1536,6 +1517,7 @@ fn view_in(line: &str) -> Option<Arc<str>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto;
 
     #[test]
     fn what_was_shown_is_kept_through_a_sleep() {
@@ -1573,6 +1555,30 @@ mod tests {
         let (load, waited, _) = w.lately();
         assert!((0.3..=0.5).contains(&load) && waited >= 250.0 && w.queued.load(Ordering::Relaxed) == 0, "{load} {waited}");
         assert!(memory().is_none_or(|m| m > 1 << 20));
+    }
+
+    #[test]
+    fn whoever_follows_a_game_that_was_given_up_hears_of_it() {
+        let s = Server::new(Program::new(&[]), Config { threads: 1, ..Default::default() }).unwrap();
+        let on = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (at, it) = (on.local_addr().unwrap().to_string(), s.clone());
+        std::thread::spawn(move || it.listen(on));
+        let keys = Keys { open: false, seats: vec!["ann's".into(), "bob's".into()], watch: "watch".into(), token: String::new() };
+        let place = Place { table: ids::new(""), game: ids::new(""), chat: String::new(), owner: String::new(), watchable: false, keys: Some(keys) };
+        let id = place.game.clone();
+        let t = Arc::new(Table::new(place, Rules::commander(2), 2, 0, String::new()));
+        lock(&t.desk).begin(&[1, 2], &["ann".into(), "bob".into()], 0);
+        lock(&s.games).insert(id.clone(), t.clone());
+        // Something is still being done at the table, and there is no game at it any more.
+        let (go, wait) = channel::<()>();
+        s.at(&t, move |_| wait.recv().unwrap());
+        lock(&t.desk).gone("broken");
+        assert!(s.at_work(&t));
+        let mut c = crate::caller::Caller::with(&at, "").unwrap();
+        c.ask(proto::Follow { r#as: 1, game: id, key: "ann's".into(), ..Default::default() }).unwrap();
+        go.send(()).unwrap();
+        let Some(proto::packet::What::Update(u)) = c.packet(Instant::now() + Duration::from_secs(10)).unwrap() else { panic!("nothing is said") };
+        assert_eq!((u.game, u.over.text.as_str()), (1, "broken"));
     }
 
     #[test]

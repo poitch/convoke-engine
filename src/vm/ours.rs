@@ -98,6 +98,17 @@ pub const PATCHES: &[Patch] = &[
     patch("mage.players.PlayerImpl", 1, "lookMessage = \"Look at \" +", "lookMessage = \"Look at \" +"),
     // A hand that is revealed does not tell when its cards were drawn.
     patch("mage.players.PlayerImpl", 1, "int last = cards.size();", "cards = convoke.rules.Shown.byName(cards, game); int last = cards.size();"),
+    // What was shuffled is called something else from then on. (The cards that Jalum Grifter hides stay on
+    // the battlefield with XMage, for everyone to see.)
+    patch("mage.players.PlayerImpl", 1, "this.library.shuffle();", "this.library.shuffle(); convoke.Fixes.shuffled(library.getCardList(), game);"),
+    patch("mage.cards.g.GhastlyConscription", 1, "Collections.shuffle(cardsToManifest);", "Collections.shuffle(cardsToManifest); convoke.Fixes.shuffled(cardsToManifest, game);"),
+    patch("mage.cards.j.JeskaiInfiltrator", 1, "Collections.shuffle(cardsToManifest);", "Collections.shuffle(cardsToManifest); convoke.Fixes.shuffled(cardsToManifest, game);"),
+    patch("mage.cards.e.ExposeTheCulprit", 1, "Collections.shuffle(cardsToCloak);", "Collections.shuffle(cardsToCloak); convoke.Fixes.shuffled(cardsToCloak, game);"),
+    // It would say the names of those from the library, too.
+    patch("mage.cards.b.BecomeAnonymous", 1, "cards.add(permanent);", "cards.getCards(game).forEach(card -> card.setFaceDown(true, game)); cards.add(permanent);"),
+    patch("mage.cards.b.BecomeAnonymous", 1, "Set<Card> cardSet = cards.getCards(game);", "Set<Card> cardSet = convoke.Fixes.shuffle(cards.getCards(game), game);"),
+    // It may have left before it is paid for.
+    patch("mage.cards.v.VaporousDjinn", 1, "if (controller != null) {", "if (controller != null && permanent != null) {"),
     patch("mage.view.PlayerView", 3, SEEN, SHARED),
     patch("mage.view.CardsView", 1, SEEN, SHARED),
     patch("mage.view.ExileView", 1, SEEN, SHARED),
@@ -249,6 +260,16 @@ pub const NATIVES: &[(&str, &str, Native)] = &[
         Ok(out)
     }),
     ("convoke.Fixes", "alike", |vm, _, a| Ok(V::Bool(alike(vm, &a[0], &a[1], 5)))),
+    ("convoke.Fixes", "tell", |vm, _, a| {
+        let mut all = super::jdk::items(vm, &a[0])?;
+        for x in &mut all {
+            if !matches!(x, V::Id(_)) {
+                *x = vm.call_str(x, "getId", &[])?;
+            }
+        }
+        vm.emit(intern("shuffled"), all)?;
+        Ok(V::Null)
+    }),
     ("convoke.rules.Words", "swap", super::words::swap),
     ("convoke.rules.Words", "shared", super::words::shared),
     ("convoke.rules.Words", "restore", super::words::restore),

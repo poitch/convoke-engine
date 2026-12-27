@@ -3,7 +3,7 @@
 use crate::caller::{table, Caller, Crowd, View};
 use crate::crash::{address, Server};
 use crate::desk::framed;
-use crate::door::MAGIC;
+use crate::door::{self, MAGIC};
 use crate::game::Seat;
 use crate::proto::{self, ask::Kind, choice::Act, packet, reply, request::What, Always, Ask, Code, Pick, Step, Until, Zone};
 use crate::vm::value::Heap;
@@ -29,21 +29,30 @@ fn code(c: &mut Caller, what: impl Into<What>) -> Res<Code> {
 }
 const FINE: Code = Code::CODE_UNSPECIFIED;
 
-/// Sends this to somebody new and says whether they hang up, and what they say before that.
-fn noise(at: &str, bytes: &[u8]) -> (bool, Vec<u8>) {
-    let Ok(mut s) = dial(at) else { return (false, vec![]) };
+/// Sends this to somebody new. Gives how long it takes them to hang up, if they do, and what they
+/// answer before that.
+fn noise(at: &str, bytes: &[u8]) -> (Option<Duration>, Vec<proto::Reply>) {
+    let Ok(mut s) = dial(at) else { return (None, vec![]) };
+    let start = Instant::now();
     let _ = s.write_all(bytes);
     let _ = s.set_read_timeout(Some(Duration::from_secs(13)));
     let mut all = vec![];
     let mut b = [0; 4096];
-    loop {
+    let closed = loop {
         match s.read(&mut b) {
-            Ok(0) => return (true, all),
+            Ok(0) => break true,
             Ok(n) => all.extend(&b[..n]),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return (false, all),
-            Err(_) => return (true, all),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break false,
+            Err(_) => break true,
+        }
+    };
+    let (mut said, mut rest) = (vec![], &all[..]);
+    while let Ok(Some(b)) = door::read(&mut rest, all.len()) {
+        if let Ok(proto::Packet { what: Some(packet::What::Reply(r)), .. }) = proto::Packet::decode_from_slice(&b) {
+            said.push(*r);
         }
     }
+    (closed.then(|| start.elapsed()), said)
 }
 
 fn request(what: impl Into<What>) -> Vec<u8> {
@@ -103,8 +112,10 @@ fn keyless(mut engine: Server, key: &str) -> Res<bool> {
 
 fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
     // Those who do not get in.
-    let hello = |key: &str| request(proto::Hello { version: 1, key: key.into(), ..Default::default() });
+    let first = |key: &str| proto::Hello { version: 1, key: key.into(), ..Default::default() };
+    let hello = |key: &str| request(first(key));
     let new = |b: &[u8]| [&MAGIC[..], b].concat();
+    let nameless = |what: What| framed(&proto::Request { what: Some(what), ..Default::default() }.encode_to_vec());
     let tries: Vec<(&str, Vec<u8>)> = vec![
         ("a wrong key", new(&framed(&hello("nonsense")))),
         ("a key that is nearly right", new(&framed(&hello(&key[..key.len() - 1])))),
@@ -112,7 +123,8 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
         ("no version", new(&framed(&request(proto::Hello { key: key.into(), ..Default::default() })))),
         ("noise", new(&framed(&[0xFF; 90]))),
         ("a message that is said to be 4 GB long", new(&[0xFF; 4])),
-        ("a long message before the hello", new(&framed(&vec![0; 5000]))),
+        ("a very long hello", new(&framed(&request(proto::Hello { client: "x".repeat(5000), ..first(key) })))),
+        ("a hello without an id", new(&nameless(first(key).into()))),
         ("something that only begins like this protocol", b"CVK1 and more".to_vec()),
         ("half a hello", new(&framed(&hello(key))[..9])),
     ];
@@ -121,9 +133,15 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
         all.into_iter().map(|(n, t)| (n, t.join().unwrap())).collect()
     });
     for (what, (closed, said)) in shut {
-        let welcome = said.get(4..).and_then(|b| proto::Packet::decode_from_slice(b).ok()).is_some_and(|p| matches!(p.what, Some(packet::What::Reply(r)) if !r.error.is_set()));
-        check(closed && !welcome, &format!("{what} is shown the door"));
+        check(closed.is_some() && said.iter().all(|r| r.error.is_set()), &format!("{what} is shown the door"));
+        if what.contains("4 GB") {
+            // Nobody waits for the rest of it, which is given up after ten seconds.
+            check(closed.is_some_and(|t| t < Duration::from_secs(5)), "and that at once");
+        }
     }
+    let (closed, said) = noise(at, &[new(&framed(&hello(key))), nameless(proto::GetStatus::default().into()).to_vec()].concat());
+    let codes: Vec<_> = said.iter().map(|r| r.error.code.as_known().unwrap_or_default()).collect();
+    check(closed.is_some() && codes == [FINE, Code::CODE_BAD_REQUEST], "nobody asks for anything without an id");
 
     // A host.
     let mut host = Caller::with(at, key)?;
@@ -307,6 +325,7 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
     deadly(&mut host, check)?;
     gifts(&mut host, check)?;
     looks(&mut host, check)?;
+    shuffles(&mut host, check)?;
     alone(at, key, &mut host, seats, seed, check)?;
 
     // The computer at a seat.
@@ -435,14 +454,19 @@ struct Duel<'a> {
     until: Instant,
 }
 const BOA: &str = "River Boa";
+/// The commander of both, where it does not matter.
+const DOG: &str = "Isamaru, Hound of Konda";
 const LANDS: &[&str] = &["Forest", "Swamp", "Mana Confluence"];
 impl<'a> Duel<'a> {
     fn begin(host: &'a mut Caller, name: &str, cards: &[(u32, &str)]) -> Res<Duel<'a>> {
         Duel::of(host, name, cards, &["One", "Two"])
     }
     fn of(host: &'a mut Caller, name: &str, cards: &[(u32, &str)], who: &[&str]) -> Res<Duel<'a>> {
+        Duel::led(host, name, DOG, cards, who)
+    }
+    fn led(host: &'a mut Caller, name: &str, by: &str, cards: &[(u32, &str)], who: &[&str]) -> Res<Duel<'a>> {
         let line = |count: u32, name: &str| proto::Line { count, name: name.into(), ..Default::default() };
-        let deck = proto::Deck { commanders: vec![line(1, "Isamaru, Hound of Konda")], cards: cards.iter().map(|c| line(c.0, c.1)).collect(), ..Default::default() };
+        let deck = proto::Deck { commanders: vec![line(1, by)], cards: cards.iter().map(|c| line(c.0, c.1)).collect(), ..Default::default() };
         let seat = |name: &str| proto::Seat { name: name.into(), deck: deck.clone().into(), ..Default::default() };
         let start = proto::Start { name: name.into(), seats: who.iter().map(|n| seat(n)).collect(), deck_type: "Variant Magic - Freeform Unlimited Commander".into(), ..Default::default() };
         let Some(reply::What::Started(game)) = host.ask(start)? else { return Err(format!("no game for {name}")) };
@@ -454,23 +478,42 @@ impl<'a> Duel<'a> {
     /// The next question that is open.
     fn next(&mut self) -> Res<(u32, Ask)> {
         while Instant::now() < self.until {
-            while let Some(u) = self.host.updates.pop_front() {
-                self.updates += 1;
-                self.notices.extend(u.events.iter().filter(|e| e.kind == proto::event::Kind::KIND_NOTICE).map(|e| (u.game, crate::caller::said(e))));
-                self.passing[u.game as usize].extend(u.passing.as_ref().map(|p| p.as_known().unwrap_or_default()));
-                self.views.entry(u.game).or_default().take(&u);
-            }
+            self.look();
             if let Some((n, a)) = self.views.iter().find_map(|(n, v)| Some((*n, v.ask.clone().filter(|a| a.q != self.done[*n as usize])?))) {
                 let t = &self.views[&n].state.turn;
                 let now = (n, a.kind.as_known().unwrap_or_default(), t.step.as_known().unwrap_or_default(), t.number, self.stack(n) == 0);
                 self.seen.push(now);
                 return Ok((n, a));
             }
-            if let Some(packet::What::Update(u)) = self.host.packet(Instant::now() + Duration::from_millis(50))? {
-                self.host.updates.push_back(*u);
-            }
+            self.hear()?;
         }
         Err(format!("nothing more is asked: {:?}", self.seen))
+    }
+    /// Takes in what has come.
+    fn look(&mut self) {
+        while let Some(u) = self.host.updates.pop_front() {
+            self.updates += 1;
+            self.notices.extend(u.events.iter().filter(|e| e.kind == proto::event::Kind::KIND_NOTICE).map(|e| (u.game, crate::caller::said(e))));
+            self.passing[u.game as usize].extend(u.passing.as_ref().map(|p| p.as_known().unwrap_or_default()));
+            self.views.entry(u.game).or_default().take(&u);
+        }
+    }
+    fn hear(&mut self) -> Res<()> {
+        if let Some(packet::What::Update(u)) = self.host.packet(Instant::now() + Duration::from_millis(50))? {
+            self.host.updates.push_back(*u);
+        }
+        Ok(())
+    }
+    /// Until everyone has been told this, without any answer to a question. One hears of it before the other.
+    fn told(&mut self, is: impl Fn(&Duel) -> bool) -> Res<()> {
+        while !is(self) {
+            if Instant::now() > self.until {
+                return Err("not everyone is told".into());
+            }
+            self.hear()?;
+            self.look();
+        }
+        Ok(())
     }
     fn stack(&self, n: u32) -> usize {
         self.views[&n].state.objects.iter().filter(|o| o.zone.unwrap_or_default() == Zone::ZONE_STACK).count()
@@ -524,9 +567,14 @@ impl<'a> Duel<'a> {
     }
     fn main_with(&mut self, who: u32, act: Act, name: &str, more: usize) -> Res<Ask> {
         self.wait(|d, n, a| {
-            let main = n == who && a.kind == Kind::KIND_PRIORITY && d.views[&n].state.turn.step == Step::STEP_MAIN_1 && d.stack(n) == 0;
-            main && d.is_own(n) && d.find(n, a, Act::ACT_PLAY_LAND, "").is_empty() && !d.find(n, a, act, name).is_empty() && d.lands(n) >= more
+            d.is_main(who, n, a) && !d.find(n, a, act, name).is_empty() && d.lands(n) >= more
         }).map(|x| x.1)
+    }
+    /// Whether this is asked of a player in their own main phase, with nothing on the stack and no land
+    /// left to play.
+    fn is_main(&self, who: u32, n: u32, a: &Ask) -> bool {
+        let main = n == who && a.kind == Kind::KIND_PRIORITY && self.views[&n].state.turn.step == Step::STEP_MAIN_1 && self.stack(n) == 0;
+        main && self.is_own(n) && self.find(n, a, Act::ACT_PLAY_LAND, "").is_empty()
     }
     fn is_own(&self, n: u32) -> bool {
         let s = &self.views[&n].state;
@@ -537,6 +585,12 @@ impl<'a> Duel<'a> {
         let v = &self.views[&n];
         let me = v.state.players[n as usize - 1].id;
         v.state.objects.iter().filter(|o| o.zone.unwrap_or_default() == Zone::ZONE_BATTLEFIELD && o.controller == Some(me) && o.tapped != Some(true) && LANDS.contains(&v.name(o.id).as_str())).count()
+    }
+    /// How many cards of this name they have in hand.
+    fn held(&self, n: u32, name: &str) -> usize {
+        let v = &self.views[&n];
+        let me = Some(v.state.players[n as usize - 1].id);
+        v.state.objects.iter().filter(|o| o.zone.unwrap_or_default() == Zone::ZONE_HAND && o.owner == me && v.name(o.id) == name).count()
     }
     fn wish(&mut self, n: u32, mine: Option<&[Step]>, theirs: Option<&[Step]>, ask_all: bool) -> Res<()> {
         let stops = |s: &[Step]| proto::Stops { steps: s.iter().map(|s| (*s).into()).collect(), ..Default::default() }.into();
@@ -819,10 +873,208 @@ fn gifts(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
     Ok(())
 }
 
+/// What was shuffled cannot be told by its number: which cards of a new hand were in the one before it, as
+/// about half of them were, and which card of a graveyard it is that lies face down.
+fn shuffles(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
+    let (once, never) = (Until::UNTIL_UNSPECIFIED, Always::ALWAYS_UNSPECIFIED);
+    let mut d = Duel::begin(host, "mulligans", &[(14, "Forest")])?;
+    let mut hands: Vec<Vec<u32>> = vec![];
+    while hands.len() < 3 {
+        let (_, a) = d.wait(|_, n, a| n == 1 && a.text.contains("ulligan"))?;
+        let s = &d.views[&1].state;
+        hands.push(s.objects.iter().filter(|o| o.zone.unwrap_or_default() == Zone::ZONE_HAND && o.owner == Some(s.players[0].id)).map(|o| o.id).collect());
+        let again = d.find(1, &a, Act::ACT_YES, "");
+        d.say(1, &a, &again, once, never)?;
+    }
+    let known = hands.windows(2).flat_map(|h| h[1].iter().filter(|id| h[0].contains(id))).count();
+    check(known == 0 && hands.iter().all(|h| h.len() > 4), &format!("a card that was shuffled away cannot be told in the next hand: {hands:?}"));
+    code(d.host, proto::Stop { game: d.game.clone(), ..Default::default() })?;
+
+    let (mill, raise) = ("Stitcher's Supplier", "Ghastly Conscription");
+    let mut d = Duel::begin(host, "piles", &[(35, "Swamp"), (50, mill), (14, raise)])?;
+    for lands in [1, 2] {
+        let a = d.main_with(1, Act::ACT_CAST, mill, lands)?;
+        let cast = d.find(1, &a, Act::ACT_CAST, mill);
+        d.say(1, &a, &cast[..1], once, never)?;
+    }
+    let a = d.main_with(1, Act::ACT_CAST, raise, 7)?;
+    let all = |d: &Duel, n: u32, zone: Zone, back: bool| {
+        let s = &d.views[&n].state;
+        let of = s.objects.iter().filter(|o| o.zone.unwrap_or_default() == zone && o.owner == Some(s.players[0].id) && o.face_down.unwrap_or(false) == back);
+        of.map(|o| o.id).collect::<Vec<_>>()
+    };
+    let before = [1, 2].map(|n| all(&d, n, Zone::ZONE_GRAVEYARD, false));
+    let cast = d.find(1, &a, Act::ACT_CAST, raise);
+    d.say(1, &a, &cast[..1], once, never)?;
+    let (_, a) = d.wait(|d, n, a| n == 1 && a.kind != Kind::KIND_PAY && a.choices.iter().any(|c| d.views[&n].name(c.object) == "One"))?;
+    let one = a.choices.iter().find(|c| d.views[&1].name(c.object) == "One").unwrap().id;
+    d.say(1, &a, &[one], once, never)?;
+    let lie = |d: &Duel| [1, 2].map(|n| all(d, n, Zone::ZONE_BATTLEFIELD, true));
+    d.wait(|d, _, _| lie(d).iter().all(|l| !l.is_empty()))?;
+    let after = lie(&d);
+    let known = after.iter().zip(&before).flat_map(|(a, b)| a.iter().filter(|id| b.contains(id))).count();
+    check(known == 0 && before.iter().all(|b| !b.is_empty()), &format!("nor can one of the graveyard that lies face down now: {before:?}, {after:?}"));
+    code(d.host, proto::Stop { game: d.game.clone(), ..Default::default() })?;
+
+    hides(host, check, DOG)?;
+    hides(host, check, "Elvish Visionary")?;
+    leaves(host, check, "Swords to Plowshares", Zone::ZONE_COMMAND)?;
+    leaves(host, check, "Cloudshift", Zone::ZONE_BATTLEFIELD)?;
+    returns(host, check)
+}
+
+/// A creature goes back to a hand, which triggers something, and is discarded before that has resolved.
+/// Nobody else can know that it was the same card.
+fn returns(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
+    let (once, never) = (Until::UNTIL_UNSPECIFIED, Always::ALWAYS_UNSPECIFIED);
+    let (who, back, away) = ("Featherbrained Filcher", "Unsummon", "Thrill of Possibility");
+    let mut d = Duel::begin(host, "returns", &[(51, "Mana Confluence"), (16, who), (16, back), (16, away)])?;
+    // Whether one of the two is shown the first player's in this zone.
+    let there = |d: &Duel, n: u32, zone: Zone| {
+        let v = &d.views[&n];
+        v.state.objects.iter().any(|o| o.zone.unwrap_or_default() == zone && o.owner == Some(v.state.players[0].id) && v.name(o.id) == who)
+    };
+    let a = d.wait(|d, n, a| d.is_main(1, n, a) && d.lands(1) >= 4 && [who, back, away].iter().all(|c| d.held(1, c) > 0))?.1;
+    let cast = d.find(1, &a, Act::ACT_CAST, who);
+    d.say(1, &a, &cast[..1], once, never)?;
+    d.wish(1, None, None, true)?;
+    let (_, a) = d.wait(|d, n, a| n == 1 && a.kind == Kind::KIND_PRIORITY && d.stack(1) == 0 && there(d, 1, Zone::ZONE_BATTLEFIELD))?;
+    // At the only creature there is.
+    let cast = d.find(1, &a, Act::ACT_CAST, back);
+    d.say(1, &a, &cast[..1], once, never)?;
+    // What the ability on the stack is from.
+    let from = |d: &Duel, n: u32| d.views[&n].state.objects.iter().find(|o| o.zone.unwrap_or_default() == Zone::ZONE_STACK && d.views[&n].name(o.id) == who).map(|o| o.source.unwrap_or(0));
+    let (_, a) = d.wait(|d, n, a| n == 1 && a.kind == Kind::KIND_PRIORITY && from(d, 1).is_some())?;
+    d.told(|d| from(d, 2).is_some())?;
+    let before = [1, 2].map(|n| from(&d, n).unwrap());
+    let cast = d.find(1, &a, Act::ACT_CAST, away);
+    d.say(1, &a, &cast[..1], once, never)?;
+    let same = |a: &Ask| a.choices.iter().find(|c| c.object == before[0]).map(|c| c.id);
+    let (_, a) = d.wait(|_, n, a| n == 1 && a.kind == Kind::KIND_CHOOSE && same(a).is_some())?;
+    d.say(1, &a, &[same(&a).unwrap()], once, never)?;
+    d.wait(|d, n, a| n == 1 && a.kind == Kind::KIND_PRIORITY && there(d, 1, Zone::ZONE_GRAVEYARD))?;
+    d.told(|d| d.stack(2) == 2 && there(d, 2, Zone::ZONE_GRAVEYARD))?;
+    let after = [1, 2].map(|n| from(&d, n));
+    check(before[0] != 0 && before[1] == 0 && after == [Some(0); 2], &format!("nor that a card that is discarded is the creature that went back to the hand: {before:?}, {after:?}"));
+    code(d.host, proto::Stop { game: d.game.clone(), ..Default::default() })?;
+    Ok(())
+}
+
+/// A creature leaves with its own ability on the stack. A commander that goes to the command zone lies open
+/// all the time, so the ability still says what it is from. If it has come back that is another one.
+fn leaves(host: &mut Caller, check: &mut dyn FnMut(bool, &str), spell: &str, to: Zone) -> Res<()> {
+    let (once, never) = (Until::UNTIL_UNSPECIFIED, Always::ALWAYS_UNSPECIFIED);
+    let who = "Rosie Cotton of South Lane";
+    let mut d = Duel::led(host, "leaves", who, &[(60, "Mana Confluence"), (39, spell)], &["One", "Two"])?;
+    let a = d.wait(|d, n, a| d.is_main(1, n, a) && !d.find(1, a, Act::ACT_CAST, who).is_empty() && d.lands(1) >= 4 && d.held(1, spell) > 0)?.1;
+    let cast = d.find(1, &a, Act::ACT_CAST, who);
+    d.say(1, &a, &cast[..1], once, never)?;
+    d.wish(1, None, None, true)?;
+    // The first player's things of this name in this zone, as one of the two is told.
+    let of = |d: &Duel, n: u32, zone: Zone, name: &str| {
+        let v = &d.views[&n];
+        let me = Some(v.state.players[0].id);
+        v.state.objects.iter().filter(|o| o.zone.unwrap_or_default() == zone && o.controller.or(o.owner) == me && v.name(o.id) == name).cloned().collect::<Vec<_>>()
+    };
+    let (_, a) = d.wait(|d, n, a| n == 1 && d.stack(1) == 1 && !of(d, 1, Zone::ZONE_BATTLEFIELD, who).is_empty() && !d.find(1, a, Act::ACT_CAST, spell).is_empty())?;
+    let cast = d.find(1, &a, Act::ACT_CAST, spell);
+    d.say(1, &a, &cast[..1], once, never)?;
+    let (_, a) = d.wait(|d, n, a| n == 1 && a.kind != Kind::KIND_PAY && !d.find(1, a, Act::ACT_UNSPECIFIED, who).is_empty())?;
+    let it = d.find(1, &a, Act::ACT_UNSPECIFIED, who);
+    d.say(1, &a, &it[..1], once, never)?;
+    // It has an ability when it comes back, too.
+    let back = to == Zone::ZONE_BATTLEFIELD;
+    let done = |d: &Duel, n: u32| of(d, n, to, who).len() == 1 && of(d, n, Zone::ZONE_STACK, spell).is_empty() && d.stack(n) == 1 + back as usize;
+    if !back {
+        let (_, a) = d.wait(|d, n, a| n == 1 && !d.find(1, a, Act::ACT_YES, "").is_empty())?;
+        let yes = d.find(1, &a, Act::ACT_YES, "");
+        d.say(1, &a, &yes, once, never)?;
+    }
+    d.wait(|d, n, _| n == 1 && done(d, 1))?;
+    d.told(|d| done(d, 2))?;
+    let from = [1, 2].map(|n| {
+        let mut all: Vec<_> = d.views[&n].state.objects.iter().filter(|o| o.zone.unwrap_or_default() == Zone::ZONE_STACK).map(|o| o.source.unwrap_or(0)).collect();
+        all.sort();
+        all
+    });
+    let right = [1, 2].map(|n| if back { vec![0] } else { vec![] }.into_iter().chain(of(&d, n, to, who).iter().map(|o| o.id)).collect::<Vec<_>>());
+    let what = if back { "of a creature that has come back is from nothing that is there, and the new one's from that" } else { "of a commander that has gone to the command zone is still from it" };
+    check(from == right, &format!("an ability {what}: {from:?}, {right:?}"));
+    code(d.host, proto::Stop { game: d.game.clone(), ..Default::default() })?;
+    Ok(())
+}
+
+/// A creature is hidden among two others while something on the stack is about it: a commander and what
+/// aims at it, or one with an ability of its own. Nothing may tell which of the three it is. (Whether they
+/// were in fact shuffled is more than one game can say.)
+fn hides(host: &mut Caller, check: &mut dyn FnMut(bool, &str), who: &str) -> Res<()> {
+    let (once, never, hide) = (Until::UNTIL_UNSPECIFIED, Always::ALWAYS_UNSPECIFIED, "Become Anonymous");
+    let mut d = Duel::begin(host, "hidden", &[(50, "Mana Confluence"), (15, "Elvish Visionary"), (34, hide)])?;
+    // With all that it takes in hand, and the lands for it.
+    let (lands, hides) = if who == DOG { (9, 2) } else { (6, 1) };
+    let a = d.wait(|d, n, a| d.is_main(1, n, a) && !d.find(1, a, Act::ACT_CAST, who).is_empty() && d.lands(1) >= lands && d.held(1, hide) >= hides)?.1;
+    let cast = d.find(1, &a, Act::ACT_CAST, who);
+    d.say(1, &a, &cast[..1], once, never)?;
+    // What the things on the stack are about, as each of the two is told.
+    let about = |d: &Duel| [1, 2].map(|n| {
+        let all = d.views[&n].state.objects.iter().filter(|o| o.zone.unwrap_or_default() == Zone::ZONE_STACK);
+        all.flat_map(|o| o.targets.all.iter().copied().chain(o.source)).filter(|id| *id != 0).collect::<Vec<_>>()
+    });
+    let aim = |d: &mut Duel, stack: usize| {
+        let (_, a) = d.wait(|d, n, a| {
+            let there = d.views[&1].state.objects.iter().any(|o| o.zone.unwrap_or_default() == Zone::ZONE_BATTLEFIELD && d.views[&1].name(o.id) == who);
+            n == 1 && a.kind == Kind::KIND_PRIORITY && there && d.stack(1) == stack && !d.find(1, a, Act::ACT_CAST, hide).is_empty()
+        })?;
+        let cast = d.find(1, &a, Act::ACT_CAST, hide);
+        d.say(1, &a, &cast[..1], once, never)?;
+        d.wait(|d, n, a| n == 1 && a.kind != Kind::KIND_PAY && a.choices.iter().any(|c| d.views[&n].name(c.object) == who)).map(|x| x.1)
+    };
+    if who == DOG {
+        let a = aim(&mut d, 0)?;
+        let it = d.find(1, &a, Act::ACT_UNSPECIFIED, who);
+        d.say(1, &a, &it[..1], once, never)?;
+    }
+    let a = aim(&mut d, 1)?;
+    // By when each came, and its number.
+    let there = |d: &Duel, back: bool| [1, 2].map(|n| {
+        let all = d.views[&n].state.objects.iter().filter(|o| o.zone.unwrap_or_default() == Zone::ZONE_BATTLEFIELD && o.face_down.unwrap_or(false) == back);
+        all.map(|o| (o.order.unwrap_or(0), o.id)).collect::<std::collections::BTreeSet<_>>()
+    });
+    let (before, stack) = (there(&d, false), about(&d));
+    // They want to be asked also when they can only pass, or the rest would resolve before anybody looks.
+    d.wish(1, None, None, true)?;
+    let named = [1, 2].map(|n| stack[n as usize - 1].iter().any(|id| d.views[&n].name(*id) == who));
+    let it = d.find(1, &a, Act::ACT_UNSPECIFIED, who);
+    d.say(1, &a, &it[..1], once, never)?;
+    d.wait(|d, n, _| n == 1 && there(d, true)[0].len() == 3)?;
+    d.told(|d| there(d, true)[1].len() == 3)?;
+    let after = there(&d, true);
+    let new = after.iter().zip(&before).all(|(a, b)| a.iter().all(|x| b.iter().all(|y| x.0 > y.0 && x.1 != y.1)));
+    check(new && before.iter().all(|b| !b.is_empty()), &format!("nor can {who} that lies face down among others now, by when it came: {before:?}, {after:?}"));
+    let left = [1, 2].map(|n| d.stack(n));
+    check(named == [true; 2] && about(&d) == [[0; 0]; 2] && left == [1; 2], &format!("nor by what is on the stack, {left:?} things: it was about {stack:?}, and now about {:?}", about(&d)));
+    // Apart from that, what is said of each. Whoever may look at them sees which it is.
+    let said = |n: u32| {
+        let all = d.views[&n].state.objects.iter().filter(|o| o.face_down == Some(true));
+        all.map(|o| proto::Object { id: 0, order: None, ..o.clone() }).collect::<Vec<_>>()
+    };
+    let (mine, theirs) = (said(1), said(2));
+    let odd = theirs.iter().find(|o| **o != theirs[0]).map(|o| (o, &theirs[0]));
+    check(odd.is_none(), &format!("nor by anything else that the others are told: {odd:?}"));
+    // The other two can be of the same name, but no commanders.
+    let is = |o: &&proto::Object| crate::state::card(&d.views[&1].state, o.card.unwrap_or(0)).is_some_and(|c| c.other.name == who);
+    let marked = mine.iter().filter(|o| o.commander == Some(true)).count();
+    check(mine.iter().any(|o| is(&o)) && marked == (who == DOG) as usize, "whoever may look at them sees which it is");
+    let said: Vec<&String> = d.views[&2].log.iter().filter(|l| l.contains("from library to the exile zone")).collect();
+    check(said.len() == 2 && said.iter().all(|l| l.contains("face down object")), &format!("and nobody is told what the others are: {said:?}"));
+    code(d.host, proto::Stop { game: d.game.clone(), ..Default::default() })?;
+    Ok(())
+}
+
 /// What a client is told apart from the names of things: which is somebody's commander, what the rest
 /// of a card is, and for whom a question is decided.
 fn looks(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
-    let (dog, fire, monk, agent, wilds, fears) = ("Isamaru, Hound of Konda", "Fire // Ice", "Budoka Gardener", "Opposition Agent", "Evolving Wilds", "Worst Fears");
+    let (dog, fire, monk, agent, wilds, fears) = (DOG, "Fire // Ice", "Budoka Gardener", "Opposition Agent", "Evolving Wilds", "Worst Fears");
     let (once, never) = (Until::UNTIL_UNSPECIFIED, Always::ALWAYS_UNSPECIFIED);
     let mut d = Duel::begin(host, "looks", &[(30, "Mana Confluence"), (9, "Forest"), (20, wilds), (14, agent), (13, fire), (13, monk)])?;
     let a = d.main_with(1, Act::ACT_CAST, dog, 1)?;

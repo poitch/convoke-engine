@@ -1,9 +1,13 @@
 package convoke;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import mage.ConditionalMana;
 import mage.Mana;
@@ -13,6 +17,7 @@ import mage.abilities.costs.mana.ManaCost;
 import mage.abilities.costs.mana.ManaSymbols;
 import mage.abilities.mana.ActivatedManaAbilityImpl;
 import mage.abilities.mana.AnyColorManaAbility;
+import mage.cards.Card;
 import mage.filter.common.FilterCreatureForCombatBlock;
 import mage.filter.predicate.permanent.ControllerIdPredicate;
 import mage.game.Game;
@@ -105,6 +110,27 @@ public class Fixes {
 
     /** Whether both are of one class and have the same in all their fields. Done in Rust, as is the next. */
     private static native boolean alike(Condition one, Condition other);
+
+    /**
+     * Says that these cards were shuffled, as a library is or a face-down pile. Whoever knew which is which
+     * does not any more, and what they are called by then must not say it.
+     */
+    public static void shuffled(Collection<?> cards, Game game) {
+        if (!game.isSimulation()) {
+            tell(cards);
+        }
+    }
+
+    /** The same cards as a pile that was shuffled, for a card with which XMage forgets to. */
+    public static Set<Card> shuffle(Set<Card> cards, Game game) {
+        List<Card> pile = new ArrayList<>(cards);
+        Collections.shuffle(pile);
+        shuffled(pile, game);
+        return new LinkedHashSet<>(pile);
+    }
+
+    /** Done in Rust: it becomes an event of the name `shuffled`. */
+    private static native void tell(Collection<?> cards);
 
     /** Whether all limits have to be met, for both of them. */
     private static native boolean sameScope(ConditionalMana one, ConditionalMana other);

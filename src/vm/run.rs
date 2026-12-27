@@ -141,6 +141,12 @@ pub struct Event {
     pub kind: Sym,
     pub args: Vec<V>,
 }
+impl Event {
+    /// Whether one of this kind asks a player something. The others only tell of something.
+    pub fn asks(kind: Sym) -> bool {
+        !matches!(kind.str(), "fireTableEvent" | "log" | "informPlayer" | "shuffled")
+    }
+}
 
 pub type Args = SmallVec<[V; 6]>;
 
@@ -421,7 +427,7 @@ impl Vm {
         self.events.push(Event { kind, args: args.clone() });
         // What is only being tried out, or was heard before the last answer, is not news.
         if self.inside && !self.trying && self.events.len() > self.delivered {
-            if !matches!(kind.str(), "fireTableEvent" | "log" | "informPlayer") {
+            if Event::asks(kind) {
                 self.asker = self.frames.iter().rev().find_map(|f| {
                     let name = f.code.name.strip_prefix("mage.player.human.HumanPlayer.")?;
                     let (base, n) = (f.base as usize, f.code.nparams);

@@ -54,6 +54,27 @@ impl Server {
         *self = Server::start(&self.at.clone(), &self.args.clone(), self.key.clone().as_deref())?;
         Ok(())
     }
+    /// Starts it again whenever it goes down, until `is_up` is content with it after at least one time.
+    /// Gives what that has, and how often it was started.
+    pub fn outlive<T>(&mut self, is_up: impl Fn(&mut Server) -> Res<T>) -> Res<(T, usize)> {
+        let (until, mut starts) = (Instant::now() + Duration::from_secs(60), 0);
+        loop {
+            let why = match is_up(self) {
+                Ok(x) if starts > 0 => return Ok((x, starts)),
+                // It may take a moment to go down.
+                Ok(_) => "it is still up".into(),
+                Err(e) => e,
+            };
+            if Instant::now() > until || starts > 5 {
+                return Err(format!("after {starts} starts: {why}"));
+            }
+            if self.child.try_wait().is_ok_and(|x| x.is_some()) {
+                self.again()?;
+                starts += 1;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     pub fn dial(&mut self) -> Res<Wire> {
         let until = Instant::now() + Duration::from_secs(20);
         loop {
@@ -69,6 +90,11 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+/// Whether a game that has ended like this was won by somebody or left by everybody, and not lost.
+pub fn is_played(end: &str) -> bool {
+    ![router::LOST, server::LOST].contains(&end) && !end.starts_with(BROKEN)
 }
 
 #[derive(Default)]
@@ -89,9 +115,8 @@ struct Game {
     trail: Vec<String>,
 }
 impl Game {
-    /// It has ended because somebody has won it, or everybody has left.
     fn is_played(&self) -> bool {
-        self.end.as_ref().is_some_and(|e| ![router::LOST, server::LOST].contains(&e.as_str()) && !e.starts_with(BROKEN))
+        self.end.as_deref().is_some_and(is_played)
     }
     fn note(&mut self, what: String) {
         if self.trail.len() > 400 {
@@ -238,35 +263,16 @@ fn trip(hub: &mut Hub, server: &mut Server, what: &str, i: usize) -> Res<String>
         }
     } else {
         // It goes down with the move, then with the diary, and twice more to be sure where.
-        let until = Instant::now() + Duration::from_secs(60);
-        loop {
-            let back = server.dial().and_then(|mut w| loop {
-                if w.ask(json!({"op": "status"}))?["returning"] == json!(0) {
-                    return Ok(w);
-                }
+        (hub.wire, starts) = server.outlive(|s| {
+            let (mut w, until) = (s.dial()?, Instant::now() + Duration::from_secs(60));
+            while w.ask(json!({"op": "status"}))?["returning"] != json!(0) {
                 if Instant::now() > until {
                     return Err("the games do not come back".into());
                 }
                 std::thread::sleep(Duration::from_millis(100));
-            });
-            let why = match back {
-                Ok(w) if starts > 0 => {
-                    hub.wire = w;
-                    break;
-                }
-                // The first dial may still have found the old one.
-                Ok(_) => "it is still up".into(),
-                Err(e) => e,
-            };
-            if Instant::now() > until || starts > 5 {
-                return Err(format!("after {starts} starts: {why}"));
             }
-            if server.child.try_wait().is_ok_and(|x| x.is_some()) {
-                server.again()?;
-                starts += 1;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+            Ok(w)
+        })?;
     }
     let after = hub.look()?;
     for (g, (a, b)) in before.iter().zip(&after).enumerate() {
@@ -474,10 +480,12 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
             faults.push(what);
         }
     };
-    let wire = router.dial()?;
+    let mut wire = router.dial()?;
     let refused = |at: &str| -> Res<bool> { Ok(Wire::with(at, Some("not the key"), true).is_err() && Wire::with(at, None, true)?.ask(json!({"op": "status"})).is_err()) };
     check(refused(&engines[0].at)?, "an engine with a key says nothing without it".into());
     check(refused(&router.at)?, "and neither does the router in front of it".into());
+    let names = ["<b>x</b>", "a_guest"].map(|u| wire.ask(json!({"op": "login", "user": u})).is_ok());
+    check(names == [false, true], "a name that no engine takes is refused by the router too".into());
 
     let mut hub = hub(wire, tables, seed)?;
     hub.play(play)?;
@@ -600,7 +608,7 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     check(!its.is_empty() && told == its.len(), format!("east comes back without its files, and {told} of {} games are said to be lost after {:.1?}", its.len(), start.elapsed()));
 
     // It never comes back.
-    let its = on(&hub, "west");
+    let (its, last) = (on(&hub, "west"), on(&hub, "attic_2"));
     engines[1].kill();
     let start = Instant::now();
     hub.play(Duration::from_millis(500))?;
@@ -614,11 +622,19 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     let told = its.iter().filter(|g| hub.games[**g].end.as_ref().is_some_and(|e| e.contains("lost"))).count();
     check(!its.is_empty() && told == its.len() && start.elapsed().as_secs() >= WAIT, format!("west stays away, and {told} of {} games are said to be lost after {:.1?}", its.len(), start.elapsed()));
 
-    let last = on(&hub, "attic_2");
+    // Its games may all be over by now, or end meanwhile, which the router hears of within a second.
     let before: usize = last.iter().map(|g| hub.games[*g].answers).sum();
-    hub.play(Duration::from_millis(1000))?;
+    let start = Instant::now();
+    let (s, left) = loop {
+        hub.play(Duration::from_millis(1000))?;
+        let s = hub.wire.ask(json!({"op": "status"}))?;
+        let left = on(&hub, "attic_2").len();
+        if s["games"] == json!(left) || start.elapsed() > Duration::from_secs(8) {
+            break (s, left);
+        }
+    };
     let after: usize = last.iter().map(|g| hub.games[*g].answers).sum();
-    let s = hub.wire.ask(json!({"op": "status"}))?;
-    check(after > before && s["up"] == json!(2) && s["games"] == json!(last.len()), format!("attic_2 never noticed: {} answers in its {} games, and the router counts {} games on {} engines", after - before, last.len(), s["games"], s["up"]));
+    let fine = last.iter().map(|g| &hub.games[*g]).all(|g| g.end.is_none() || g.is_played());
+    check(fine && (left == 0 || after > before) && s["up"] == json!(2) && s["games"] == json!(left), format!("attic_2 never noticed: {} answers in its {} games, and the router counts {} games on {} engines", after - before, last.len(), s["games"], s["up"]));
     Ok(faults)
 }

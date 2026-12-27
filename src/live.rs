@@ -354,6 +354,10 @@ fn cause(vm: &mut Vm, a: &[V]) -> String {
 fn show(vm: &mut Vm, game: &V, desk: &Mutex<Desk>, kind: Sym, a: &[V]) -> R<()> {
     let mut d = lock(desk);
     d.tick(vm, game)?;
+    if kind.str() == "shuffled" {
+        d.shuffled(&a.iter().filter_map(|x| if let V::Id(id) = x { Some(*id) } else { None }).collect());
+        return Ok(());
+    }
     let text = a.iter().find_map(|x| if let V::Str(t) = x { Some(t.clone()) } else { None });
     if let ("informPlayer", Some(V::Id(p)), Some(t)) = (kind.str(), a.first(), &text) {
         d.tell(Kind::KIND_NOTICE, t, Some(*p));
@@ -377,6 +381,12 @@ fn show(vm: &mut Vm, game: &V, desk: &Mutex<Desk>, kind: Sym, a: &[V]) -> R<()> 
     Ok(())
 }
 
+/// With TRIP=1 there are two answers that bring down the thread, or all of the server, as an error in the
+/// engine might, whatever the question. For the crash test.
+fn trips(answer: &str) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    answer.starts_with("trip ") && *ON.get_or_init(|| std::env::var_os("TRIP").is_some())
+}
 /// How a game ends that the engine cannot go on with.
 pub const BROKEN: &str = "Game stopped by an error";
 /// Why a game ends that nobody is left in to answer anything. The computers would go on for a long time.
@@ -723,6 +733,11 @@ impl Live {
         self.make(a);
     }
     fn make(&mut self, a: Answer) {
+        match &a {
+            Answer::Text(Some(t)) if trips(t) && t == "trip thread" => panic!("tripped"),
+            Answer::Text(Some(t)) if trips(t) => std::process::abort(),
+            _ => {}
+        }
         self.late = false;
         let late = self.pace == Some(Pace::Late);
         let s = self.timed(|g| if late { g.late(a) } else { g.answer(a) });
@@ -862,7 +877,7 @@ impl Live {
         if x.stream != 0 && x.stream != lock(&d).stream(seat) {
             return Err(late().into());
         }
-        let test = picks.first().filter(|p| p.text.starts_with("trip ") && std::env::var_os("TRIP").is_some());
+        let test = picks.first().filter(|p| trips(&p.text));
         let (first, goal) = match test {
             Some(p) => (Some(Do::Text(Some(p.text.clone()))), None),
             None => open.take(&sent, picks).map_err(|text| Refused { code: Code::CODE_BAD_ANSWER, text, words: open.words_like(picks) })?,
@@ -1260,14 +1275,16 @@ impl Live {
                 Status::Failed(e) => {
                     eprintln!("[engine] {}: {e}", self.name);
                     self.failures += 1;
+                    let why = e.lines().next().unwrap_or("");
+                    let told = format!("The rules engine could not carry that out: {why}");
                     if let Some(d) = &self.desk {
-                        lock(d).tell(Kind::KIND_ERROR, &format!("The rules engine could not carry that out: {}", e.lines().next().unwrap_or("")), None);
+                        lock(d).tell(Kind::KIND_ERROR, &told, None);
                     } else if !self.room.lock().unwrap().quiet {
-                        let told = quoted(&format!("The rules engine could not carry that out: {}", e.lines().next().unwrap_or("")));
+                        let told = quoted(&told);
                         self.everyone().iter().for_each(|w| (self.send)(&w.user, "GAME_ERROR", &told));
                     }
                     if self.failures >= TRIES {
-                        return self.finish(&format!("{BROKEN}: {}", e.lines().next().unwrap_or("")));
+                        return self.finish(&format!("{BROKEN}: {why}"));
                     }
                     s = self.timed(Game::retreat);
                     match &s {

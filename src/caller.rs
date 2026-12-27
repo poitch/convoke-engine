@@ -1,6 +1,7 @@
 //! The other end of the new protocol: a connection, bots that play whole games on it knowing only
 //! what they are sent, and somebody who looks on. The bots do not think. What they check is that
 //! every game can be played like this, and that what they have been sent adds up.
+use crate::crash::is_played;
 use crate::desk::framed;
 use crate::door::{read, MAGIC, VERSION};
 use crate::game::{self, Seat};
@@ -473,6 +474,16 @@ impl Crowd {
     pub fn is_over(&self) -> bool {
         self.tables.iter().all(|t| t.over.is_some())
     }
+    /// Whether every seat has been told that it follows its game.
+    pub fn is_following(&self) -> bool {
+        self.asked.is_empty() && self.away.is_empty()
+    }
+    /// Whether somebody at this table has answered something since they had given so many answers, or
+    /// the last of those has ended the game.
+    pub fn has_gone_on(&self, t: usize, before: usize) -> bool {
+        let t = &self.tables[t];
+        t.answers > before || !t.gone && t.over.as_deref().is_some_and(is_played)
+    }
     fn wrong(&mut self, what: String) {
         *self.report.errors.entry(what).or_default() += 1;
     }
@@ -514,7 +525,7 @@ impl Crowd {
                 Some(packet::What::Reply(r)) => self.reply(*r)?,
                 Some(packet::What::Update(u)) => self.update(*u)?,
                 // A move that takes long is waited for.
-                None if self.tables.iter().any(|t| t.answered.is_some() && t.over.is_none()) && Instant::now() < until => {}
+                None if Instant::now() < until && (!self.asked.is_empty() || self.tables.iter().any(|t| t.answered.is_some() && t.over.is_none())) => {}
                 None if self.away.is_empty() => {
                     self.open.extend(open);
                     return Ok(());

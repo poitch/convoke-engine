@@ -270,7 +270,7 @@ impl Game {
             Out::Fail(Exc::Late(e)) => Status::Late(e),
             Out::Fail(e) => Status::Failed(self.vm.describe(&e)),
             Out::Ask => {
-                let q = self.news.iter().rev().find(|e| !matches!(e.kind.str(), "fireTableEvent" | "log" | "informPlayer"));
+                let q = self.news.iter().rev().find(|e| Event::asks(e.kind));
                 let q = q.map(|e| {
                     let player = if let Some(V::Id(p)) = e.args.first() { *p } else { 0 };
                     let text = if let Some(V::Str(t)) = e.args.get(1) { t.to_string() } else { String::new() };

@@ -314,7 +314,7 @@ fn replay(args: &[String]) {
 fn overheard(packet: &[u8]) {
     let Ok(Packet { what: Some(What::Update(u)), .. }) = buffa::Message::decode_from_slice(&packet[4..]) else { return };
     for e in u.events.iter().filter(|e| e.kind == Kind::KIND_ERROR) {
-        println!("error: {}", e.words.iter().map(|w| w.text.as_str()).collect::<String>());
+        println!("error: {}", caller::said(e));
     }
     if u.over.is_set() {
         println!("over: {}", u.over.text);

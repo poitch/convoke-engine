@@ -97,8 +97,8 @@ computers as long as they had to think.
 
 The files hold the players' decks. One is deleted an hour after its game has ended, or when
 nobody has played it for 24 hours, not counting those the server was down. It goes at once when
-the game is stopped, its table is removed or everybody has left it. With `--keep` it is moved to
-`over` instead.
+the game is stopped or its table removed, and, by the bridge's protocol, when everybody has left it.
+With `--keep` it is moved to `over` instead.
 
 `convoke-engine notate <diary>` writes a game down for people: who played, cast and attacked
 what, turn by turn. [docs/notation.md](docs/notation.md) says how to read it. It has no decks
@@ -145,7 +145,8 @@ goes to the engine that is least busy, and stays there.
   the router knows.
 - **The key** keeps strangers out, but it and the games travel unencrypted. Engines
   belong on a private network or a VPN. The router asks its own clients for the same key, by
-  either protocol. Like an engine, it only listens on its own machine unless `BRIDGE_HOST`
+  either protocol. One that says none is let in as a player, by the new protocol, if the engines
+  have `ENGINE_PLAYERS=1`. Like an engine, it only listens on its own machine unless `BRIDGE_HOST`
   says otherwise.
 
 ## Commands

@@ -19,8 +19,6 @@ use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// An engine's plain "yes" to a request with no number, which are the router's own.
-const DONE: &[u8] = &[10, 0];
 /// So much is kept of what a client says to an engine while the connection is made.
 const WAITING: usize = 16 << 20;
 
@@ -38,8 +36,14 @@ struct Relay {
 #[derive(Default)]
 struct Line {
     is: Is,
-    /// The requests that it has not answered yet, and the token of one to start a game.
+    /// The client's requests that it has not answered yet, and the token of one to start a game.
     asked: Vec<(u32, String)>,
+}
+impl Line {
+    /// A number for a request of the router's own: none that the client waits for an answer to.
+    fn free(&self) -> u32 {
+        (1..=u32::MAX).rev().find(|n| self.asked.iter().all(|a| a.0 != *n)).unwrap_or(u32::MAX)
+    }
 }
 #[derive(Default)]
 enum Is {
@@ -232,7 +236,7 @@ impl Relay {
             Some(What::Stop(s)) => of(&s.game)?,
             Some(What::Start(s)) if host => match self.router.start(&s.token) {
                 Place::At(i) => i,
-                Place::Unknown => return no(Code::CODE_AWAY, "no engine answers"),
+                Place::Unknown => return no(Code::CODE_AWAY, "the engine it may have begun on has not been heard of yet, or none answers"),
                 Place::Nowhere(why) => return no(Code::CODE_FULL, why),
             },
             // The router keeps what a host calls its request, and nothing of anybody else's.
@@ -248,8 +252,9 @@ impl Relay {
     /// Has an engine send no more of a game. That it has done so is not passed on. One that there is no
     /// connection to sends nothing.
     fn unfollow(&self, i: usize, game: u32) {
-        let b = Request { what: Some(Unfollow { game, ..Default::default() }.into()), ..Default::default() };
-        let _ = lock(&self.lines[i]).send(&b.encode_to_vec());
+        let mut l = lock(&self.lines[i]);
+        let b = Request { id: l.free(), what: Some(Unfollow { game, ..Default::default() }.into()), ..Default::default() };
+        let _ = l.send(&b.encode_to_vec());
     }
     /// Hands on what that engine sent, if the client is to have it. What it follows stays as it is
     /// meanwhile: nothing of a game comes after the client has turned to another, and no engine is told
@@ -260,15 +265,15 @@ impl Relay {
             if all.by.get(&game).is_none_or(|b| b.1 != i) {
                 return;
             }
-        } else if b == DONE {
-            return;
         } else if let Ok(Packet { what: Some(packet::What::Reply(r)), .. }) = Packet::decode_from_slice(b) {
             let mut l = lock(&self.lines[i]);
-            let token = l.asked.iter().position(|a| a.0 == r.id).map(|n| l.asked.remove(n).1);
+            let asked = l.asked.iter().position(|a| a.0 == r.id).map(|n| l.asked.remove(n).1);
             drop(l);
-            if let Some(t) = token.filter(|_| r.error.is_set()) {
+            // What the client has not asked for, the router has.
+            let Some(token) = asked else { return };
+            if r.error.is_set() {
                 // Nothing has begun there, so that the next time it may be another.
-                self.router.forget(&t, true);
+                self.router.forget(&token, true);
             }
             if let Some((game, was)) = all.answered(i, r.id, !r.error.is_set()) {
                 self.unfollow(was, game);
@@ -359,7 +364,7 @@ impl Relay {
     fn dial(&self, i: usize) -> Result<(Welcome, BufReader<TcpStream>, TcpStream), Refused> {
         let mut s = dial(self.router.address(i)).map_err(away)?;
         let _ = (s.set_write_timeout(Some(Duration::from_secs(SILENT))), s.set_read_timeout(Some(Duration::from_secs(SILENT))));
-        let hello = Request { what: Some(self.hello.clone().into()), ..Default::default() };
+        let hello = Request { id: 1, what: Some(self.hello.clone().into()), ..Default::default() };
         s.write_all(MAGIC).and_then(|()| s.write_all(&framed(&hello.encode_to_vec()))).map_err(away)?;
         let mut from = BufReader::with_capacity(1 << 16, s.try_clone().map_err(away)?);
         let b = read(&mut from, 1 << 20).map_err(away)?.ok_or_else(|| away("it hung up"))?;
@@ -436,7 +441,7 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::Update;
+    use crate::proto::{Error, Reply, Update};
 
     #[test]
     fn an_update_says_what_game_it_is_of() {
@@ -444,17 +449,57 @@ mod tests {
             let u = Update { game, stream: 5, n: 7, ..Default::default() };
             assert_eq!(game_of(&Packet { what: Some(packet::What::Update(Box::new(u))), ..Default::default() }.encode_to_vec()), Some(game));
         }
-        assert_eq!(game_of(DONE), None);
+        let done = Reply { id: 1, ..Default::default() };
+        assert_eq!(game_of(&Packet { what: Some(packet::What::from(done)), ..Default::default() }.encode_to_vec()), None);
         assert_eq!(game_of(&[18]), None);
         assert_eq!(game_of(&[18, 3, 8, 200]), None);
     }
 
-    #[test]
-    fn only_a_host_has_the_router_keep_a_token() {
+    /// A client of a router with one engine, which is not there. Gives what it is sent.
+    fn client() -> (Arc<Relay>, Arc<Mutex<Vec<Reply>>>) {
+        let heard: Arc<Mutex<Vec<Reply>>> = Default::default();
+        let to = heard.clone();
+        let out: Out = Arc::new(move |b| match Packet::decode_from_slice(&b[4..]).unwrap().what {
+            Some(packet::What::Reply(r)) => lock(&to).push(*r),
+            _ => panic!("no reply"),
+        });
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let socket = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let router = Arc::new(Router::of(vec!["127.0.0.1:1".into()], None, Duration::from_secs(60)));
-        let c = Arc::new(Relay { router, out: Arc::new(|_| {}), socket, hello: Default::default(), lines: vec![Default::default()], follows: Default::default() });
+        (Arc::new(Relay { router, out, socket, hello: Default::default(), lines: vec![Default::default()], follows: Default::default() }), heard)
+    }
+
+    #[test]
+    fn the_client_only_hears_what_it_has_asked_for() {
+        let (c, heard) = client();
+        let sent = |c: &Relay| match &lock(&c.lines[0]).is {
+            Is::Opening(all) => all.iter().map(|b| request(b).unwrap().id).collect::<Vec<_>>(),
+            _ => panic!("not waiting"),
+        };
+        let engine = |id: u32, error: bool| {
+            let mut r = Reply { id, ..Default::default() };
+            if error {
+                r.error = Error { text: "no".into(), ..Default::default() }.into();
+            }
+            c.hand_on(0, &Packet { what: Some(packet::What::from(r)), ..Default::default() }.encode_to_vec());
+        };
+        // The client has asked for two things, one of them by the number that the router would take.
+        *lock(&c.lines[0]) = Line { is: Is::Opening(vec![]), asked: vec![(u32::MAX, String::new()), (1, String::new())] };
+        c.unfollow(0, 7);
+        assert_eq!(sent(&c), [u32::MAX - 1]);
+        for (id, error) in [(u32::MAX - 1, false), (1, true), (u32::MAX, false)] {
+            engine(id, error);
+        }
+        // Whatever the engine says to it is nothing to the client.
+        c.unfollow(0, 8);
+        assert_eq!(sent(&c)[1], u32::MAX);
+        engine(u32::MAX, true);
+        assert_eq!(lock(&heard).iter().map(|r| (r.id, r.error.is_set())).collect::<Vec<_>>(), [(1, true), (u32::MAX, false)]);
+    }
+
+    #[test]
+    fn only_a_host_has_the_router_keep_a_token() {
+        let (c, _) = client();
         let start = Request { id: 1, what: Some(crate::proto::Start { token: "one".into(), ..Default::default() }.into()), ..Default::default() };
         let raw = start.encode_to_vec();
         let said = |host| c.handle(start.clone(), &raw, host).unwrap_err().code;

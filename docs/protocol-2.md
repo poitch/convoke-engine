@@ -127,8 +127,13 @@ First comes the whole state, and after that only what is different, numbered.
   zone: its cards are in the command zone, as the rules have it.
 - **`turn`**: whose, which step, who has priority, the storm count, and the number people use
   ("3.2": third round, second player) next to XMage's.
-- **Ids** are small numbers and belong to one `stream`. A card that goes through a hidden zone comes
-  out with a new one, so an id never gives away which card was shuffled in.
+- **Ids** are small numbers and belong to one `stream`. A card that an update has shown to be hidden
+  comes back with a new one. So does every card that was shuffled, in a library or a face-down pile, also
+  between two updates, so an id never gives away which card is which. For the same reason a line of the
+  log has no id for something of which you see only the back. Nor do the old lines that come with a whole
+  state, except for players and for what your seat was shown at the time and has seen ever since.
+  And a spell or an ability does not name what it aimed at any more once that has been in another zone,
+  nor an ability what it is from, if that does not lie open there or has moved on.
 
 ### Questions
 
@@ -170,7 +175,8 @@ A player goes round a loop once by hand. When its beginning comes up again, the 
 carries `round`: how many answers it took. To pick it with `times` in the answer goes round that often, up
 to 1000, with this time. The engine gives the same answers again, in any order, since a trigger comes before
 or after a pass as the stack falls. It stops when a question or a choice differs from the first time round,
-or when somebody does something about it, and says in which round.
+when somebody does something about it, or after 60 seconds, and says in which round. What is left then
+can be asked for again.
 
 An opponent is asked as always the first time. Their question carries `repeats`, how many rounds are left, and
 to pass with `times` lets that many go by. A loop can hand them the answer to it, so one who got something out

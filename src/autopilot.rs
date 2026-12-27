@@ -3,6 +3,7 @@
 use crate::ask::option;
 use crate::game::{Game, Question};
 use crate::java::sym::intern;
+use crate::vm::host;
 use crate::vm::jdk::items;
 use crate::vm::run::{Answer, Event, Vm, R};
 use crate::vm::value::{Heap, V};
@@ -126,7 +127,7 @@ impl Autopilot {
                 let mut from = vec![];
                 let bf = g.call(&game, "getBattlefield", &[])?;
                 let bf = g.call(&bf, "getAllActivePermanents", &[V::Id(q.player)])?;
-                let zone = constant(g, "mage.constants.Zone", "BATTLEFIELD")?;
+                let zone = host::constant(&mut g.vm, "mage.constants.Zone", "BATTLEFIELD")?;
                 for x in items(&mut g.vm, &bf)? {
                     let V::Id(id) = g.call(&x, "getId", &[])? else { continue };
                     let m = g.call(&player, "getUseableManaAbilities", &[x.clone(), zone.clone(), game.clone()])?;
@@ -210,9 +211,6 @@ impl Autopilot {
     }
 }
 
-fn constant(g: &mut Game, class: &str, name: &str) -> R<V> {
-    crate::vm::host::constant(&mut g.vm, class, name)
-}
 /// The log lines in what a game has just reported.
 pub fn log(g: &mut Game) -> Vec<String> {
     let news = std::mem::take(&mut g.news);

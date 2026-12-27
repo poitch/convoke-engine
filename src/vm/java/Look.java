@@ -1,6 +1,8 @@
 package convoke;
 
 import java.util.ArrayList;
+import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -12,6 +14,7 @@ import mage.Mana;
 import mage.abilities.Ability;
 import mage.abilities.ActivatedAbility;
 import mage.abilities.Mode;
+import mage.abilities.TriggeredAbility;
 import mage.abilities.costs.Cost;
 import mage.abilities.costs.mana.HybridManaCost;
 import mage.abilities.costs.mana.ManaCost;
@@ -29,6 +32,7 @@ import mage.constants.Zone;
 import mage.game.Game;
 import mage.game.combat.CombatGroup;
 import mage.game.command.CommandObject;
+import mage.game.permanent.Permanent;
 import mage.game.stack.Spell;
 import mage.game.stack.StackObject;
 import mage.players.ManaPool;
@@ -39,23 +43,61 @@ import mage.util.CardUtil;
 
 /** What see.rs asks about a game that is easier to say in XMage's own terms. */
 public class Look {
-    /** All that a spell's or an ability's chosen modes aim at, each thing once. */
+    private static final Set<Zone> OPEN = EnumSet.of(Zone.BATTLEFIELD, Zone.GRAVEYARD, Zone.EXILED, Zone.COMMAND);
+
+    /**
+     * All that a spell's or an ability's chosen modes aim at, each thing once. Something that has been in
+     * another zone since is not what it aimed at, although XMage gives it the same id.
+     */
     public static List<UUID> targets(Ability ability, Game game) {
         Set<UUID> all = new LinkedHashSet<>();
+        Set<UUID> gone = new HashSet<>();
         for (UUID id : ability.getModes().getSelectedModes()) {
             Mode mode = ability.getModes().get(id);
             for (Target target : mode.getTargets()) {
                 if (target.isChosen(game)) {
-                    all.addAll(target.getTargets());
+                    for (UUID it : target.getTargets()) {
+                        (target.hasChangedZones(it, game) ? gone : all).add(it);
+                    }
                 }
             }
             for (Effect effect : mode.getEffects()) {
                 if (effect.getTargetPointer() != null) {
-                    all.addAll(effect.getTargetPointer().getTargets(game, ability));
+                    for (UUID it : effect.getTargetPointer().getTargets(game, ability)) {
+                        if (!gone.contains(it)) {
+                            all.add(it);
+                        }
+                    }
                 }
             }
         }
         return new ArrayList<>(all);
+    }
+    /**
+     * What an ability on the stack is from, or null if that has moved since and does not lie open where it
+     * went: it is face down, being cast, or in a hand or a library. If it has moved more than once nobody
+     * may know that it is the same, unless it is a commander in the command zone. (What triggers when it
+     * leaves counts from there.)
+     */
+    public static UUID source(Ability ability, Game game) {
+        UUID id = ability.getSourceId();
+        int then = ability.getStackMomentSourceZCC();
+        int moved = game.getState().getZoneChangeCounter(id) - then;
+        Card card = game.getCard(id);
+        if (card == null || then == 0 || moved == 0) {
+            return id;
+        }
+        boolean twice = moved > 1 || ability instanceof TriggeredAbility && ((TriggeredAbility) ability).isLeavesTheBattlefieldTrigger();
+        boolean open = false;
+        for (UUID part : CardUtil.getObjectParts(card)) {
+            Permanent permanent = game.getPermanent(part);
+            if (permanent != null ? permanent.isFaceDown(game) : game.getCard(part).isFaceDown(game)) {
+                return null;
+            }
+            Zone zone = game.getState().getZone(part);
+            open |= twice ? zone == Zone.COMMAND : OPEN.contains(zone);
+        }
+        return open ? id : null;
     }
     /**
      * Where the game is, for whoever may want to pass here: the turn's number, whose it is, the step,

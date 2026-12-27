@@ -10,7 +10,7 @@ syntax = "proto3";
 package convoke;
 
 message Request {
-  // Yours to choose, from 1. The Reply has the same.
+  // Yours to choose, from 1. The Reply has the same. Whoever sends one without is told so and hung up on.
   uint32 id = 1;
   oneof what {
     Hello hello = 2;
@@ -69,7 +69,7 @@ enum Code {
   CODE_BAD_ANSWER = 5;
   // A deck cannot be played. Check says why.
   CODE_BAD_DECK = 6;
-  // The server takes no more games just now.
+  // The server takes no more games just now, or a player already follows as many as they may at once.
   CODE_FULL = 7;
   // Something went wrong in the engine.
   CODE_FAILED = 8;
@@ -285,7 +285,9 @@ message Event {
 
 message Words {
   string text = 1;
-  // What the text names, if it is something you can see.
+  // What the text names, if it is something you can see. Not something of which you see only the back: a
+  // line that names it would say which card it is. In a line that comes with a whole state it is set only
+  // for players, and for what has been in sight of your seat, while somebody followed from it, ever since.
   uint32 object = 2;
 }
 
@@ -297,8 +299,9 @@ message Words {
 // by not being there says so. Then take over `turn` and `piles` if they are set.
 //
 // Players and objects share their numbers, so a target needs only one. A number means the same thing
-// for as long as you can see it, from one zone to another. When something is hidden again, as in a
-// library, its number is not used any more, so that nobody can follow a card through a shuffle.
+// for as long as you can see it, from one zone to another. Once an update has shown you that something is
+// hidden again, its number is not used any more. Nor is that of a card that was shuffled, in a library or a
+// face-down pile, even if you can see it again by the next update: nobody can follow a card through a shuffle.
 message State {
   bool whole = 1;
   repeated Card cards = 2;
@@ -376,7 +379,8 @@ message Object {
   optional uint32 owner = 4;
   // For a spell or an ability, whoever cast or activated it.
   optional uint32 controller = 5;
-  // Higher the later it came to its zone. The top of the stack or a graveyard has the highest.
+  // Higher the later it came to its zone, or was shuffled into its place there. The top of the stack or a
+  // graveyard has the highest.
   optional uint32 order = 6;
   optional bool tapped = 7;
   // Came under its controller's control this turn.
@@ -386,6 +390,7 @@ message Object {
   optional bool flipped = 11;
   optional bool phased_out = 12;
   optional bool copy = 13;
+  // Not said of something of which you see only the back.
   optional bool commander = 14;
   // As they are now, for a creature. A planeswalker's loyalty is a counter.
   optional sint32 power = 15;
@@ -397,9 +402,10 @@ message Object {
   // Whom or what it attacks.
   optional uint32 attacking = 20;
   optional Ids blocking = 21;
-  // Of a spell or an ability.
+  // Of a spell or an ability. Without what has been in another zone since, which makes it something else.
   optional Ids targets = 22;
-  // What an ability is from.
+  // What an ability is from. 0 if that has moved since and does not lie open where it went, or if it has
+  // moved more than once, except for a commander in the command zone.
   optional uint32 source = 23;
   optional sint32 x = 24;
   // What it was exiled with or by.
@@ -621,8 +627,9 @@ message Answer {
   Always always = 5;
   // How often to go round a loop, with this time: up to 1000. You go round it once by hand, and when it
   // comes to its beginning again, say this. The rest is played without asking you, until it is done, a
-  // question comes that none of those answers fits, or somebody does something about it. If you are asked
-  // about a loop of somebody else, how many rounds to let go by.
+  // question comes that none of those answers fits, somebody does something about it, or it has taken 60
+  // seconds, after which you can say it again. If you are asked about a loop of somebody else, how many
+  // rounds to let go by.
   uint32 times = 6;
   // The `stream` of the Update that you read the question in. After a crash the same question comes again
   // in another one, with other ids and maybe another order, and this answer is too late. Without `stream`

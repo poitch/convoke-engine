@@ -70,6 +70,12 @@ fn head<'a>(line: &'a str, key: &str) -> &'a str {
     at.and_then(|i| line[i..].find('"').map(|n| &line[i..i + n])).unwrap_or("")
 }
 
+/// What an event is called, which is near its start.
+fn method(line: &str) -> &str {
+    // If a letter lies across the end of that, all of the line will do.
+    head(line.get(..400).unwrap_or(line), "\"method\":\"")
+}
+
 #[derive(Default)]
 struct Table {
     id: String,
@@ -93,7 +99,7 @@ pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> std::io::Result<Fou
     std::thread::spawn(move || {
         for line in from.lines() {
             let Ok(line) = line else { break };
-            let m = head(&line[..line.len().min(400)], "\"method\":\"");
+            let m = method(&line);
             let passing = matches!(m, "GAME_INIT" | "GAME_UPDATE" | "GAME_UPDATE_AND_INFORM" | "CHATMESSAGE" | "GAME_INFORM_PERSONAL" | "JOINED_TABLE");
             if tx.send((Instant::now(), if passing { format!("{:01$}", "", line.len() >> 10) } else { line })).is_err() {
                 break;
@@ -250,4 +256,18 @@ pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> std::io::Result<Fou
     out.waits.sort_by(f64::total_cmp);
     out.warm.sort_by(f64::total_cmp);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_event_may_have_any_letters_in_it() {
+        for n in 330..360 {
+            let line = format!("{{\"event\":\"callback\",\"user\":\"l1_0_0\",\"method\":\"GAME_INFORM\",\"data\":\"{}Æther Vial\"}}", "x".repeat(n));
+            assert_eq!(method(&line), "GAME_INFORM");
+        }
+        assert_eq!((method("{\"id\":1}"), method("")), ("", ""));
+    }
 }
