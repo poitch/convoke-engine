@@ -52,7 +52,9 @@ const BACK: usize = 20;
 const STOPS: usize = 5;
 /// How often the server notes that it is still running, for the next one to know since when it was not.
 const BEAT: Duration = Duration::from_secs(60);
-const COMING: &str = "this game is coming back; try again in a moment";
+pub const COMING: &str = "this game is coming back; try again in a moment";
+/// What it says to an answer by a connection that has not been shown the question.
+pub const UNSEEN: &str = "this connection is new to the game; look at the question again";
 pub const CLOSED: &str = "this game is not open to spectators";
 pub const GONE: &str = "its table is gone";
 /// What it says to a user it has not been told of, whose name comes after that.
@@ -116,7 +118,7 @@ impl Default for Config {
 /// What one player was last shown, for a client that comes back in the middle of a game.
 #[derive(Default, Clone)]
 struct Shown {
-    /// The last view that came by itself, if that was after the last question.
+    /// The last view that came by itself, if that was after the last question or there is none in it.
     view: Option<Arc<str>>,
     prompt: Option<Arc<str>>,
     /// The question has been answered, so all it is good for is the view in it.
@@ -685,7 +687,7 @@ impl Server {
     /// whatever happened to the game afterwards. By the old protocol nobody hears of that but the owner.
     fn stopped(&self, t: &Table, why: &str) {
         t.over.store(true, Ordering::Relaxed);
-        let removed = !lock(&self.tables).contains_key(&t.id);
+        let removed = self.is_removed(t);
         if t.keys.is_some() {
             return lock(&t.desk).gone(if removed { STOPPED } else { why });
         }
@@ -697,6 +699,9 @@ impl Server {
         let data = json!({"message": why}).to_string();
         all.iter().for_each(|u| self.callback(t, u, "GAME_OVER", &data));
     }
+    fn is_removed(&self, t: &Table) -> bool {
+        !lock(&self.tables).contains_key(&t.id)
+    }
     /// Makes a game again from the first `size` bytes of its diary, leaving out what the engine
     /// cannot do. What comes after those is still in line, and made after this.
     fn again(self: &Arc<Server>, t: &Arc<Table>, mut size: u64, careful: bool) -> Result<Live, String> {
@@ -704,6 +709,11 @@ impl Server {
         loop {
             let of = AtomicUsize::new(0);
             if let Ok(r) = catch_unwind(AssertUnwindSafe(|| self.remake(t, size, careful, &of))) {
+                if self.is_removed(t) {
+                    // Nobody is to be shown it any more. Whoever removed it may not be done with that.
+                    self.drop_table(t);
+                    return Err(GONE.into());
+                }
                 return r;
             }
             let (at, falls) = {
@@ -717,8 +727,8 @@ impl Server {
             size = self.take_back(t, Some(at))?;
         }
     }
-    /// Forgets the moves from this one on, and any still in line. Gives how much of the diary is left,
-    /// as another move may be written in it before it is read.
+    /// Forgets the moves from this one on, also those in line, but for those that hold whatever is asked.
+    /// Gives how much of the diary is left, as another move may be written in it before it is read.
     fn take_back(&self, t: &Table, from: Option<usize>) -> Result<u64, String> {
         let mut d = lock(&t.diary);
         t.era.fetch_add(1, Ordering::SeqCst);
@@ -729,7 +739,7 @@ impl Server {
         let past = lock(&t.diary).as_ref().ok_or(GONE)?.past(size)?;
         // Whoever watches hears of it as well if this fails.
         past.moves.iter().for_each(|x| t.follows(&x.user, &x.m));
-        let (n, ended) = (past.moves.len(), past.ended());
+        let (n, ended) = (past.answers(), past.ended());
         of.store(n, Ordering::Relaxed);
         *t.kept() = Kept::default();
         lock(&t.stand).made = 0;
@@ -937,8 +947,10 @@ impl Server {
         if matches!(method, "GAME_INIT" | "GAME_UPDATE") {
             mine.view = Some(data.into());
         } else if PROMPTS.contains(&method) {
-            // The view came with the question, so the question is where it is read from.
-            *mine = Shown { prompt: Some(line.clone()), ..Default::default() };
+            // The view came with the question, so the question is where it is read from. If it has none,
+            // the last one still is what there is to see.
+            let view = if data.contains("\"gameView\":{") { None } else { mine.seen() };
+            *mine = Shown { view, prompt: Some(line.clone()), answered: false };
         }
         drop(kept);
         self.broadcast(line);
@@ -1129,7 +1141,8 @@ impl Server {
                 }
                 let (m, kind) = if op == "watch" { (Move::Watch, "watch") } else { (Move::Leave, "leave") };
                 self.make(&t, u, m, &json!({"kind": kind}));
-                done()
+                // A router has to know who hears nothing more of the game.
+                Ok(if op == "watch" { json!({"done": true}) } else { json!({"done": true, "left": true}) })
             }
             "chat" => {
                 let (u, t, m) = (self.user(r)?, self.game(r)?, text(r, "message")?.to_string());
@@ -1396,7 +1409,8 @@ impl Server {
                     }
                 }
             }
-            // While it is made again, a game only says what it has said before.
+            // While it is made again, a game only says what it has said before, or what came of a move that
+            // was in line. That is in the log that comes with a snapshot.
             if !t.away() {
                 s.callback(&t, user, method, data);
             }
@@ -1416,6 +1430,7 @@ impl Server {
         }
         let (s, it, era) = (self.clone(), t.clone(), t.era.load(Ordering::SeqCst));
         self.at(t, move |live| {
+            // If the game was taken back meanwhile, this was made with the rest of its diary, or is forgotten.
             let Some(l) = live.as_mut().filter(|_| it.era.load(Ordering::SeqCst) == era) else { return };
             lock(&it.stand).making = true;
             let from = Instant::now();
@@ -1438,7 +1453,7 @@ impl Server {
         if peer > t.told.load(Ordering::SeqCst) {
             // It may be the answer to a question that has been answered since.
             self.show_again(&t);
-            return Err("this connection is new to the game; look at the question again".into());
+            return Err(UNSEEN.into());
         }
         match &m {
             Move::Act(what, _) if !ACTIONS.contains(&what.str()) => return Err(format!("unsupported action {}", what.str())),
@@ -1548,7 +1563,7 @@ fn unless_missing(e: std::io::Error) -> std::io::Result<()> {
 /// The view inside a question that was sent.
 fn view_in(line: &str) -> Option<Arc<str>> {
     let v: Value = serde_json::from_str(line).ok()?;
-    Some(v.get("data")?.get("gameView")?.to_string().into())
+    v.get("data")?.get("gameView").filter(|v| !v.is_null()).map(|v| v.to_string().into())
 }
 
 #[cfg(test)]
@@ -1618,23 +1633,97 @@ mod tests {
         assert_eq!((u.game, u.over.text.as_str()), (1, "broken"));
     }
 
-    #[test]
-    fn an_answer_that_comes_too_late_leaves_the_end_of_the_game_to_be_shown() {
+    /// A server without cards, with a table where ann and bob play, by the old protocol.
+    fn seated() -> (Arc<Server>, Arc<Table>, String) {
         let s = Server::new(Program::new(&[]), Config { threads: 1, ..Default::default() }).unwrap();
-        let place = Place { table: ids::new(""), game: ids::new(""), chat: String::new(), owner: "ann".into(), watchable: false, keys: None };
+        let place = Place { table: ids::new(""), game: ids::new(""), chat: String::new(), owner: "ann".into(), watchable: true, keys: None };
         let game = place.game.clone();
-        let mut t = Table::new(place, Rules::commander(2), 1, 0, String::new());
-        t.seats = Mutex::new(vec![("ann".into(), Deck::default(), None)]);
+        let mut t = Table::new(place, Rules::commander(2), 2, 0, String::new());
+        t.seats = Mutex::new(["ann", "bob"].map(|u| (u.into(), Deck::default(), None)).into());
+        t.started = AtomicBool::new(true);
         let t = Arc::new(t);
         *lock(&t.game) = Some(game.clone());
+        lock(&s.tables).insert(t.id.clone(), t.clone());
         lock(&s.games).insert(game.clone(), t.clone());
-        lock(&s.users).insert("ann".into());
+        lock(&s.users).extend(["ann", "bob", "eve"].map(String::from));
+        (s, t, game)
+    }
+
+    #[test]
+    fn an_answer_that_comes_too_late_leaves_the_end_of_the_game_to_be_shown() {
+        let (s, t, game) = seated();
         for (method, stays) in [("GAME_ASK", false), ("GAME_OVER", true)] {
             s.callback(&t, "ann", method, "{}");
             s.send(0, &json!({"user": "ann", "gameId": game, "kind": "boolean", "value": true})).unwrap();
             let shown: Value = serde_json::from_str(&s.shown(&t, "ann").unwrap()).unwrap();
             assert_eq!(shown["prompt"]["method"] == method, stays);
         }
+    }
+
+    #[test]
+    fn a_question_without_a_view_leaves_the_last_one() {
+        let (s, t, game) = seated();
+        let said: Arc<Mutex<Vec<Value>>> = Default::default();
+        let out = said.clone();
+        lock(&s.peers).push((1, Arc::new(move |b: Arc<[u8]>| lock(&out).push(serde_json::from_slice(&b).unwrap()))));
+        let seen = || serde_json::from_str::<Value>(&s.shown(&t, "ann").unwrap()).unwrap();
+        // There has been none yet.
+        s.callback(&t, "ann", "GAME_ASK", r#"{"gameView":null,"message":"a"}"#);
+        assert!(seen()["view"].is_null() && seen()["prompt"]["data"]["message"] == "a");
+        let answered = || {
+            s.send(0, &json!({"user": "ann", "gameId": game, "kind": "boolean", "value": true})).unwrap();
+            lock(&said).clear();
+            s.show_again(&t);
+            lock(&said).iter().map(|e| (e["method"].as_str().unwrap().to_string(), e["data"]["turn"].as_i64())).collect::<Vec<_>>()
+        };
+        assert_eq!(answered(), []);
+        for (method, data, turn) in [
+            ("GAME_UPDATE", r#"{"turn":1}"#, 1), ("GAME_ASK", r#"{"gameView":null,"message":"b"}"#, 1),
+            ("GAME_ASK", r#"{"message":"c","gameView":{"turn":2}}"#, 2), ("GAME_CHOOSE_ABILITY", r#"{"choices":{},"gameView":null}"#, 2),
+        ] {
+            s.callback(&t, "ann", method, data);
+            assert_eq!(seen()["view"]["turn"], turn, "{method} {data}");
+        }
+        // And it is what they see again once they have answered.
+        assert_eq!(answered(), [("GAME_UPDATE".to_string(), Some(2))]);
+    }
+
+    #[test]
+    fn whoever_comes_or_goes_does_so_though_the_game_is_taken_back() {
+        let (s, t, game) = seated();
+        let dir = std::env::temp_dir().join(format!("diaries-back-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = Start { rules: Rules::commander(2), seats: vec![], seed: 1, secret: 1, room: 5, think: 0, at: 7 };
+        *lock(&t.diary) = Some(Diary::begin(dir.join("g.jsonl"), &t.place(&game), &start));
+        // The first move takes long, and brings the game down in the end.
+        let ((go, wait), (go_on, back)) = (channel::<()>(), channel());
+        let (it, me) = (t.clone(), s.clone());
+        s.at(&t, move |_| {
+            wait.recv().unwrap();
+            let size = me.take_back(&it, Some(0)).unwrap();
+            go_on.send(size).unwrap();
+        });
+        let answers = |u: &str| s.send(0, &json!({"user": u, "gameId": game, "kind": "boolean", "value": true})).unwrap();
+        ["bob", "bob"].iter().for_each(|u| drop(answers(u)));
+        s.dispatch("watch", &json!({"user": "eve", "gameId": game})).unwrap();
+        let (said, done) = channel();
+        s.leave("ann".into(), t.clone(), false, Box::new(move |r| said.send(r).unwrap()));
+        assert!(done.recv().unwrap().is_ok());
+        go.send(()).unwrap();
+        // What the game is made again from has all who came and went. Bob's second answer was to a question
+        // that may not be open any more.
+        let of = |m: &Move| match m { Move::Watch => "watch", Move::Leave => "leave", Move::Act(what, _) => what.str(), _ => "something else" };
+        let made = |size: u64| lock(&t.diary).as_ref().unwrap().past(size).unwrap().moves.iter().map(|x| format!("{} {}", x.user, of(&x.m))).collect::<Vec<_>>();
+        let size = back.recv().unwrap();
+        assert_eq!(made(size), ["eve watch", "ann leave", "ann CONCEDE"]);
+        // And they do not do so again after that.
+        let until = Instant::now() + Duration::from_secs(10);
+        while s.at_work(&t) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(lock(&t.diary).as_ref().unwrap().size().unwrap(), size);
+        assert!(lock(&t.gone).iter().eq(["ann"]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

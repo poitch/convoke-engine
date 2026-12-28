@@ -124,7 +124,9 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
             faults.push(format!("game {t} is not over, and nobody at it has a question"));
             continue;
         };
-        let (before, errors, fallen) = (look(&c), c.tables[t].errors, falls(&c));
+        // At this table, and at all the others.
+        let errors = |c: &Crowd| (c.tables[t].errors, c.tables.iter().map(|x| x.errors).sum::<usize>() - c.tables[t].errors);
+        let (before, was, fallen) = (look(&c), errors(&c), falls(&c));
         let (a, stream) = (c.views[&n].ask.clone().unwrap(), c.views[&n].stream);
         let late = proto::Answer { game: 1, q: a.q, stream, ..Default::default() };
         c.send(n, a, vec![Pick { text: format!("trip {what}"), ..Default::default() }])?;
@@ -143,7 +145,8 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
             c.again()?;
         }
         c.settle()?;
-        let told = c.tables[t].errors - errors;
+        let now = errors(&c);
+        let (told, others) = (now.0 - was.0, now.1 - was.1);
         if what == "thread" {
             tripped += falls(&c) - fallen;
         }
@@ -154,10 +157,13 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
         if told != (what == "thread") as usize {
             faults.push(format!("a move that brings down the {what}: its players were told of {told} falls"));
         }
+        if others > 0 {
+            faults.push(format!("a move that brings down the {what}: the players of other games were told of {others} falls"));
+        }
         let before = c.tables[t].answers;
         // The question is the same, and everything in it may have another number.
         let mut w = Caller::with(&server.at, "")?;
-        let (game, key) = (c.tables[t].id.clone(), c.tables[t].keys[(n as usize - 1) % 16].clone());
+        let (game, key) = (c.tables[t].id.clone(), c.tables[t].keys[Crowd::place(n).1].clone());
         w.ask(proto::Follow { r#as: 1, game, key, ..Default::default() })?;
         let said = w.ask(late).err().unwrap_or_default();
         if !said.contains("not open any more") {

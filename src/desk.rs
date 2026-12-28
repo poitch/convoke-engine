@@ -160,18 +160,26 @@ pub fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// A packet with its length in front.
 pub fn framed(body: &[u8]) -> Arc<[u8]> {
-    [&(body.len() as u32).to_be_bytes()[..], body].concat().into()
+    frame(&[], body)
+}
+/// The same for a packet in two pieces. They are copied once, as there is one for every follower.
+fn frame(head: &[u8], rest: &[u8]) -> Arc<[u8]> {
+    let n = head.len() + rest.len();
+    let mut out: Arc<[u8]> = std::iter::repeat_n(0, 4 + n).collect();
+    let (len, body) = Arc::get_mut(&mut out).unwrap().split_at_mut(4);
+    len.copy_from_slice(&(n as u32).to_be_bytes());
+    body[..head.len()].copy_from_slice(head);
+    body[head.len()..].copy_from_slice(rest);
+    out
 }
 /// The packet for an update that is written already, but for what the follower calls the game.
 fn packet(game: u32, update: &[u8]) -> Arc<[u8]> {
-    let mut head = vec![8];
-    num(&mut head, game.into());
-    let mut body = Vec::with_capacity(update.len() + 16);
-    body.push(18);
-    num(&mut body, (head.len() + update.len()) as u64);
-    body.extend(head);
-    body.extend(update);
-    framed(&body)
+    let mut about = vec![8];
+    num(&mut about, game.into());
+    let mut head = vec![18];
+    num(&mut head, (about.len() + update.len()) as u64);
+    head.extend(about);
+    frame(&head, update)
 }
 
 /// Splits a line of XMage's log into its words and what they name. `id` reads the game's ids.

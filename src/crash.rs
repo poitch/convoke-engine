@@ -143,7 +143,8 @@ struct Hub {
     games: Vec<Game>,
     bots: HashMap<String, Bot>,
     rng: Heap,
-    refused: usize,
+    /// Why answers were not taken.
+    refused: Vec<String>,
     /// Which game each request that has no reply yet is about.
     sent: HashMap<u64, usize>,
 }
@@ -172,7 +173,7 @@ impl Hub {
             if e["ok"] == true {
                 self.games[i].answers += 1;
             } else {
-                self.refused += 1;
+                self.refused.push(of(&e, "error").into());
                 self.games[i].note(format!("request {id} is refused: {}", of(&e, "error")));
             }
             return;
@@ -340,7 +341,7 @@ fn hub(mut wire: Wire, tables: &[Vec<Seat>], seed: u64) -> Res<Hub> {
     let games = seat(&mut wire, tables, &format!("crash_{seed}"))?;
     let mut rng = Heap::default();
     rng.seed(seed);
-    Ok(Hub { wire, games, bots: HashMap::new(), rng, refused: 0, sent: HashMap::new() })
+    Ok(Hub { wire, games, bots: HashMap::new(), rng, refused: vec![], sent: HashMap::new() })
 }
 /// Where what the players are shown is not what they were shown before.
 fn changed(before: &[Vec<Value>], after: &[Vec<Value>]) -> Vec<String> {
@@ -464,7 +465,9 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
     // The same question comes again after a move that the engine cannot make, until it gives the game up.
     faults.extend(hub.games.iter().enumerate().flat_map(|(i, g)| g.faults().into_iter().map(move |e| format!("game {i}: {e}"))));
     faults.extend(hub.games.iter().enumerate().filter(|(_, g)| g.end.is_some() && !g.is_played()).map(|(i, g)| format!("game {i} was not played to its end: {:?}", g.end)));
-    println!("{} games ended, {} answers refused", hub.games.iter().filter(|g| g.end.is_some()).count(), hub.refused);
+    println!("{} games ended", hub.games.iter().filter(|g| g.end.is_some()).count());
+    // Every question was looked at again after each start, so nobody answered an old one.
+    faults.extend(hub.refused.iter().map(|e| format!("an answer is refused: {e}")));
     hub.games.iter().filter_map(|g| g.end.as_ref()).for_each(|e| println!("over: {e}"));
     for g in &hub.games {
         if ids::engine(&g.id) != Some("east") || ids::engine(&g.table) != Some("east") {
@@ -476,8 +479,23 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
         Err(e) if e.contains("on engine west") => {}
         r => faults.push(format!("asked for a game of another engine, it says {r:?}")),
     }
-    for g in &hub.games {
-        hub.wire.ask(json!({"op": "removeTable", "user": g.names[0], "tableId": g.table}))?;
+    // One table is removed as it is. The others are while their games come back, which nobody hears of,
+    // whether an engine has begun with that or not.
+    let remove = |hub: &mut Hub, g: usize| hub.wire.ask(json!({"op": "removeTable", "user": hub.games[g].names[0], "tableId": hub.games[g].table}));
+    faults.extend(remove(&mut hub, 0).err());
+    server.kill();
+    server.again()?;
+    hub.dialled(server.dial()?);
+    for g in 1..hub.games.len() {
+        faults.extend(remove(&mut hub, g).err());
+    }
+    // One may have been about to be shown just then.
+    let (start, mut shown) = (Instant::now(), 0);
+    while let Some(e) = hub.wire.next(start + Duration::from_secs(5))? {
+        shown += (of(&e, "method").starts_with("GAME_") && start.elapsed() > Duration::from_millis(500)) as usize;
+    }
+    if shown > 0 {
+        faults.push(format!("{shown} messages came of games whose tables were removed"));
     }
     let (s, left) = (hub.wire.ask(json!({"op": "status"}))?, diaries(&dir, "east").len());
     if s["tables"] != json!(0) || left > 0 {
@@ -698,5 +716,8 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     check(fine && (left == 0 || after > before) && s["up"] == json!(2) && s["games"] == json!(left), format!("attic_2 never noticed: {} answers in its {} games, and the router counts {} games on {} engines", after - before, last.len(), s["games"], s["up"]));
     let wrong: Vec<String> = hub.games.iter().flat_map(Game::faults).collect();
     check(wrong.is_empty(), format!("the engines could do whatever they were asked to {wrong:?}"));
+    // Whoever answers when an engine has just gone down or come back is told so.
+    let odd: Vec<&String> = hub.refused.iter().filter(|e| ![router::AWAY, server::COMING, server::UNSEEN].contains(&e.as_str())).collect();
+    check(odd.is_empty(), format!("{} answers came at a bad moment, and no other was refused {odd:?}", hub.refused.len() - odd.len()));
     Ok(faults)
 }

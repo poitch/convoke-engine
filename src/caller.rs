@@ -438,7 +438,7 @@ impl Crowd {
     pub fn number(t: usize, i: usize) -> u32 {
         (t * 16 + i + 1) as u32
     }
-    fn place(n: u32) -> (usize, usize) {
+    pub fn place(n: u32) -> (usize, usize) {
         let n = (n % AGAIN - 1) as usize;
         (n / 16, n % 16)
     }

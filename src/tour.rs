@@ -210,7 +210,13 @@ pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
 
     report("the watcher was kept up to date, and never saw a hand", (|| {
         let fan = fan.as_mut().ok_or("no connection")?;
-        fan.ask(json!({"op": "stopWatching", "user": "fan", "gameId": t.game}))?;
+        // A player has a seat to leave, which this is not.
+        for (user, left) in [("fan", true), (names[0].as_str(), false)] {
+            let said = fan.ask(json!({"op": "stopWatching", "user": user, "gameId": t.game}))?;
+            if (said["left"] == true) != left {
+                return Err(format!("{user} stops watching, and is told {said}"));
+            }
+        }
         let (mut seen, mut turn) = (0, 0);
         // A connection hears what everyone is sent, as the one from convoke's server has to.
         for e in std::mem::take(&mut fan.events).into_iter().filter(|e| of(e, "user") == "fan") {

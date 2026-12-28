@@ -4,6 +4,7 @@
 //! It is a row of pairs: some bytes as they are, then so many bytes again from so far back.
 
 const LEAST: usize = 6;
+/// How many places are remembered at most, as a power of two.
 const BITS: u32 = 15;
 
 /// Writes a number in as few bytes as it needs, the way Protocol Buffers do.
@@ -45,12 +46,13 @@ pub fn parts(mut b: &[u8]) -> impl Iterator<Item = &[u8]> {
 pub fn squash(b: &[u8]) -> Box<[u8]> {
     let mut out = vec![];
     num(&mut out, b.len() as u64);
-    // Where the bytes that begin like these were last seen, and one.
-    let mut last = vec![0u32; 1 << BITS];
+    // Where the bytes that begin like these were last seen, and one, in about as many places as there are bytes.
+    let bits = b.len().next_power_of_two().ilog2().clamp(6, BITS);
+    let mut last = vec![0u32; 1 << bits];
     let (mut done, mut i) = (0, 0);
     while i + 8 <= b.len() {
         let x = u64::from_le_bytes(b[i..i + 8].try_into().unwrap()) << (64 - 8 * LEAST);
-        let was = std::mem::replace(&mut last[(x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - BITS)) as usize], i as u32 + 1) as usize;
+        let was = std::mem::replace(&mut last[(x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as usize], i as u32 + 1) as usize;
         if was == 0 || b[was - 1..was - 1 + LEAST] != b[i..i + LEAST] {
             // The longer nothing is found, the bigger the steps.
             i += 1 + (i - done) / 64;
@@ -88,9 +90,6 @@ pub fn unsquash(mut b: &[u8]) -> Vec<u8> {
         } else {
             // It runs into what it is itself writing.
             (from..from + n).for_each(|i| out.push(out[i]));
-        }
-        if out.len() >= len && b.is_empty() {
-            return out;
         }
     }
 }

@@ -708,7 +708,7 @@ impl Live {
             _ => return out,
         };
         let open = lock(&d).asked(seat);
-        let name = if let Do::Id(n) = what { self.aside(|vm, g| { let o = vm.call_str(g, "getObject", &[V::Id(n)])?; if o.is_null() { Ok("nothing".into()) } else { let n = vm.call_str(&o, "getName", &[])?; vm.str(&n) } }).unwrap_or_default() } else { String::new() };
+        let name = if let Answer::Id(n) = a { self.name_of(Some(Answer::Id(*n))) } else { String::new() };
         match open {
             None => out.push("nothing is asked".into()),
             Some((ask, open)) if !open.offers(&what) => {
@@ -1229,8 +1229,7 @@ impl Live {
     /// What the open question's player has said already that answers it.
     fn wanted(&mut self) -> Option<Do> {
         let q = self.game.status.clone().filter(|_| !self.is_over())?;
-        let to = self.seat(&self.asked.as_ref()?.0)?;
-        let seat = self.game.players.iter().position(|p| *p == to)?;
+        let seat = self.seat_asked()?;
         let mut goals = std::mem::take(&mut self.goals[seat]);
         let mut found = None;
         let seats = self.game.players.clone();

@@ -53,6 +53,11 @@ impl Move {
             k => return Err(format!("unknown send kind {k}")),
         })
     }
+    /// Whether it holds whatever is asked just then: somebody comes or goes, or says how much they want to
+    /// be asked. Any other is about the game as it was.
+    fn holds(&self) -> bool {
+        matches!(self, Move::Watch | Move::Leave | Move::Settings(_)) || matches!(self, Move::Act(what, _) if what.str() == "CONCEDE")
+    }
     /// As the game takes it, if it answers a question.
     pub fn answer(&self, l: &Live) -> Option<Answer> {
         Some(match self {
@@ -317,20 +322,26 @@ impl Diary {
             touched(&self.path, last);
         }
     }
-    /// Takes out a move and everything after it. That one before it was given up stays, as this can be
+    /// Takes out a move and what came after it, but for those that hold whatever is asked, as their
+    /// players have been told that they do. That a move before it was given up stays too, as this can be
     /// found out only when later ones are written down already.
     pub fn cut(&mut self, from: usize) -> std::io::Result<()> {
         let mut all = self.written()?;
         let written = all.len();
         all.append(&mut self.owed);
-        let (mut at, mut n, mut late) = (0, 0, Vec::<u8>::new());
+        let (mut at, mut n, mut stays) = (0, 0, Vec::<u8>::new());
         for l in all.split_inclusive(|b| *b == b'\n') {
-            let v: Value = serde_json::from_slice(l).unwrap_or_default();
-            n += v["user"].is_string() as usize;
+            let mut v: Value = serde_json::from_slice(l).unwrap_or_default();
+            let made = v["user"].is_string();
+            n += made as usize;
             if n <= from {
                 at += l.len();
             } else if v["late"].as_u64().is_some_and(|i| i < from as u64) {
-                late.extend(l);
+                stays.extend(l);
+            } else if made && n > from + 1 && Move::read(&v).is_ok_and(|m| m.holds()) {
+                // The game it says it was made in is not there any more, nor is the loop.
+                ["mark", "loop"].iter().for_each(|k| drop(v.as_object_mut().unwrap().remove(*k)));
+                stays.extend(format!("{v}\n").bytes());
             }
         }
         if at > written {
@@ -338,7 +349,7 @@ impl Diary {
         } else {
             OpenOptions::new().write(true).open(&self.path)?.set_len(at as u64)?;
         }
-        self.owed.extend(late);
+        self.owed.extend(stays);
         // What cannot be written now goes in front of the next line.
         if !self.owed.is_empty() {
             let _ = self.write();
@@ -401,6 +412,11 @@ impl Past {
             }
         }
         Ok(Past { start, moves })
+    }
+    /// How many moves there are up to the last one that is about the game. Taking the game back costs
+    /// nobody those after it.
+    pub fn answers(&self) -> usize {
+        self.moves.iter().rposition(|x| !x.m.holds()).map_or(0, |i| i + 1)
     }
     /// How many of its moves are known to have come to an end. Any later one may be why there is no more.
     pub fn ended(&self) -> usize {
@@ -526,10 +542,37 @@ mod tests {
         d.cut(3).unwrap();
         let l = left(&path).unwrap();
         assert_eq!((l.tries, l.doing), (0, None));
-        // One that stays was given up after those that go were written down.
-        assert_eq!(late(read(&path).unwrap()), [false, false, true]);
+        // One that stays was given up after those that go were written down. Those who watch still do.
+        assert_eq!(late(read(&path).unwrap()), [false, false, true, false, false]);
         std::fs::remove_file(&path).unwrap();
         assert!(Move::read(&json!({"kind": "manaType", "value": "PINK", "playerId": "x"})).is_err());
+    }
+
+    #[test]
+    fn what_holds_whatever_is_asked_stays_though_a_move_is_taken_back() {
+        let path = std::env::temp_dir().join(format!("diary-goes-{}.jsonl", std::process::id()));
+        let start = Start { rules: Rules::commander(2), seats: vec![], seed: 1, secret: 1, room: 5, think: 6, at: 7 };
+        let place = Place { table: "t".into(), game: "g".into(), chat: "c".into(), owner: "ann".into(), watchable: true, keys: None };
+        let mut d = Diary::begin(path.clone(), &place, &start);
+        let act = |what: &str| json!({"kind": "action", "value": what});
+        let conceded = json!({"kind": "action", "value": "CONCEDE", "loop": ["ann", 2, 7]});
+        let all = [
+            ("eve", json!({"kind": "watch"})), ("ann", act("UNDO")), ("bob", conceded), ("eve", json!({"kind": "leave"})), ("ann", act("UNDO")),
+            ("ann", json!({"kind": "settings", "value": Manner::default().write()})), ("bob", json!({"kind": "leave"})),
+        ];
+        all.iter().enumerate().for_each(|(i, (user, r))| d.note(user, r, i as u64, Some((i, 7))));
+        let of = |p: &Past| p.moves.iter().map(|x| (x.at.unwrap(), x.mark.is_some())).collect::<Vec<_>>();
+        let now = |d: &Diary| d.past(d.size().unwrap()).unwrap();
+        assert_eq!((of(&now(&d)).len(), now(&d).answers()), (7, 5));
+        assert!(now(&d).moves[2].lap.is_some());
+        // They keep their order, and do not say how the game was then.
+        d.cut(1).unwrap();
+        assert_eq!((of(&now(&d)), now(&d).answers()), (vec![(0, true), (2, false), (3, false), (5, false), (6, false)], 0));
+        assert!(now(&d).moves[1].lap.is_none());
+        // The one that brings the game down goes, whatever it is.
+        d.cut(1).unwrap();
+        assert_eq!(of(&read(&path).unwrap()), [(0, true), (3, false), (5, false), (6, false)]);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

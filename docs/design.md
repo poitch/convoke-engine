@@ -79,6 +79,9 @@ the same machine runs them, and each replacement has to keep them passing.
   the whole server does, the next one tries once in good faith. Games that were coming
   back when that failed too are tried last and one at a time, noting each of their
   last moves first. One at which that ends twice is left out by the start after that.
+- Answers that came after a move that is left out go with it, since they were to
+  questions that may never be asked now. What holds whatever is asked stays: that
+  somebody watched, left or conceded, or said how much they want to be asked.
 - `crash` checks all of this from outside, with a server that is killed and players
   that compare what they are shown before and after.
 
