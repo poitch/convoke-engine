@@ -46,6 +46,8 @@ const SLICE: Duration = Duration::from_millis(50);
 /// Who is there, and how they are told of things.
 #[derive(Default)]
 struct Room {
+    /// What its server calls this game, for messages about it.
+    name: String,
     viewers: Vec<Viewer>,
     /// While a game is made again from its diary nobody is shown anything. Only its log is written.
     quiet: bool,
@@ -71,8 +73,6 @@ pub enum Pace {
 }
 
 pub struct Live {
-    /// What its server calls this game, for messages about it.
-    name: String,
     game: Game,
     room: Arc<Mutex<Room>>,
     send: Send,
@@ -181,6 +181,11 @@ fn view(vm: &mut Vm, game: &V, who: &Viewer, asked: bool) -> R<String> {
     out
 }
 
+/// What so many people are shown if their views cannot be made. What else there is to tell them is told.
+fn no_view(name: &str, why: &str, n: usize) -> Vec<String> {
+    eprintln!("[engine] {name}: no view: {why}");
+    vec![String::new(); n]
+}
 /// A view as it stands in a message. Without one, whoever reads that goes on with the last.
 fn or_null(view: &str) -> &str {
     if view.is_empty() { "null" } else { view }
@@ -303,17 +308,29 @@ fn question(vm: &mut Vm, game: &V, q: &Question, seat: u32, view: &str) -> R<(&'
     })
 }
 
+/// Which turn it is, for a line of the log. The line is told without that if it cannot be found out.
+fn turn(vm: &mut Vm, game: &V, name: &str) -> Option<String> {
+    let t = host::call_static(vm, "mage.util.CardUtil", "getTurnInfo", std::slice::from_ref(game));
+    match t.and_then(|t| if t.is_null() { Ok(None) } else { vm.str(&t).map(Some) }) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[engine] {name}: no turn: {}", vm.describe(&e));
+            None
+        }
+    }
+}
+
 /// Tells everyone what the game reports while it runs.
 fn hear(vm: &mut Vm, game: &V, room: &Mutex<Room>, send: &Send, kind: Sym, a: &[V]) -> R<()> {
-    let (viewers, quiet, clock) = {
+    let (name, viewers, quiet, clock) = {
         let r = lock(&room);
-        (r.viewers.clone(), r.quiet, r.clock)
+        (r.name.clone(), r.viewers.clone(), r.quiet, r.clock)
     };
     let text = a.iter().find_map(|x| if let V::Str(t) = x { Some(t.clone()) } else { None });
     if kind.str() == "informPlayer" {
         if let (Some(V::Id(p)), Some(t), false) = (a.first(), text, quiet) {
             for w in viewers.iter().filter(|w| w.player == Some(*p)) {
-                let seen = views(vm, game, std::slice::from_ref(w), None)?.remove(0);
+                let seen = views(vm, game, std::slice::from_ref(w), None).unwrap_or_else(|e| no_view(&name, &vm.describe(&e), 1)).remove(0);
                 send(&w.user, "GAME_INFORM_PERSONAL", &message(&seen, Some(&t), ""));
             }
         }
@@ -333,8 +350,7 @@ fn hear(vm: &mut Vm, game: &V, room: &Mutex<Room>, send: &Send, kind: Sym, a: &[
         (k @ ("INFO" | "STATUS"), Some(t)) if !t.is_empty() => {
             let mut flags = a.iter().filter_map(|x| if let V::Bool(b) = x { Some(*b) } else { None });
             let (timed, with_turn) = (flags.next().unwrap_or(true), flags.next().unwrap_or(true));
-            let turn = host::call_static(vm, "mage.util.CardUtil", "getTurnInfo", std::slice::from_ref(game))?;
-            let turn = if with_turn && !turn.is_null() { Some(vm.str(&turn)?) } else { None };
+            let turn = if with_turn { turn(vm, game, &name) } else { None };
             let line = chat("", &t, if k == "INFO" { "BLACK" } else { "ORANGE" }, "GAME", turn.as_deref(), timed.then(|| clock.unwrap_or_else(now)));
             viewers.iter().for_each(|w| send(&w.user, "CHATMESSAGE", &line));
         }
@@ -359,7 +375,10 @@ fn cause(vm: &mut Vm, a: &[V]) -> String {
 /// The same for those who follow it at a desk.
 fn show(vm: &mut Vm, game: &V, desk: &Mutex<Desk>, kind: Sym, a: &[V]) -> R<()> {
     let mut d = lock(desk);
-    d.tick(vm, game)?;
+    // What is said is told even if this cannot be found out, as being of the last turn that is known.
+    if let Err(e) = d.tick(vm, game) {
+        eprintln!("[engine] {}: no turn: {}", d.name, vm.describe(&e));
+    }
     if kind.str() == "shuffled" {
         d.shuffled(&a.iter().filter_map(|x| if let V::Id(id) = x { Some(*id) } else { None }).collect());
         return Ok(());
@@ -437,7 +456,7 @@ impl Live {
         let (to, it) = (desk.clone(), l.game.game.clone());
         l.game.vm.tap = Some(Arc::new(move |vm, kind, a| {
             if let Err(e) = show(vm, &it, &to, kind, a) {
-                eprintln!("[engine] could not show {kind}: {}", vm.describe(&e));
+                eprintln!("[engine] {}: could not show {kind}: {}", lock(&to).name, vm.describe(&e));
             }
             unless_deserted(vm, &it, a, &seats, &people)
         }));
@@ -463,12 +482,12 @@ impl Live {
         game.vm.tap = Some(Arc::new(move |vm, kind, a| {
             // A view that cannot be made is not the game's trouble.
             if let Err(e) = hear(vm, &it, &who, &to, kind, a) {
-                eprintln!("[engine] could not tell of {kind}: {}", vm.describe(&e));
+                eprintln!("[engine] {}: could not tell of {kind}: {}", lock(&who).name, vm.describe(&e));
             }
             unless_deserted(vm, &it, a, &seats, &people)
         }));
         let longest = if users.contains(&None) { LONGEST * 15 } else { LONGEST };
-        Live { name: String::new(), game, room, send, longest, pace: None, late: false, asked: None, failures: 0, ended: None, desk: None, scribe: None, goals: vec![], manners: vec![], skips: vec![], always: vec![], trails: vec![], looked: None, round: None, free: (0, Instant::now()), began: None, more: false, moves: 0 }
+        Live { game, room, send, longest, pace: None, late: false, asked: None, failures: 0, ended: None, desk: None, scribe: None, goals: vec![], manners: vec![], skips: vec![], always: vec![], trails: vec![], looked: None, round: None, free: (0, Instant::now()), began: None, more: false, moves: 0 }
     }
     pub fn vm(&mut self) -> &mut Vm {
         &mut self.game.vm
@@ -495,7 +514,10 @@ impl Live {
         if let Some(d) = &self.desk {
             lock(d).name = name.clone();
         }
-        self.name = name;
+        lock(&self.room).name = name;
+    }
+    fn name(&self) -> String {
+        lock(&self.room).name.clone()
     }
     /// Shows nobody anything from here on, while the past is made again. `loud` is the way back.
     pub fn quiet(&mut self) {
@@ -558,16 +580,12 @@ impl Live {
         }
     }
     fn views(&mut self, all: &[Viewer], asked: Option<u32>) -> Vec<String> {
-        self.aside(|vm, game| views(vm, game, all, asked)).unwrap_or_else(|e| {
-            eprintln!("[engine] no view: {e}");
-            vec![String::new(); all.len()]
-        })
+        self.aside(|vm, game| views(vm, game, all, asked)).unwrap_or_else(|e| no_view(&self.name(), &e, all.len()))
     }
-    /// Sends everyone the same kind of message, each with their own view in it. One that would be
-    /// nothing but a view that could not be made is not sent.
-    fn tell(&mut self, method: &str, data: impl Fn(String) -> String) {
+    /// Shows everyone the game.
+    fn tell(&mut self, method: &str) {
         let all = self.everyone();
-        self.tell_these(&all, method, data);
+        self.tell_these(&all, method, |v| v);
     }
     /// Says how the game has ended.
     fn tell_end(&mut self, all: &[Viewer]) {
@@ -575,6 +593,8 @@ impl Live {
             self.tell_these(all, "GAME_OVER", |v| message(&v, Some(&how), ""));
         }
     }
+    /// Sends these the same kind of message, each with their own view in it. One that would be nothing
+    /// but a view that could not be made is not sent.
     fn tell_these(&mut self, all: &[Viewer], method: &str, data: impl Fn(String) -> String) {
         if self.desk.is_some() || lock(&self.room).quiet {
             return;
@@ -593,10 +613,8 @@ impl Live {
         if self.desk.is_some() {
             return;
         }
-        let turn = if kind == "TALK" { None } else { self.aside(|vm, g| {
-            let t = host::call_static(vm, "mage.util.CardUtil", "getTurnInfo", std::slice::from_ref(g))?;
-            vm.str(&t)
-        }).ok() };
+        let name = self.name();
+        let turn = if kind == "TALK" { None } else { self.aside(|vm, g| Ok(turn(vm, g, &name))).ok().flatten() };
         let clock = lock(&self.room).clock;
         let line = chat(user, text, color, kind, turn.as_deref(), Some(clock.unwrap_or_else(now)));
         self.everyone().iter().for_each(|w| (self.send)(&w.user, "CHATMESSAGE", &line));
@@ -611,7 +629,7 @@ impl Live {
             });
             self.say("", &format!("{} has joined the game", name.unwrap_or(w.user)), "ORANGE", "GAME");
         }
-        self.tell("GAME_INIT", |v| v);
+        self.tell("GAME_INIT");
         let s = self.timed(Game::start);
         self.settle(s);
         self.show();
@@ -812,7 +830,7 @@ impl Live {
         let n = self.number();
         let Some((seat, me)) = self.seat_asked().zip(q.as_ref().map(|q| q.player)) else {
             if let Err(e) = self.aside(|vm, g| lock(&d).show(vm, g, None, false, None)) {
-                eprintln!("[engine] {}: could not show the game: {e}", self.name);
+                eprintln!("[engine] {}: could not show the game: {e}", self.name());
             }
             return None;
         };
@@ -865,10 +883,10 @@ impl Live {
                 }
                 return said;
             }
-            Err(e) => eprintln!("[engine] {}: could not show {:?}: {e}", self.name, q.as_ref().map(|q| (q.kind, &q.text))),
+            Err(e) => eprintln!("[engine] {}: could not show {:?}: {e}", self.name(), q.as_ref().map(|q| (q.kind, &q.text))),
         }
         if let Err(e) = self.aside(|vm, g| lock(&d).show(vm, g, q.as_ref().map(|q| (q, to, n)), true, None)) {
-            eprintln!("[engine] {}: could not show it as it is: {e}", self.name);
+            eprintln!("[engine] {}: could not show it as it is: {e}", self.name());
         }
         None
     }
@@ -950,7 +968,7 @@ impl Live {
         let next = first.or_else(|| self.wanted());
         if next.is_none() {
             // Whatever can be picked has to lead somewhere, so this is a fault of ours.
-            eprintln!("[engine] {}: nothing comes of {picks:?} for {:?} {}", self.name, sent.kind, sent.text);
+            eprintln!("[engine] {}: nothing comes of {picks:?} for {:?} {}", self.name(), sent.kind, sent.text);
             lock(&d).ask_again(seat);
             self.sorry("That could not be done.");
         }
@@ -1050,7 +1068,7 @@ impl Live {
                         self.settle_manner(seat, Manner { ends: true, ..self.manners[seat] }, || {});
                     }
                 }
-                Err(e) => eprintln!("[engine] {}: cannot pass for them: {e}", self.name),
+                Err(e) => eprintln!("[engine] {}: cannot pass for them: {e}", self.name()),
             }
         }
         self.tell_passing(seat);
@@ -1091,7 +1109,7 @@ impl Live {
         if !fight && !ask::is_priority(&q) {
             return None;
         }
-        let (at, top) = self.spot(me, all).map_err(|e| eprintln!("[engine] {}: cannot pass for them: {e}", self.name)).ok()?;
+        let (at, top) = self.spot(me, all).map_err(|e| eprintln!("[engine] {}: cannot pass for them: {e}", self.name())).ok()?;
         if fight {
             let past = at.active == me && self.skips[seat].as_ref().is_some_and(|s| s.is_past_fighting(at.turn));
             // Unless some have to.
@@ -1264,7 +1282,7 @@ impl Live {
                 Ok(Next::Wait) => {}
                 Ok(Next::Over) => drop(goals.remove(at)),
                 Err(e) => {
-                    eprintln!("[engine] {}: {:?}: {e}", self.name, goals[at]);
+                    eprintln!("[engine] {}: {:?}: {e}", self.name(), goals[at]);
                     goals.remove(at);
                 }
             }
@@ -1292,7 +1310,7 @@ impl Live {
                 Status::Over => {
                     let g = self.game.game.clone();
                     let how = self.game.text(&g, "getWinner");
-                    self.tell("GAME_UPDATE", |v| v);
+                    self.tell("GAME_UPDATE");
                     return self.finish(&how);
                 }
                 Status::Deserted => return self.finish(DESERTED),
@@ -1304,7 +1322,7 @@ impl Live {
                     // It was said before if the past is made again.
                     let quiet = lock(&self.room).quiet;
                     if !quiet {
-                        eprintln!("[engine] {}: {e}", self.name);
+                        eprintln!("[engine] {}: {e}", self.name());
                     }
                     self.failures += 1;
                     let why = e.lines().next().unwrap_or("");
@@ -1361,7 +1379,7 @@ impl Live {
             let V::Id(c) = vm.call_str(&p, "getTurnControlledBy", &[])? else { return Err(vm.npe("who is asked")) };
             Ok(c)
         }).unwrap_or_else(|e| {
-            eprintln!("[engine] {e}");
+            eprintln!("[engine] {}: {e}", self.name());
             q.player
         });
         let asked = all.iter().find(|w| w.player == Some(to)).map(|w| w.id);
@@ -1377,14 +1395,14 @@ impl Live {
             let step = if step.is_null() { String::new() } else { format!("{} - ", vm.str(&step)?) };
             Ok(format!("{step}Waiting for {}", vm.str(&name)?))
         }).unwrap_or_else(|e| {
-            eprintln!("[engine] {e}");
+            eprintln!("[engine] {}: {e}", self.name());
             "Waiting".into()
         });
         let seen = self.views(&all, asked);
         for (w, seen) in all.iter().zip(&seen).filter(|w| Some(w.0.id) == asked) {
             let sent = self.aside(|vm, g| question(vm, g, q, to, seen));
             let (method, data) = sent.unwrap_or_else(|e| {
-                eprintln!("[engine] question {} {:?}: {e}", q.kind, q.text);
+                eprintln!("[engine] {}: question {} {:?}: {e}", self.name(), q.kind, q.text);
                 ("GAME_ASK", message(seen, Some(&q.text), ""))
             });
             self.asked = Some((w.user.clone(), method, q.text.clone()));
@@ -1399,6 +1417,44 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_said_is_told_even_if_no_view_can_be_made() {
+        // Nothing of XMage is there, so neither a view nor the turn is to be had.
+        let dir = std::env::temp_dir().join(format!("java-heard-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("t")).unwrap();
+        std::fs::write(dir.join("t/Kind.java"), "package t; public enum Kind { INFO, UPDATE }").unwrap();
+        let mut vm = Vm::new(crate::vm::program::Program::new(&[dir.clone()]));
+        let kinds = vm.prog.find_str("t.Kind").unwrap();
+        let viewers = [("ann", Some(1)), ("bob", Some(2)), ("eve", None)].map(|(u, player)| Viewer { user: u.into(), id: 10, player });
+        let room = Mutex::new(Room { name: "a game".into(), viewers: viewers.into(), ..Default::default() });
+        let heard: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> = Default::default();
+        let to = heard.clone();
+        let send: Send = Arc::new(move |user, method, data| lock(&to).push((user.into(), method.into(), serde_json::from_str(data).unwrap())));
+        let mut hears = |kind: &str, a: &[V]| {
+            let r = hear(&mut vm, &V::Null, &room, &send, crate::java::sym::intern(kind), a);
+            (r.is_ok(), std::mem::take(&mut *lock(&heard)))
+        };
+
+        let (ok, all) = hears("informPlayer", &[V::Id(2), V::str("a card")]);
+        assert!(ok && all.len() == 1 && (all[0].0.as_str(), all[0].1.as_str()) == ("bob", "GAME_INFORM_PERSONAL"), "{all:?}");
+        assert!(all[0].2["message"] == "a card" && all[0].2["gameView"].is_null(), "{all:?}");
+        let (ok, all) = hears("fireTableEvent", &[V::Enum(kinds, 0), V::str("a line")]);
+        assert!(ok && all.iter().map(|x| x.0.as_str()).eq(["ann", "bob", "eve"]), "{all:?}");
+        assert!(all.iter().all(|x| x.1 == "CHATMESSAGE" && x.2["message"] == "a line" && x.2.get("turnInfo").is_none()), "{all:?}");
+        // This would be nothing but the view.
+        let (ok, all) = hears("fireTableEvent", &[V::Enum(kinds, 1)]);
+        assert!(!ok && all.is_empty(), "{all:?}");
+        // By the engine's own protocol, whoever has seen nothing yet is told once there is something to see,
+        // or once it is over.
+        let desk = Mutex::new(Desk::new(false));
+        lock(&desk).begin(&[1, 2], &["ann".into(), "bob".into()], 0);
+        assert!(show(&mut vm, &V::Null, &desk, crate::java::sym::intern("fireTableEvent"), &[V::Enum(kinds, 0), V::str("a line")]).is_ok());
+        let heard = crate::desk::tests::join(&mut lock(&desk), 0);
+        lock(&desk).gone("broken");
+        assert_eq!(lock(&heard)[0].events[0].words[0].text, "a line");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn messages_are_json() {

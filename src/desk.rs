@@ -360,31 +360,41 @@ impl Desk {
     }
     /// The game is gone, without there being anything more to see of it.
     pub fn gone(&mut self, why: &str) {
-        self.wake();
-        self.told();
         if self.over.is_none() {
             self.end(vec![], why);
         }
+        self.speak();
+    }
+    /// Tells what was said, and how the game has ended if it has, without showing it.
+    fn speak(&mut self) {
+        self.wake();
+        self.told();
         for i in 0..self.eyes.len() {
-            let (e, o) = (&mut self.eyes[i], self.over.as_ref().unwrap());
-            if e.over || e.followers.is_empty() {
+            let e = &mut self.eyes[i];
+            let fresh = e.stream == 0;
+            // Whoever has not been shown anything yet gets all of it at once, when there is something to see.
+            // Whoever has, and is away, finds this when they come back.
+            if e.over || fresh && (e.followers.is_empty() || self.over.is_none()) {
                 continue;
             }
-            let fresh = e.stream == 0;
             if fresh {
                 e.begin(&self.seats, self.log.len());
             }
-            e.over = true;
-            let events = if fresh { e.told(&self.log) } else { e.new_lines() };
-            let mut u = Update { no_ask: e.asked.take().is_some(), events, ..Default::default() };
+            // What a thing was before may not be known of it now, so the lines name nobody but the players.
+            let mut u = Update { events: if fresh { e.told(&self.log) } else { e.new_lines(self.seats.len() as u32) }, ..Default::default() };
             if fresh {
                 // Those that it speaks of. There is no more to be seen of them.
                 let players = (1..).zip(&self.names).map(|(id, name)| Player { id, name: Some(name.clone()), ..Default::default() });
                 e.now = State { whole: true, players: players.collect(), ..Default::default() };
                 u.state = e.now.clone().into();
             }
-            u.over = over(o, &e.numbers).into();
-            e.send(u);
+            if let Some(o) = &self.over {
+                (e.over, u.no_ask) = (true, e.asked.take().is_some());
+                u.over = over(o, &e.numbers).into();
+            }
+            if !u.events.is_empty() || u.over.is_set() {
+                e.send(u);
+            }
         }
     }
     /// What somebody has who looks from here, with all the cards, and what things are called there.
@@ -412,8 +422,17 @@ impl Desk {
 
     /// Shows everyone who follows it how the game is now. `q` is the open question, with whoever has
     /// to answer it and its number. One that cannot be read is put as yes or no, if it is `odd`. If `say`
-    /// has an answer to it, that is all that comes of this: nobody is shown anything.
+    /// has an answer to it, that is all that comes of this: nobody is shown anything. If the game cannot
+    /// be read, they are told what there is to tell without it.
     pub fn show(&mut self, vm: &mut Vm, game: &V, q: Option<(&Question, u32, u32)>, odd: bool, say: Option<Say>) -> R<Option<Said>> {
+        let out = self.read(vm, game, q, odd, say);
+        // A question that cannot be read is tried again as an odd one.
+        if out.is_err() && !self.quiet && (odd || q.is_none()) {
+            self.speak();
+        }
+        out
+    }
+    fn read(&mut self, vm: &mut Vm, game: &V, q: Option<(&Question, u32, u32)>, odd: bool, say: Option<Say>) -> R<Option<Said>> {
         self.wake();
         self.tick(vm, game)?;
         let to = q.and_then(|q| self.seats.iter().position(|p| *p == q.1));
@@ -545,7 +564,7 @@ impl Desk {
             state::renumber_ask(&mut a, &mut number);
             a
         });
-        let mut u = Update { events: if fresh { e.told(&self.log) } else { e.new_lines() }, ..Default::default() };
+        let mut u = Update { events: if fresh { e.told(&self.log) } else { e.new_lines(e.last) }, ..Default::default() };
         if fresh {
             u.state = State { cards, ..new.clone() }.into();
         } else {
@@ -645,11 +664,12 @@ impl Eye {
         let n = log.len().saturating_sub(self.behind);
         log.iter().take(n).zip(self.given.iter().skip(self.given.len().saturating_sub(n))).map(|(x, last)| self.line(x, *last)).collect()
     }
-    /// What has been said since anybody here was last told anything, which they are now.
-    fn new_lines(&mut self) -> Vec<Event> {
-        self.given.extend(std::iter::repeat_n(self.last, std::mem::take(&mut self.behind)));
+    /// What has been said since anybody here was last told anything, which they are now. The lines give
+    /// numbers up to `last`.
+    fn new_lines(&mut self, last: u32) -> Vec<Event> {
+        self.given.extend(std::iter::repeat_n(last, std::mem::take(&mut self.behind)));
         self.given.drain(..self.given.len().saturating_sub(LOG));
-        std::mem::take(&mut self.news).iter().map(|x| self.line(x, self.last)).collect()
+        std::mem::take(&mut self.news).iter().map(|x| self.line(x, last)).collect()
     }
     /// A line as it is told here. What it names has its number, if that is not a later one than `last`:
     /// what got one since may have come out of a hand or a library, and nobody can tell that it was in there.
@@ -895,6 +915,69 @@ pub mod tests {
             assert_eq!((players, named(u)), (vec![(1, "ann"), (2, "bob")], vec![("ann", 1)]));
             assert_eq!((&u.over.winners[..], u.over.text.as_str()), (&[2][..], "bob won"));
         }
+    }
+
+    #[test]
+    fn what_is_said_is_told_even_if_the_game_cannot_be_read() {
+        // It has nothing of XMage.
+        let mut vm = Vm::new(crate::vm::program::Program::new(&[]));
+        let mut d = Desk::new(false);
+        d.begin(&[7, 8], &["ann".into(), "bob".into()], 0);
+        let ann = join(&mut d, 0);
+        d.look(0, 1, &Moment::of(Default::default(), vec![]), None);
+        lock(&ann).clear();
+        let bob = join(&mut d, 1);
+        d.tell(Kind::KIND_LOG, "a line", None);
+        d.tell(Kind::KIND_ERROR, "a word", Some(7));
+        // The lines, whether there is a state, and how it ended, of each update that they were sent.
+        let mut shows = |d: &mut Desk, q: Option<&Question>, odd: bool| {
+            assert!(d.show(&mut vm, &V::Null, q.map(|q| (q, 7, 1)), odd, None).is_err());
+            [&ann, &bob].map(|heard| {
+                let line = |e: &Event| e.words.iter().map(|w| w.text.as_str()).collect::<String>();
+                std::mem::take(&mut *lock(heard)).iter().map(|u| (u.events.iter().map(line).collect::<Vec<_>>().join(", "), u.state.is_set(), u.over.text.clone())).collect::<Vec<_>>()
+            })
+        };
+        let said = |lines: &str, state: bool, over: &str| vec![(lines.to_string(), state, over.to_string())];
+        // Nobody is told of the past while it is made again, nor before the question has been tried as an odd one.
+        d.quiet = true;
+        assert_eq!(shows(&mut d, None, false), [vec![], vec![]]);
+        d.quiet = false;
+        let q = Question { kind: crate::java::sym::intern("ask"), text: "Yes?".into(), player: 7, args: vec![], by: None };
+        assert_eq!(shows(&mut d, Some(&q), false), [vec![], vec![]]);
+        // Bob has not been shown anything yet, and will be told of it with the first that there is to see.
+        assert_eq!(shows(&mut d, Some(&q), true), [said("a line, a word", false, ""), vec![]]);
+        assert_eq!(shows(&mut d, None, false), [vec![], vec![]]);
+        d.end(vec![8], "bob won");
+        assert_eq!(shows(&mut d, None, false), [said("", false, "bob won"), said("a line", true, "bob won")]);
+        // And that only once.
+        assert_eq!(shows(&mut d, None, false), [vec![], vec![]]);
+        d.gone("broken");
+        assert_eq!(shows(&mut d, None, false), [vec![], vec![]]);
+    }
+
+    #[test]
+    fn what_is_said_of_a_game_that_cannot_be_read_waits_for_who_is_away_and_names_only_players() {
+        let mut d = Desk::new(false);
+        d.begin(&[7, 8], &["ann".into(), "bob".into()], 0);
+        let first = join(&mut d, 0);
+        d.look(0, 1, &Moment::of(Default::default(), vec![Object { id: 10, zone: Some(Zone::ZONE_BATTLEFIELD.into()), ..Default::default() }]), None);
+        let was = lock(&first)[0].clone();
+        d.unfollow(Arc::as_ptr(&first) as u64, 1);
+        // It may lie face down by now, which nobody could tell.
+        d.tell(Kind::KIND_LOG, &format!("<font color='#20B2AA'>ann</font> turns <font object_id='{}'>it</font> over", id_text(10, 0)), None);
+        d.speak();
+        d.end(vec![8], "bob won");
+        d.speak();
+        let back: Arc<Mutex<Vec<Update>>> = Default::default();
+        let to = back.clone();
+        let out: Out = Arc::new(move |p| if let Some(What::Update(u)) = Packet::decode_from_slice(&p[4..]).unwrap().what { lock(&to).push(*u) });
+        assert!(d.follow(0, Follower { peer: 5, game: 1, out }, was.stream, was.n));
+        let back = std::mem::take(&mut *lock(&back));
+        assert_eq!(back.iter().map(|u| (named(u), u.over.text.as_str())).collect::<Vec<_>>(), [(vec![("ann", 1)], ""), (vec![], "bob won")]);
+        // The same for somebody who has seen nothing yet.
+        let later = join(&mut d, 0);
+        let u = &lock(&later)[0];
+        assert_eq!((u.state.objects.len(), named(u), u.over.text.as_str()), (1, vec![("ann", 1)], "bob won"));
     }
 
     #[test]
