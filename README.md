@@ -20,10 +20,13 @@ first and replaces the second. See `docs/design.md`.
 It reads XMage's Java source, so it needs a checkout, and no Java:
 
 ```sh
-scripts/sources ../xmage "$(cat xmage.version)"
-export XMAGE_SRC=../xmage
+export XMAGE_SRC="../xmage-$(cut -c 1-12 xmage.version)"
+scripts/sources "$XMAGE_SRC" "$(cat xmage.version)"
 cargo run --release -- serve            # 127.0.0.1:17200
 ```
+
+An engine reads a card when a game first needs it. So leave those sources as they are while it runs,
+and give a newer version a directory of its own.
 
 There is no password, unless you set `ENGINE_KEY`. Convoke sends it if it has the same one set.
 Set `BRIDGE_HOST` to listen elsewhere only where nothing but your own
@@ -76,18 +79,22 @@ computers as long as they had to think.
 - Every move notes how the game stood before it. A game that comes out differently,
   because the cards or the engine have changed since, is given up and not continued:
   let games end before upgrading. Its diary is moved to `lost`.
+- If a file cannot be read, a diary or a card, that does not make the game a lost one. Its diary
+  stays where it is for the next `serve`, and is no older by then. That one does not start if it
+  cannot tell which diaries there are.
 - A move that brings the server down time and again is left out. If that does not help, or it
   is the very first one, the game is given up, so it cannot go on for ever.
 - Lines of chat are not kept. A power cut can also cost the last moves, and then the
   game is a little further back.
-
 - While the disk cannot be written, games go on and what is missing is kept in memory.
   It is written as soon as that is possible, but would not survive a crash until then.
 
 The files hold the players' decks. One is deleted an hour after its game has ended, or when
 nobody has played it for 24 hours, not counting those the server was down. It goes at once when
 the game is stopped or its table removed, and, by the bridge's protocol, when everybody has left it.
-With `--keep` it is moved to `over` instead.
+With `--keep` it is moved to `over` instead. A server that starts within that hour tries once to
+have the ended game again, for whoever missed the end. Those that are on come first, except one that
+the last server went down with as it came back.
 
 ## How it is doing
 
@@ -103,7 +110,11 @@ One engine should carry a thousand games or so on a machine like a Mac mini (rec
 ## Upgrading
 
 `convoke-engine drain` has an engine take no new tables. When `status` says it has no games, stop
-it and start the new one. `--undo` takes that back.
+it and start the new one. `--undo` takes that back. With `--diary` an engine that goes down before
+its last game is over takes no new ones after that either.
+
+If the new version is for other sources of XMage's, fetch those into a directory of their own first, as
+above.
 
 ## Several engines
 
@@ -116,9 +127,12 @@ behind one address comes in a later change.
 
 | | |
 |---|---|
-| `serve` | host games; `--threads n`, `--name name`, `--diary dir`, `--keep`, and `--sleep secs` for how long a game waits before it is packed away |
+| `serve` | host games; `--port n`, `--threads n`, `--name name`, `--diary dir`, `--keep`, and `--sleep secs` for how long a game waits before it is packed away |
 | `status` | how an engine is doing, `--at host:port` |
 | `drain` | have an engine take no new tables, `--at host:port`; `--undo` |
+
+`status` and `drain` ask the engine at `BRIDGE_HOST` and `BRIDGE_PORT` unless there is an `--at`. What
+`serve` cannot make sense of, on the command line or in the environment, keeps it from starting.
 
 For finding mistakes in the engine, `CHECK=1` runs the Java behind each shortcut of `src/vm/fast.rs` as
 well, and stops where the two differ. `STRESS=20000` packs a game away and takes it out again each time

@@ -1,4 +1,5 @@
 //! The other end of the wire, by the old protocol: one question to an engine.
+use crate::flags::setting;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -17,11 +18,6 @@ pub fn dial(addr: &str) -> std::io::Result<TcpStream> {
     }
     Err(why)
 }
-/// What the environment says about this. One that is there and empty says nothing: that is how Docker
-/// Compose passes on what was not set.
-pub fn setting(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
-}
 
 /// Asks a server one thing that needs no login.
 pub fn ask(addr: &str, op: Value) -> Res<Value> {
@@ -29,7 +25,7 @@ pub fn ask(addr: &str, op: Value) -> Res<Value> {
     out.set_read_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
     let mut from = BufReader::new(out.try_clone().map_err(|e| e.to_string())?);
     // It says that it wants no events. Some may come before that is read.
-    let hello = json!({"op": "hello", "key": setting("ENGINE_KEY"), "events": false});
+    let hello = json!({"op": "hello", "key": setting("ENGINE_KEY")?, "events": false});
     let mut result = Value::Null;
     for (id, mut v) in [hello, op].into_iter().enumerate() {
         let what = v["op"].as_str().unwrap_or("").to_string();

@@ -4,6 +4,7 @@
 //! game stood before it, so that one which comes out differently is noticed.
 use crate::auto::Manner;
 use crate::desk::{Desk, Lap};
+use crate::disk;
 use crate::game::{Deck, Game, Line, Rules, Seat};
 use crate::java::sym::{intern, Sym};
 use crate::live::{self, Live, Pace, Recall};
@@ -33,8 +34,12 @@ pub const STANDING: &[&str] = &[
 ];
 
 /// Something somebody did to a game.
+#[derive(Clone, PartialEq, Debug)]
 pub enum Move {
-    Answer(Answer),
+    Bool(bool),
+    Int(i32),
+    /// Nothing at all is an answer to some choices.
+    Text(Option<String>),
     /// An answer that names a thing in the game.
     Named(String),
     /// Mana of a colour, from that player's pool.
@@ -52,10 +57,10 @@ impl Move {
         let word = v.as_str().map(str::to_string);
         let of = |key: &str| r.get(key).and_then(Value::as_str).map(str::to_string);
         Ok(match r.get("kind").and_then(Value::as_str).ok_or("missing kind")? {
-            "uuid" => word.map_or(Move::Answer(Answer::Text(None)), Move::Named),
-            "boolean" => Move::Answer(Answer::Bool(v.as_bool().ok_or("missing value")?)),
-            "integer" => Move::Answer(Answer::Int(v.as_i64().or_else(|| v.as_str()?.parse().ok()).ok_or("missing value")? as i32)),
-            "string" => Move::Answer(Answer::Text(word)),
+            "uuid" => word.map_or(Move::Text(None), Move::Named),
+            "boolean" => Move::Bool(v.as_bool().ok_or("missing value")?),
+            "integer" => Move::Int(v.as_i64().or_else(|| v.as_str()?.parse().ok()).ok_or("missing value")? as i32),
+            "string" => Move::Text(word),
             "manaType" => {
                 let color = word.filter(|c| MANA.contains(&c.as_str())).ok_or("no such mana")?;
                 Move::Mana(intern(&color), of("playerId").ok_or("missing playerId")?)
@@ -74,6 +79,20 @@ impl Move {
             k => return Err(format!("unknown send kind {k}")),
         })
     }
+    /// The same the other way round.
+    pub fn write(&self) -> Value {
+        match self {
+            Move::Bool(b) => json!({"kind": "boolean", "value": b}),
+            Move::Int(n) => json!({"kind": "integer", "value": n}),
+            Move::Text(t) => json!({"kind": "string", "value": t}),
+            Move::Named(id) => json!({"kind": "uuid", "value": id}),
+            Move::Mana(color, from) => json!({"kind": "manaType", "value": color.str(), "playerId": from}),
+            Move::Act(what, about) => json!({"kind": "action", "value": what.str(), "data": about}),
+            Move::Settings(m) => json!({"kind": "settings", "value": m.write()}),
+            Move::Watch => json!({"kind": "watch"}),
+            Move::Leave => json!({"kind": "leave"}),
+        }
+    }
     /// Whether it holds whatever is asked just then: somebody comes or goes, or says how much they want to
     /// be asked. Any other is about the game as it was.
     fn holds(&self) -> bool {
@@ -81,7 +100,9 @@ impl Move {
     }
     pub fn make(self, l: &mut Live, user: &str) {
         match self {
-            Move::Answer(a) => l.answer(user, a),
+            Move::Bool(b) => l.answer(user, Answer::Bool(b)),
+            Move::Int(n) => l.answer(user, Answer::Int(n)),
+            Move::Text(t) => l.answer(user, Answer::Text(t)),
             Move::Named(id) => l.answer(user, l.named(&id)),
             Move::Mana(color, from) => {
                 if let Answer::Id(p) = l.named(&from) {
@@ -220,14 +241,22 @@ impl Mark {
 pub fn touched(path: &Path, last: std::time::SystemTime) {
     let _ = OpenOptions::new().append(true).open(path).and_then(|f| f.set_modified(last));
 }
-/// Opens a new file that nobody can read but whoever the engine runs as. A diary has the keys of the
-/// players in it, their decks, and what the rest of the game will be shuffled by.
+/// Opens a file that nobody can read but whoever the engine runs as, and makes it if there is none. A
+/// diary has the keys of the players in it, their decks, and what the rest of the game will be shuffled
+/// by.
+pub fn open(path: &Path) -> std::io::Result<File> {
+    private().open(path)
+}
+/// The same, with nothing in it.
 pub fn create(path: &Path) -> std::io::Result<File> {
+    private().truncate(true).open(path)
+}
+fn private() -> OpenOptions {
     let mut o = OpenOptions::new();
-    o.write(true).create(true).truncate(true);
+    o.write(true).create(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    o.open(path)
+    o
 }
 /// Makes a directory like that, or makes one that is there already like that.
 pub fn enclose(dir: &Path) -> std::io::Result<()> {
@@ -241,6 +270,40 @@ pub fn enclose(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Why a game could not be had again.
+#[derive(Debug)]
+pub enum Fault {
+    /// A file that is there could not be read just then, which says nothing about the game.
+    Disk(String),
+    Game(String),
+}
+impl Fault {
+    fn disk(path: &Path, e: std::io::Error) -> Fault {
+        let why = format!("{}: {e}", path.display());
+        if e.kind() == std::io::ErrorKind::NotFound { Fault::Game(why) } else { Fault::Disk(why) }
+    }
+    /// Of a thread that went down with this.
+    pub fn of(down: Box<dyn std::any::Any + Send>) -> Fault {
+        down.downcast::<disk::Unread>().map_or("the engine fails".into(), |u| Fault::Disk(u.0))
+    }
+}
+impl From<String> for Fault {
+    fn from(why: String) -> Fault {
+        Fault::Game(why)
+    }
+}
+impl From<&str> for Fault {
+    fn from(why: &str) -> Fault {
+        Fault::Game(why.into())
+    }
+}
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (Fault::Disk(why) | Fault::Game(why)) = self;
+        f.write_str(why)
+    }
+}
+
 /// The file is opened for each line and not kept open, since there can be more games than a
 /// process may have files.
 pub struct Diary {
@@ -250,18 +313,20 @@ pub struct Diary {
     owed: Vec<u8>,
     /// There is a file. Until there is, all of it is owed.
     begun: bool,
+    /// It says that the game has ended.
+    pub ended: bool,
 }
 impl Diary {
     pub fn begin(path: PathBuf, place: &Place, start: &Start) -> Diary {
         let mut first = start.write();
         first["place"] = place.write();
-        let mut d = Diary { path, owed: vec![], begun: false };
+        let mut d = Diary { path, owed: vec![], begun: false, ended: false };
         d.add(first);
         d
     }
     /// One that has been begun.
     pub fn at(path: PathBuf) -> Diary {
-        Diary { path, owed: vec![], begun: true }
+        Diary { path, owed: vec![], begun: true, ended: false }
     }
     fn add(&mut self, line: Value) {
         let owed = !self.owed.is_empty();
@@ -297,34 +362,34 @@ impl Diary {
     fn caught_up(&self) {
         eprintln!("[engine] {}: written down again, with what was missing", self.path.display());
     }
-    /// What is in the file.
-    fn written(&self) -> std::io::Result<Vec<u8>> {
-        if self.begun { std::fs::read(&self.path) } else { Ok(vec![]) }
-    }
     /// How long it is, so that `past` can leave out what comes later.
-    pub fn size(&self) -> std::io::Result<u64> {
-        let written = if self.begun { std::fs::metadata(&self.path)?.len() } else { 0 };
+    pub fn size(&self) -> Result<u64, Fault> {
+        let written = if self.begun { disk::patiently(|| std::fs::metadata(&self.path)).map_err(|e| Fault::disk(&self.path, e))?.len() } else { 0 };
         Ok(written + self.owed.len() as u64)
     }
     /// What is in its first `size` bytes.
-    pub fn past(&self, size: u64) -> Result<Past, String> {
-        let mut all = self.written().map_err(|e| format!("{}: {e}", self.path.display()))?;
+    pub fn past(&self, size: u64) -> Result<Past, Fault> {
+        let mut all = if self.begun { bytes(&self.path)? } else { vec![] };
         all.extend(&self.owed);
         all.truncate(size as usize);
         Past::read(&all)
     }
-    /// Written before the move is made, so that one that brings the server down is there too.
-    pub fn note(&mut self, user: &str, r: &Value, at: u64, mark: Option<Mark>) {
-        let mut line = json!({"user": user, "at": at});
-        for k in ["kind", "value", "data", "playerId", "loop"] {
-            if let Some(v) = r.get(k).filter(|v| !v.is_null() || k == "value") {
-                line[k] = v.clone();
-            }
-        }
-        if let Some(mark) = mark {
-            line["mark"] = mark.write();
+    /// Written before the move is made, so that one that brings the server down is there too. `lap` is the
+    /// loop it is a part of.
+    pub fn note(&mut self, user: &str, m: &Move, lap: Option<&Lap>, at: u64, mark: Option<Mark>) {
+        let mut line = m.write();
+        (line["user"], line["at"]) = (user.into(), at.into());
+        for (k, v) in [("loop", lap.map(Lap::write)), ("mark", mark.map(|m| m.write()))] {
+            v.into_iter().for_each(|v| line[k] = v);
         }
         self.add(line);
+    }
+    /// The game has ended. That is written once: only what came after the end can still be taken out, by
+    /// `cut`.
+    pub fn over(&mut self) {
+        if !std::mem::replace(&mut self.ended, true) {
+            self.remark(json!({"over": true}));
+        }
     }
     /// This move took too long, or too much memory, and was given up. How much that is depends on the
     /// machine and on what else was there, so it cannot be found out again.
@@ -337,6 +402,10 @@ impl Diary {
     }
     pub fn back(&mut self) {
         self.remark(json!({"back": true}));
+    }
+    /// That came to nothing, and it was no fault of the game's.
+    pub fn called_off(&mut self) {
+        self.remark(json!({"again": false}));
     }
     /// For a game under suspicion: the move that is about to be made again.
     pub fn doing(&mut self, i: usize) {
@@ -452,8 +521,8 @@ pub struct Past {
     by_cut: Went,
 }
 impl Past {
-    fn read(all: &[u8]) -> Result<Past, String> {
-        let mut lines = lines(all);
+    fn read(all: &[u8]) -> Result<Past, Fault> {
+        let mut lines = lines(all).map(|l| l.1);
         let start = lines.next().as_ref().and_then(Start::read).ok_or("this is not a game's diary")?;
         let (mut moves, mut by_cut): (Vec<Made>, _) = (vec![], Went::default());
         for l in lines {
@@ -482,22 +551,27 @@ impl Past {
     }
 }
 
-fn lines(all: &[u8]) -> impl Iterator<Item = Value> + '_ {
-    all.split(|b| *b == b'\n').map_while(|l| serde_json::from_slice(l).ok())
+/// What the lines of a diary say and how long they are, up to the first that is not whole.
+fn lines(all: &[u8]) -> impl Iterator<Item = (usize, Value)> + '_ {
+    all.split_inclusive(|b| *b == b'\n').map_while(|l| Some((l.len(), serde_json::from_slice(l.strip_suffix(b"\n")?).ok()?)))
+}
+fn bytes(path: &Path) -> Result<Vec<u8>, Fault> {
+    disk::patiently(|| std::fs::read(path)).map_err(|e| Fault::disk(path, e))
 }
 /// A diary that nobody is writing in.
 #[cfg(test)]
-pub fn read(path: &Path) -> Result<Past, String> {
-    Past::read(&std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
+pub fn read(path: &Path) -> Result<Past, Fault> {
+    Past::read(&bytes(path)?)
 }
 
 /// A game that was on when the server went down.
 pub struct Left {
     pub place: Place,
     pub start: Start,
-    pub size: u64,
     /// When something last happened in it.
     pub last: SystemTime,
+    /// It had ended by then.
+    pub over: bool,
     /// How often the server went down while this game was being made again.
     pub tries: usize,
     /// Which move it was at, if that was the same one the last two times. Once may be because it was
@@ -505,39 +579,77 @@ pub struct Left {
     pub doing: Option<usize>,
 }
 /// Finds the table a diary is of, and takes off a line that was being written when the server went
-/// down, or what a power cut left in place of the last ones.
-pub fn left(path: &Path) -> Result<Left, String> {
-    let e = |e: std::io::Error| e.to_string();
-    let last = std::fs::metadata(path).and_then(|m| m.modified()).map_err(e)?;
-    let all = std::fs::read(path).map_err(e)?;
-    let whole = |l: &&[u8]| l.starts_with(b"{") && l.ends_with(b"}\n");
-    let size = all.split_inclusive(|b| *b == b'\n').take_while(whole).map(|l| l.len()).sum::<usize>();
-    if size < all.len() {
-        let f = OpenOptions::new().write(true).open(path).map_err(e)?;
-        f.set_len(size as u64).and_then(|_| f.set_modified(last)).map_err(e)?;
-    }
-    let first = lines(&all[..size]).next().ok_or("its first line is missing")?;
+/// down, or what a power cut left in place of the last ones. What is written from now on comes after
+/// the last line that can be read.
+pub fn left(path: &Path) -> Result<Left, Fault> {
+    let e = |e| Fault::disk(path, e);
+    let last = disk::patiently(|| std::fs::metadata(path)?.modified()).map_err(e)?;
+    let all = bytes(path)?;
+    let mut lines = lines(&all);
+    let (mut size, first) = lines.next().ok_or("its first line is missing")?;
     let (place, start) = (Place::read(&first["place"]), Start::read(&first));
-    let (mut tries, mut before, mut doing) = (0, None, None);
-    // Moves start with their time, so only the few other lines are read.
-    for l in all[..size].split(|b| *b == b'\n').skip(1).filter(|l| [&b"{\"again\""[..], b"{\"back\"", b"{\"cut\"", b"{\"doing\""].iter().any(|k| l.starts_with(k))) {
-        match serde_json::from_slice::<Value>(l).unwrap_or_default() {
-            l if l["again"] == true => (tries, before, doing) = (tries + 1, doing, None),
-            l if l["back"] == true || l["cut"].is_u64() => (tries, before, doing) = (0, None, None),
-            l => doing = l["doing"].as_u64().map(|i| i as usize),
+    let (mut tries, mut before, mut doing, mut over) = (0usize, None, None, false);
+    for (long, l) in lines {
+        size += long;
+        if l["again"] == true {
+            (tries, before, doing) = (tries + 1, doing, None);
+        } else if l["again"] == false {
+            (tries, before, doing) = (tries.saturating_sub(1), None, before);
+        } else if l["back"] == true {
+            (tries, before, doing) = (0, None, None);
+        } else if l["cut"].is_u64() {
+            (tries, before, doing) = (0, None, None);
+        } else if l["over"] == true {
+            over = true;
+        } else if let Some(i) = l["doing"].as_u64() {
+            doing = Some(i as usize);
         }
     }
+    if size < all.len() {
+        eprintln!("[engine] {}: its last {} bytes are damaged, or were not written to their end, and are left out", path.display(), all.len() - size);
+        disk::patiently(|| {
+            let f = OpenOptions::new().write(true).open(path)?;
+            f.set_len(size as u64).and_then(|_| f.set_modified(last))
+        }).map_err(e)?;
+    }
     let doing = doing.filter(|_| doing == before);
-    Ok(Left { place: place.ok_or("it does not say which table it is of")?, start: start.ok_or("this is not a game's diary")?, size: size as u64, last, tries, doing })
+    Ok(Left { place: place.ok_or("it does not say which table it is of")?, start: start.ok_or("this is not a game's diary")?, last, over, tries, doing })
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     thread_local! {
         /// How many bytes the disk takes at once in this test, before it is full.
         pub static ROOM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+    /// The diary of a game in which nothing has happened, with the name of its file.
+    pub fn begun(path: &Path) -> Diary {
+        let name = path.file_stem().unwrap().to_string_lossy();
+        let start = Start { rules: Rules::commander(2), seats: vec![], seed: 1, secret: 1, room: 5, think: 6, at: 7 };
+        let place = Place { table: name.to_string(), game: name.into(), chat: "c".into(), owner: "ann".into(), watchable: true, keys: None };
+        Diary::begin(path.into(), &place, &start)
+    }
+    /// Every kind of move there is.
+    fn moves() -> Vec<Move> {
+        let act = |what: &str| Move::Act(intern(what), None);
+        vec![
+            Move::Mana(intern("RED"), "x".into()), Move::Text(None), act("UNDO"), Move::Settings(Manner { all: true, ..Default::default() }), Move::Int(-3), Move::Watch,
+            Move::Bool(true), Move::Bool(false), Move::Text(Some("a \"word\"".into())), Move::Named("y".into()), Move::Act(intern("REQUEST_AUTO_ANSWER_ID_YES"), Some("z".into())), act("CONCEDE"), Move::Leave,
+        ]
+    }
+
+    #[test]
+    fn a_move_is_read_as_it_was_written() {
+        let all = moves();
+        assert_eq!(all.iter().map(|m| Move::read(&m.write()).unwrap()).collect::<Vec<_>>(), all);
+        // Clients of the old protocol may also write a number as text, and name nothing.
+        let read = |v: Value| Move::read(&v).unwrap();
+        assert_eq!((read(json!({"kind": "integer", "value": "3"})), read(json!({"id": 4, "kind": "uuid", "value": null}))), (Move::Int(3), Move::Text(None)));
+        for (kind, value) in [("manaType", "PINK"), ("action", "PASS_PRIORITY_FOR_GOOD")] {
+            assert!(Move::read(&json!({"kind": kind, "value": value, "playerId": "x"})).is_err() && !crate::java::sym::is_known(value));
+        }
     }
 
     #[test]
@@ -548,14 +660,15 @@ mod tests {
         let path = std::env::temp_dir().join(format!("diary-{}.jsonl", std::process::id()));
         let place = Place { table: "t".into(), game: "g".into(), chat: "c".into(), owner: "ann".into(), watchable: true, keys: Some(Keys { open: true, seats: vec!["k".into(), "l".into()], watch: "w".into(), token: "t".into() }) };
         let mut d = Diary::begin(path.clone(), &place, &start);
-        for (i, r) in [json!({"id": 4, "kind": "manaType", "value": "RED", "playerId": "x"}), json!({"kind": "string", "value": null}), json!({"kind": "action", "value": "UNDO"}), json!({"kind": "settings", "value": Manner::default().write()}), json!({"kind": "integer", "value": "3", "loop": ["ann", 2, 7]}), json!({"kind": "watch"})].iter().enumerate() {
-            d.note("ann", r, 1_800_000_000 + i as u64, (i > 0).then_some(Mark { after: i, mark: u32::MAX, owed: vec![] }));
+        let (six, lap) = (&moves()[..6], Lap { who: "ann".into(), which: 2, round: 7 });
+        for (i, m) in six.iter().enumerate() {
+            d.note("ann", m, Some(&lap).filter(|_| i == 4), 1_800_000_000 + i as u64, (i > 0).then_some(Mark { after: i, mark: u32::MAX, owed: vec![] }));
         }
         let size = std::fs::metadata(&path).unwrap().len();
         // The server went down in the middle of a line.
         std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"user\":\"an").unwrap();
         let l = left(&path).unwrap();
-        assert_eq!((&l.place, l.size, l.start.write()), (&place, size, start.write()));
+        assert_eq!((&l.place, d.size().unwrap(), l.start.write()), (&place, size, start.write()));
         assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
         // What is noted of bringing it back does not make it a game that was played just now.
         let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(9000);
@@ -565,17 +678,23 @@ mod tests {
             assert!(left(&path).unwrap().last.duration_since(long_ago).unwrap().as_secs() < 2);
         }
         assert_eq!((left(&path).unwrap().tries, left(&path).unwrap().doing), (1, None));
+        // A time that came to nothing for another reason does not count, and those before it do.
+        for tries in [2, 1] {
+            if tries == 2 { d.again() } else { d.called_off() }
+            assert_eq!(left(&path).unwrap().tries, tries);
+        }
         // It was stopped at another move, and then it is the same one twice.
         d.again();
         (3..5).for_each(|i| d.doing(i));
         assert_eq!((left(&path).unwrap().tries, left(&path).unwrap().doing), (2, None));
         d.again();
+        d.called_off();
+        d.again();
         d.doing(4);
         let (past, l) = (read(&path).unwrap(), left(&path).unwrap());
         assert_eq!((l.tries, l.doing, past.moves.len()), (3, Some(4), 6));
         assert_eq!((past.start.seed, past.start.secret, past.start.seats[1].skill), (u64::MAX, 1 << 60 | 1, Some(6)));
-        let all: Vec<&Move> = past.moves.iter().map(|m| &m.m).collect();
-        assert!(matches!(all[..], [Move::Mana(_, _), Move::Answer(Answer::Text(None)), Move::Act(_, None), Move::Settings(m), Move::Answer(Answer::Int(3)), Move::Watch] if *m == Manner::default()));
+        assert!(past.moves.iter().map(|m| &m.m).eq(six));
         assert!(past.moves[1].at == Some(1_800_000_001) && past.moves[0].mark.is_none() && past.moves[4].mark == Some(Mark { after: 4, mark: u32::MAX, owed: vec![] }));
         assert_eq!((past.went(), d.past(size).unwrap().moves.len()), (Went { ended: 6, owed: vec![] }, 6));
         // It may have gone down at the start for all that the first move says, and not at the second.
@@ -584,13 +703,13 @@ mod tests {
             first.moves.truncate(n);
             assert_eq!(first.went().start(), if ended { Recall { pace: Some(Pace::InTime), told: ALL } } else { Recall::default() });
         }
-        d.note("ann", &json!({"kind": "watch"}), 1, None);
+        d.note("ann", &Move::Watch, None, 1, None);
         d.late(2);
         // What comes after those bytes is not there yet, though the whole diary has it.
         let late = |p: Past| p.moves.iter().map(|m| m.late).collect::<Vec<_>>();
         assert_eq!(late(d.past(size).unwrap()), [false; 6]);
         assert_eq!(late(read(&path).unwrap()), [false, false, true, false, false, false, false]);
-        assert_eq!(past.moves.iter().map(|m| m.lap.clone()).collect::<Vec<_>>(), [None, None, None, None, Some(Lap { who: "ann".into(), which: 2, round: 7 }), None]);
+        assert_eq!(past.moves.iter().map(|m| m.lap.clone()).collect::<Vec<_>>(), [None, None, None, None, Some(lap), None]);
         d.again();
         d.back();
         assert_eq!((left(&path).unwrap().tries, left(&path).unwrap().doing), (0, None));
@@ -610,7 +729,7 @@ mod tests {
         assert_eq!(ended(), (Some(2), 4));
         d.cut(1);
         assert_eq!(ended(), (None, 2));
-        d.note("ann", &json!({"kind": "string", "value": "x"}), 2, None);
+        d.note("ann", &Move::Bool(true), None, 2, None);
         d.cut(1);
         assert_eq!(ended(), (None, 2));
         // None had ended before the very first, but the start had.
@@ -619,21 +738,66 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         // Here nothing says that it had.
         let mut d = Diary::begin(path.clone(), &place, &start);
-        d.note("ann", &json!({"kind": "string", "value": "x"}), 2, None);
+        d.note("ann", &Move::Bool(true), None, 2, None);
         d.cut(0);
         assert_eq!(ended(), (None, 0));
         std::fs::remove_file(&path).unwrap();
-        for (kind, value) in [("manaType", "PINK"), ("action", "PASS_PRIORITY_FOR_GOOD")] {
-            assert!(Move::read(&json!({"kind": kind, "value": value, "playerId": "x"})).is_err() && !crate::java::sym::is_known(value));
+    }
+
+    #[test]
+    fn a_diary_ends_at_its_first_damaged_line() {
+        let path = std::env::temp_dir().join(format!("diary-damaged-{}.jsonl", std::process::id()));
+        let mut d = begun(&path);
+        let note = |d: &mut Diary, n: i32| d.note("ann", &Move::Int(n), None, 1, None);
+        let said = || read(&path).unwrap().moves.into_iter().map(|x| x.m).collect::<Vec<_>>();
+        note(&mut d, 1);
+        let good = std::fs::read(&path).unwrap();
+        // One that begins and ends as it should, and half of one.
+        for bad in [&b"{\"user\":\0\0\0}\n"[..], b"{\"user\":\"ann\",\"kin", b"\0\0\0"] {
+            std::fs::write(&path, [&good, bad].concat()).unwrap();
+            note(&mut d, 2);
+            left(&path).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), good);
+            // What is written from now on is not hidden behind it.
+            note(&mut d, 3);
+            assert_eq!(said(), [Move::Int(1), Move::Int(3)]);
         }
+        std::fs::write(&path, b"{\0}\n").unwrap();
+        assert!(matches!(left(&path), Err(Fault::Game(_))));
+        std::fs::remove_file(&path).unwrap();
+        // Nothing waits for the next server in a file that is not there, but it may in one that cannot be read.
+        for there in [false, true] {
+            if there {
+                std::fs::create_dir(&path).unwrap();
+            }
+            for r in [left(&path).map(drop), read(&path).map(drop), d.size().map(drop)] {
+                assert!(r.is_ok() || matches!(r, Err(Fault::Disk(_))) == there);
+            }
+        }
+        std::fs::remove_dir(&path).unwrap();
+    }
+
+    #[test]
+    fn a_diary_says_that_its_game_has_ended() {
+        let path = std::env::temp_dir().join(format!("diary-over-{}.jsonl", std::process::id()));
+        let mut d = begun(&path);
+        d.note("ann", &Move::Int(1), None, 1, None);
+        assert!(!left(&path).unwrap().over);
+        d.over();
+        d.note("eve", &Move::Watch, None, 1, None);
+        assert!(left(&path).unwrap().over && read(&path).unwrap().moves.len() == 2);
+        // What came after the end can be taken out, and it is not said twice.
+        d.cut(1);
+        d.over();
+        assert!(left(&path).unwrap().over && read(&path).unwrap().moves.len() == 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().matches("\"over\"").count(), 1);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
     fn a_diary_knows_of_which_moves_each_seat_is_still_owed_a_word() {
         let path = std::env::temp_dir().join(format!("diary-owes-{}.jsonl", std::process::id()));
-        let start = Start { rules: Rules::commander(2), seats: vec![], seed: 1, secret: 1, room: 5, think: 6, at: 7 };
-        let place = Place { table: "t".into(), game: "g".into(), chat: "c".into(), owner: "ann".into(), watchable: true, keys: None };
-        let mut d = Diary::begin(path.clone(), &place, &start);
+        let mut d = begun(&path);
         // For the start and each move, the seats that had been told what came of it, if it had ended.
         let known = |d: &Diary| {
             let past = d.past(d.size().unwrap()).unwrap();
@@ -641,7 +805,7 @@ mod tests {
             all.map(|r| r.pace.map(|_| [1, 2].map(|seat| r.told & seat != 0))).collect::<Vec<_>>()
         };
         let (all, not_bob, none) = (Some([true, true]), Some([true, false]), Some([false, false]));
-        let note = |d: &mut Diary, after: usize, owed: [usize; 2]| d.note("ann", &json!({"kind": "string", "value": "x"}), 1, Some(Mark { after, mark: 7, owed: owed.into() }));
+        let note = |d: &mut Diary, after: usize, owed: [usize; 2]| d.note("ann", &Move::Bool(true), None, 1, Some(Mark { after, mark: 7, owed: owed.into() }));
         // Ann is owed what came of the start, and is then told. Then it is what came of the second move. Bob
         // is away, and has not been told since the first.
         for (after, owed) in [(0, [1, 0]), (1, [0, 0]), (2, [1, 1]), (3, [1, 2])] {
@@ -649,7 +813,7 @@ mod tests {
         }
         assert_eq!(known(&d), [all, all, not_bob, none, None]);
         // It takes no room in the lines of all other moves.
-        let marks: Vec<Value> = lines(&std::fs::read(&path).unwrap()).skip(1).map(|l| l["mark"].clone()).collect();
+        let marks: Vec<Value> = lines(&std::fs::read(&path).unwrap()).skip(1).map(|l| l.1["mark"].clone()).collect();
         assert_eq!(marks, [json!([0, 7, [1, 0]]), json!([1, 7]), json!([2, 7, [1, 1]]), json!([3, 7, [1, 2]])]);
         // What is known of the others stays when the last moves are taken out, and Bob being owed a word does
         // not keep Ann from being told.
@@ -674,16 +838,14 @@ mod tests {
     #[test]
     fn what_holds_whatever_is_asked_stays_though_a_move_is_taken_back() {
         let path = std::env::temp_dir().join(format!("diary-goes-{}.jsonl", std::process::id()));
-        let start = Start { rules: Rules::commander(2), seats: vec![], seed: 1, secret: 1, room: 5, think: 6, at: 7 };
-        let place = Place { table: "t".into(), game: "g".into(), chat: "c".into(), owner: "ann".into(), watchable: true, keys: None };
-        let mut d = Diary::begin(path.clone(), &place, &start);
-        let act = |what: &str| json!({"kind": "action", "value": what});
-        let conceded = json!({"kind": "action", "value": "CONCEDE", "loop": ["ann", 2, 7]});
+        let mut d = begun(&path);
+        let act = |what: &str| Move::Act(intern(what), None);
         let all = [
-            ("eve", json!({"kind": "watch"})), ("ann", act("UNDO")), ("bob", conceded), ("eve", json!({"kind": "leave"})), ("ann", act("UNDO")),
-            ("ann", json!({"kind": "settings", "value": Manner::default().write()})), ("bob", json!({"kind": "leave"})), ("ann", act("MANA_AUTO_PAYMENT_OFF")),
+            ("eve", Move::Watch), ("ann", act("UNDO")), ("bob", act("CONCEDE")), ("eve", Move::Leave), ("ann", act("UNDO")),
+            ("ann", Move::Settings(Manner::default())), ("bob", Move::Leave), ("ann", act("MANA_AUTO_PAYMENT_OFF")),
         ];
-        all.iter().enumerate().for_each(|(i, (user, r))| d.note(user, r, i as u64, Some(Mark { after: i, mark: 7, owed: vec![] })));
+        let lap = Lap { who: "ann".into(), which: 2, round: 7 };
+        all.iter().enumerate().for_each(|(i, (user, m))| d.note(user, m, Some(&lap).filter(|_| i == 2), i as u64, Some(Mark { after: i, mark: 7, owed: vec![] })));
         let of = |p: &Past| p.moves.iter().map(|x| (x.at.unwrap(), x.mark.is_some())).collect::<Vec<_>>();
         let now = |d: &Diary| d.past(d.size().unwrap()).unwrap();
         assert_eq!((of(&now(&d)).len(), now(&d).answers()), (8, 5));
@@ -696,7 +858,7 @@ mod tests {
         d.cut(1);
         assert_eq!(of(&read(&path).unwrap()), [(0, true), (3, false), (5, false), (6, false), (7, false)]);
         // From there on it is counted anew.
-        d.note("ann", &act("UNDO"), 8, Some(Mark { after: 5, mark: 7, owed: vec![] }));
+        d.note("ann", &act("UNDO"), None, 8, Some(Mark { after: 5, mark: 7, owed: vec![] }));
         d.late(5);
         d.cut(4);
         assert_eq!(of(&read(&path).unwrap()), [(0, true), (3, false), (5, false), (6, false)]);
@@ -706,7 +868,7 @@ mod tests {
     #[test]
     fn how_somebody_wants_to_be_asked_is_not_about_a_question() {
         let of = |how: &[&'static str]| MOMENTARY.iter().chain(STANDING).copied().filter(|w| how.iter().any(|h| w.contains(h))).collect::<Vec<_>>();
-        let holds = |what: &&str| Move::read(&json!({"kind": "action", "value": what})).unwrap().holds();
+        let holds = |what: &&str| Move::Act(intern(what), None).holds();
         let (standing, momentary) = (of(&["CONCEDE", "AUTO", "USE_FIRST"]), of(&["PASS", "UNDO", "PRIORITY"]));
         assert!(standing.iter().all(holds) && !momentary.iter().any(holds));
         // Each of them is one or the other.
@@ -730,13 +892,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("diary-owed-{}", std::process::id()));
         enclose(&dir).unwrap();
         let (path, away) = (dir.join("g.jsonl"), dir.join("away"));
-        let start = Start { rules: Rules::commander(2), seats: vec![], seed: 1, secret: 1, room: 5, think: 6, at: 7 };
-        let place = Place { table: "t".into(), game: "g".into(), chat: "c".into(), owner: "ann".into(), watchable: true, keys: None };
         // The game begins while nothing can be written, and is there all the same.
         std::fs::remove_dir(&dir).unwrap();
-        let mut d = Diary::begin(path.clone(), &place, &start);
-        let told = |d: &mut Diary, n: i32| d.note("ann", &json!({"kind": "integer", "value": n}), 1, None);
-        let said = |p: Past| p.moves.iter().map(|m| if let Move::Answer(Answer::Int(n)) = m.m { n } else { -1 }).collect::<Vec<_>>();
+        let mut d = begun(&path);
+        let told = |d: &mut Diary, n: i32| d.note("ann", &Move::Int(n), None, 1, None);
+        let said = |p: Past| p.moves.iter().map(|m| if let Move::Int(n) = m.m { n } else { -1 }).collect::<Vec<_>>();
         [7, 8].into_iter().for_each(|n| told(&mut d, n));
         assert!(!path.exists());
         d.cut(1);
@@ -754,7 +914,7 @@ mod tests {
         assert_eq!(said(read(&path).unwrap()), [1]);
         assert_eq!(said(d.past(d.size().unwrap()).unwrap()), [1, 2, 3, 4, 5]);
         // Nor that some are taken back, and who watches is not lost over it.
-        d.note("eve", &json!({"kind": "watch"}), 1, None);
+        d.note("eve", &Move::Watch, None, 1, None);
         std::fs::rename(&path, &away).unwrap();
         d.cut(4);
         std::fs::rename(&away, &path).unwrap();
@@ -770,16 +930,14 @@ mod tests {
     #[test]
     fn half_a_line_is_never_left_on_a_disk_that_is_full() {
         let path = std::env::temp_dir().join(format!("diary-full-{}.jsonl", std::process::id()));
-        let start = Start { rules: Rules::commander(2), seats: vec![], seed: 1, secret: 1, room: 5, think: 6, at: 7 };
-        let place = Place { table: "t".into(), game: "g".into(), chat: "c".into(), owner: "ann".into(), watchable: true, keys: None };
         ROOM.set(Some(9));
-        let mut d = Diary::begin(path.clone(), &place, &start);
+        let mut d = begun(&path);
         assert!(!path.exists());
         ROOM.set(None);
         d.catch_up();
         let whole = std::fs::read(&path).unwrap();
         ROOM.set(Some(9));
-        d.note("ann", &json!({"kind": "integer", "value": 1}), 1, None);
+        d.note("ann", &Move::Int(1), None, 1, None);
         assert_eq!(std::fs::read(&path).unwrap(), whole);
         ROOM.set(None);
         // What goes in with a remark was done by somebody.
@@ -787,9 +945,8 @@ mod tests {
         touched(&path, long_ago);
         d.late(0);
         assert!(left(&path).unwrap().last.duration_since(long_ago).unwrap().as_secs() > 8000);
-        d.note("ann", &json!({"kind": "integer", "value": 2}), 1, None);
-        let said: Vec<_> = read(&path).unwrap().moves.into_iter().map(|m| m.m).collect();
-        assert!(matches!(said[..], [Move::Answer(Answer::Int(1)), Move::Answer(Answer::Int(2))]));
+        d.note("ann", &Move::Int(2), None, 1, None);
+        assert!(read(&path).unwrap().moves.into_iter().map(|m| m.m).eq([Move::Int(1), Move::Int(2)]));
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -800,9 +957,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("diary-own-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         enclose(&dir.join("engine")).unwrap();
-        let start = Start { rules: Rules::commander(2), seats: vec![], seed: 1, secret: 1, room: 5, think: 6, at: 7 };
-        let place = Place { table: "t".into(), game: "g".into(), chat: "c".into(), owner: "ann".into(), watchable: true, keys: None };
-        Diary::begin(dir.join("engine/g.jsonl"), &place, &start);
+        begun(&dir.join("engine/g.jsonl"));
         let mode = |p: &str| std::fs::metadata(dir.join(p)).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode("engine"), mode("engine/g.jsonl")), (0o700, 0o600));
         // One from before is closed too.

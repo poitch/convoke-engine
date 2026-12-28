@@ -162,9 +162,10 @@ const REST: usize = 25_000;
 
 impl Vm {
     pub fn new(prog: Arc<Program>) -> Vm {
+        let (checking, stress) = crate::flags::trials().unwrap_or_default();
         Vm {
             prog, heap: Heap::default(), stack: vec![], frames: vec![], nest: 0, safe: 0, trying: false, inside: false, clean: None, answers: vec![], used: 0, was_clean: true,
-            events: vec![], delivered: 0, tap: None, asker: None, hurry: false, secret: 0, looking: false, looks: 0, moment: None, roots: vec![], ops: 0, watch: vec![], room: 6_000_000, sure: false, deadline: None, besides_left: Default::default(), think: 0, hour: 0, thought: None, found: Default::default(), checking: std::env::var_os("CHECK").is_some(), stress: std::env::var("STRESS").ok().and_then(|n| n.parse().ok()).unwrap_or(0), look_up: 0,
+            events: vec![], delivered: 0, tap: None, asker: None, hurry: false, secret: 0, looking: false, looks: 0, moment: None, roots: vec![], ops: 0, watch: vec![], room: 6_000_000, sure: false, deadline: None, besides_left: Default::default(), think: 0, hour: 0, thought: None, found: Default::default(), checking, stress, look_up: 0,
         }
     }
 
@@ -2334,6 +2335,42 @@ mod tests {
             assert!(matches!(vm.retreat(), Out::Ask) && news(&mut vm).is_empty());
             let out = vm.answer(Answer::Int(n));
             assert_eq!((matches!(out, Out::Done(V::Int(7))), &news(&mut vm)[..]), (late, &then.iter().map(|x| x.to_string()).collect::<Vec<_>>()[..]));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_kept_of_what_needs_a_file_that_cannot_be_read_just_now() {
+        let dir = std::env::temp_dir().join(format!("java-Reads-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("t")).unwrap();
+        for (name, java) in [
+            ("Up", "public class Up { int five() { return 5; } }"), ("Down", "public class Down extends Up {}"), ("Later", "public class Later { int six() { return 6; } }"),
+            ("Uses", "public class Uses { int up() { return new Down().five(); } int later() { return new Later().six(); } }"),
+        ] {
+            std::fs::write(dir.join(format!("t/{name}.java")), format!("package t; {java}")).unwrap();
+        }
+        let prog = Program::new(&[dir.clone()]);
+        let call = |method: &str| {
+            let mut vm = Vm::new(prog.clone());
+            let c = vm.prog.find_str("t.Uses").unwrap();
+            let it = vm.construct(c, &[]).unwrap_or_else(|e| panic!("{}", vm.describe(&e)));
+            vm.call_str(&it, method, &[]).map_err(|e| vm.describe(&e))
+        };
+        // One is needed to link a class and the other to compile a method. First there is no such file
+        // any more, and then something else has its name.
+        for (file, method, n) in [("Up", "up", 5), ("Later", "later", 6)] {
+            let (path, away) = (dir.join(format!("t/{file}.java")), dir.join(file));
+            std::fs::rename(&path, &away).unwrap();
+            for there in [false, true] {
+                if there {
+                    std::fs::create_dir(&path).unwrap();
+                }
+                let down = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(call(method))));
+                assert!(down.unwrap_err().is::<crate::disk::Unread>());
+            }
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(&away, &path).unwrap();
+            assert!(matches!(call(method), Ok(V::Int(x)) if x == n));
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

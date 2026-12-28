@@ -1,0 +1,127 @@
+//! What the command line and the environment say. What makes no sense is refused: an engine that does
+//! something else than it was told looks just like one that does as it was told.
+use std::env::VarError;
+use std::fmt::Display;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::str::FromStr;
+
+type Res<T> = Result<T, String>;
+
+pub struct Flags<'a>(&'a [String]);
+impl Flags<'_> {
+    /// `with` are the flags that something follows, and `alone` the others. There may be nothing else.
+    pub fn new<'a>(args: &'a [String], with: &[&str], alone: &[&str]) -> Res<Flags<'a>> {
+        let mut all = args.iter();
+        while let Some(a) = all.next() {
+            if with.contains(&a.as_str()) {
+                if all.next().is_none_or(|v| v.is_empty() || v.starts_with("--")) {
+                    return Err(format!("{a} needs something after it"));
+                }
+            } else if !alone.contains(&a.as_str()) {
+                return Err(format!("{a:?} means nothing here"));
+            }
+            if all.clone().any(|b| a == b) {
+                return Err(format!("{a} is there twice"));
+            }
+        }
+        Ok(Flags(args))
+    }
+    pub fn has(&self, flag: &str) -> bool {
+        self.0.iter().any(|a| a == flag)
+    }
+    /// What the flag says, or else the setting of this name, if there is one.
+    pub fn text(&self, flag: &str, or: &str) -> Res<Option<String>> {
+        match self.0.iter().position(|a| a == flag) {
+            Some(i) => Ok(self.0.get(i + 1).cloned()),
+            None if or.is_empty() => Ok(None),
+            None => setting(or),
+        }
+    }
+    /// The same if it has to be a number.
+    pub fn number<T: FromStr<Err: Display>>(&self, flag: &str, or: &str) -> Res<Option<T>> {
+        let name = if self.has(flag) { flag } else { or };
+        self.text(flag, or)?.map(|t| t.parse().map_err(|e| format!("{name} cannot be {t:?}: {e}"))).transpose()
+    }
+}
+
+/// What the environment says about this. One that is there and empty says nothing: that is how Docker
+/// Compose passes on what was not set.
+pub fn setting(name: &str) -> Res<Option<String>> {
+    said(name, std::env::var(name))
+}
+fn said(name: &str, it: Result<String, VarError>) -> Res<Option<String>> {
+    match it {
+        Ok(v) => Ok(Some(v).filter(|v| !v.is_empty())),
+        Err(VarError::NotPresent) => Ok(None),
+        // A key nobody can read must not leave the door open.
+        Err(VarError::NotUnicode(_)) => Err(format!("{name} has something in it that is no text (UTF-8)")),
+    }
+}
+/// Whether a setting is on.
+pub fn is_on(name: &str, it: Option<&str>) -> Res<bool> {
+    match it {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(v) => Err(format!("{name} is 1 or 0, and not {v:?}")),
+    }
+}
+
+/// What an engine is told that is to find mistakes in itself: CHECK=1, and STRESS=n.
+pub fn trials() -> Res<(bool, usize)> {
+    Ok((is_on("CHECK", setting("CHECK")?.as_deref())?, Flags(&[]).number("", "STRESS")?.unwrap_or(0)))
+}
+
+/// Where this machine finds what listens on that address and port.
+pub fn near(host: &str, port: u16) -> String {
+    match host.parse() {
+        Ok(ip) => SocketAddr::new(match ip {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED) => Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED) => Ipv6Addr::LOCALHOST.into(),
+            ip => ip,
+        }, port).to_string(),
+        Err(_) => format!("{host}:{port}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroUsize;
+
+    #[test]
+    fn a_flag_that_makes_no_sense_is_refused() {
+        let args = |line: &str| line.split_whitespace().map(String::from).collect::<Vec<_>>();
+        let read = |line: &str| Flags::new(&args(line), &["--port", "--diary"], &["--keep"]).map(|_| ());
+        for fine in ["", "--keep", "--port 1 --keep --diary d"] {
+            assert_eq!(read(fine), Ok(()), "{fine}");
+        }
+        for wrong in ["--diary", "--diary --keep", "--keep d", "--prot 1", "d", "--port=1", "--port 1 --port 2", "--keep --port 1 --keep"] {
+            assert!(read(wrong).is_err(), "{wrong}");
+        }
+        assert!(Flags::new(&["--diary".into(), "".into()], &["--diary"], &[]).is_err());
+
+        let all = args("--port 65535 --more 65536 --none 0 --word four --keep");
+        let f = Flags::new(&all, &["--port", "--more", "--none", "--word"], &["--keep"]).unwrap();
+        assert_eq!((f.has("--keep"), f.has("--left"), f.text("--word", ""), f.text("--left", "")), (true, false, Ok(Some("four".into())), Ok(None)));
+        assert_eq!((f.number("--port", ""), f.number::<u16>("--left", "")), (Ok(Some(65535u16)), Ok(None)));
+        // It says which flag that is.
+        assert!(f.number::<u16>("--more", "").unwrap_err().starts_with("--more cannot be \"65536\""));
+        assert!(f.number::<NonZeroUsize>("--none", "").is_err() && f.number::<u64>("--none", "") == Ok(Some(0)));
+        assert!(f.number::<u64>("--word", "").is_err());
+    }
+
+    #[test]
+    fn a_setting_that_nobody_can_read_is_not_taken_for_none() {
+        assert_eq!(said("KEY", Ok("k".into())), Ok(Some("k".into())));
+        assert_eq!((said("KEY", Ok("".into())), said("KEY", Err(VarError::NotPresent))), (Ok(None), Ok(None)));
+        assert!(said("KEY", Err(VarError::NotUnicode("k".into()))).unwrap_err().starts_with("KEY "));
+        assert_eq!([None, Some("0"), Some("1")].map(|v| is_on("ON", v)), [Ok(false), Ok(false), Ok(true)]);
+        assert!(["yes", "true", "2"].iter().all(|v| is_on("ON", Some(v)).is_err()));
+    }
+
+    #[test]
+    fn a_server_is_asked_where_it_listens() {
+        let all = [("0.0.0.0", "127.0.0.1:7"), ("::", "[::1]:7"), ("192.168.1.5", "192.168.1.5:7"), ("::1", "[::1]:7"), ("engine", "engine:7")];
+        all.iter().for_each(|(host, at)| assert_eq!(near(host, 7), *at));
+    }
+}

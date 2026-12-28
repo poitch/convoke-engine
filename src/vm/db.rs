@@ -3,6 +3,7 @@ use super::host::{constant, make, Data};
 use super::program::Native;
 use super::run::{Vm, R};
 use super::value::*;
+use crate::disk;
 use crate::java::ast::{Expr, Stmt, E};
 use crate::java::parse::parse;
 use crate::java::sym::{intern, Sym};
@@ -147,7 +148,7 @@ impl Facts {
                     while let Some(&c) = classes.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let path = format!("{}.java", c.str().replace('.', "/"));
                         let ours = || super::ours::java(c.str()).map(str::to_string);
-                        let src = data.roots.iter().find_map(|r| std::fs::read_to_string(r.join(&path)).ok()).or_else(ours);
+                        let src = data.roots.iter().find_map(|r| disk::text(&r.join(&path))).or_else(ours);
                         let mut f = src.and_then(|s| read(&s)).unwrap_or_default();
                         if c.str().contains(".basiclands.") {
                             f.types = vec![intern("LAND")];

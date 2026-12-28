@@ -1,14 +1,23 @@
 #!/bin/sh
 # Fetch the parts of XMage this engine reads, at one version, into a directory of its own.
 #   scripts/sources <directory> <tag or whole commit>
+# An engine reads a card when a game first needs it, for as long as it runs. So a directory keeps its
+# version, and another one goes beside it.
 set -e
 AT="${1:?where to}" WHICH="${2:?which version}"
 git init -q "$AT"
 cd "$AT"
-# It may have been here before, for another version or until the network failed.
+# It may have been here before, until the network failed.
 URL=https://github.com/magefree/mage.git
 git remote set-url origin "$URL" 2>/dev/null || git remote add origin "$URL"
 git config extensions.partialClone origin
+git fetch -q --depth 1 --filter=blob:none origin "$WHICH"
+WANT="$(git rev-parse "FETCH_HEAD^{commit}")"
+HAS="$(git rev-parse -q --verify "HEAD^{commit}" || true)"
+if [ -n "$HAS" ] && [ "$HAS" != "$WANT" ]; then
+    echo "$AT has another version, $HAS, which an engine may be reading. Take another directory" >&2
+    exit 1
+fi
 git sparse-checkout set --no-cone \
     /LICENSE.txt \
     /Mage/src/main/ \
@@ -16,5 +25,4 @@ git sparse-checkout set --no-cone \
     /Mage.Server/src/main/ \
     /Mage.Server.Plugins/ \
     /Mage.Sets/src/
-git fetch -q --depth 1 --filter=blob:none origin "$WHICH"
-git checkout -q --detach FETCH_HEAD
+git checkout -q --detach "$WANT"

@@ -14,6 +14,7 @@ pub struct Caller {
     out: TcpStream,
     from: BufReader<TcpStream>,
     sent: u32,
+    pub welcome: proto::Welcome,
 }
 impl Caller {
     pub fn with(addr: &str, key: &str) -> Res<Caller> {
@@ -21,12 +22,13 @@ impl Caller {
         let mut out = dial(addr).map_err(|e| format!("cannot connect to {addr}: {e}"))?;
         let from = BufReader::with_capacity(1 << 20, out.try_clone().map_err(e)?);
         out.write_all(MAGIC).map_err(e)?;
-        let mut c = Caller { out, from, sent: 0 };
+        let mut c = Caller { out, from, sent: 0, welcome: Default::default() };
         let hello = proto::Hello { version: VERSION, key: key.into(), client: "convoke-engine".into(), ..Default::default() };
         match c.ask(hello)? {
-            Some(reply::What::Welcome(_)) => Ok(c),
-            r => Err(format!("no welcome but {r:?}")),
+            Some(reply::What::Welcome(w)) => c.welcome = *w,
+            r => return Err(format!("no welcome but {r:?}")),
         }
+        Ok(c)
     }
     /// Sends a request and does not wait for its reply, which has this number.
     pub fn tell(&mut self, what: impl Into<What>) -> Res<u32> {

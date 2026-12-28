@@ -76,6 +76,7 @@ the same machine runs them, and each replacement has to keep them passing.
   may hear it twice. By the bridge's protocol only those hear it who are connected by
   then. By the engine's own a word waits until its player is shown the game, which can be
   some moves later, and until then every line of the diary says that they are owed it.
+  Whoever is away keeps the last 50 of these, however the game goes on.
 - With each move goes a checksum of where the game stood: its random numbers, the ids
   it has given out, and what was asked of whom. One that does not match means another
   game, which is not passed off as the old one.
@@ -86,6 +87,16 @@ the same machine runs them, and each replacement has to keep them passing.
 - There are ends to this. A game is given up, and its diary moved to `lost`, when its
   thread goes down for the third time, when more than twenty moves would have to go, or
   when servers go down over its very first move, or six times at no move in particular.
+- That is only for what is wrong with the game. A file that cannot be read, as when too many
+  are open, is tried again for some three seconds. After that the thread goes down with
+  whatever needed it, so that nothing is kept of half a card, and the next game to want
+  that card reads it again. A game that cannot go on without such a file, or whose diary is
+  the file, is given up as well, but its diary stays where it is for the next server. To
+  that one it is as if this one had been down from then on, so the diary is no older.
+- A diary says when its game has ended. For an hour it still comes back so that whoever was
+  away can see how, but after those that are on, unless servers went down with them. One
+  that will not, or that the server went down with, is deleted: nothing is lost. Only
+  moves from after the end are ever left out of it.
 - Answers that came after a move that is left out go with it, since they were to
   questions that may never be asked now. What holds whatever is asked stays: that
   somebody watched, left or conceded, or said how much they want to be asked. That a move

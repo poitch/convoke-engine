@@ -6,6 +6,7 @@
 use crate::ask::{self, Open, Said};
 use crate::auto::Cards;
 use crate::game::Question;
+use crate::flags;
 use crate::ids::random;
 use crate::proto::{event::Kind, Ask, Event, Object, Over, Player, State, Until, Update, Words, Zone};
 use crate::see::{self, Eyes, Known, Moment, Reader, Rounds, Seen, WATCH};
@@ -22,6 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 const LOG: usize = 200;
 /// How many updates back somebody who was cut off can go on from.
 const RECENT: usize = 20;
+/// How many words for one player alone wait for them, the last ones.
+const WORDS: usize = 50;
 
 /// Looks at the open question before anybody is shown it, and may have the answer.
 pub type Say<'a> = &'a mut dyn FnMut(&mut Open, &Moment, Cards, bool) -> Option<Said>;
@@ -87,10 +90,8 @@ struct Eye {
     now: State,
     /// The things in it of which they see only the back, by the game's ids.
     backs: FxHashSet<u32>,
-    /// Not told yet.
-    news: Vec<Event>,
-    /// How many of the last lines of the log are still in there.
-    behind: usize,
+    /// Not told yet: the last lines of the log, and among them what is for this seat alone, which says so.
+    news: Vec<(Event, bool)>,
     /// The last number that each line of the log before those may give: the last there was when it was
     /// told. It is that of the last player if nobody had looked from here by then, or if the line came
     /// without the game, as that could not be read.
@@ -220,7 +221,7 @@ fn words(t: &str, id: impl Fn(&str) -> Option<u32>, player: impl Fn(&str) -> u32
 
 impl Desk {
     pub fn new(open: bool) -> Desk {
-        Desk { open, checking: std::env::var_os("CHECK").is_some(), ..Default::default() }
+        Desk { open, checking: flags::trials().unwrap_or_default().0, ..Default::default() }
     }
     /// Begins the game, or begins it again. Whoever follows it goes on following.
     pub fn begin(&mut self, seats: &[u32], names: &[String], secret: u64) {
@@ -262,7 +263,7 @@ impl Desk {
         }
         e.followers.push(f);
         // Maybe it can be read by now.
-        current && !e.stale
+        current && !e.stale && !e.owes()
     }
     pub fn unfollow(&mut self, peer: u64, game: u32) {
         self.eyes.iter_mut().for_each(|e| e.followers.retain(|f| (f.peer, f.game) != (peer, game)));
@@ -298,7 +299,7 @@ impl Desk {
     }
     /// The seats for which there is something that is for them alone and has not been told there yet.
     pub fn owes(&self) -> Eyes {
-        self.eyes.iter().enumerate().filter(|(_, e)| e.news.len() > e.behind).fold(0, |all, (i, _)| all | self.bit(i))
+        self.eyes.iter().enumerate().filter(|(_, e)| e.owes()).fold(0, |all, (i, _)| all | self.bit(i))
     }
     /// Something to be told with the next update: to everyone, or to one seat.
     pub fn tell(&mut self, kind: Kind, text: &str, to: Option<u32>) {
@@ -364,15 +365,15 @@ impl Desk {
             if to.is_some_and(|p| self.seats.get(i) != Some(&p)) {
                 continue;
             }
-            if eye.stream != 0 {
-                eye.news.push(e.clone());
-                eye.behind += to.is_none() as usize;
-            } else if to.is_some() && if self.replay.quiet { self.replay.told & 1 << i == 0 } else { !eye.followers.is_empty() } {
-                // What is for this seat alone is not in the log that comes with the first they are shown. By
-                // then, what it names may be where nobody can tell that it is the same.
-                let mut e = e.clone();
-                e.words.iter_mut().filter(|w| !self.seats.contains(&w.object)).for_each(|w| w.object = 0);
-                eye.news.push(e);
+            // Whoever has not been shown anything gets the log with the first they are, and what is for them
+            // alone is not in there. While the past is made again they may be known to have been told that.
+            let away = eye.stream == 0;
+            if away && (to.is_none() || self.replay.quiet && self.replay.told & 1 << i != 0) {
+                continue;
+            }
+            eye.news.push((e.clone(), to.is_some()));
+            if away {
+                eye.keep_words(&self.seats);
             }
         }
         if to.is_none() {
@@ -388,7 +389,7 @@ impl Desk {
     pub fn shuffled(&mut self, all: &FxHashSet<u32>) {
         self.wake();
         let held = self.going.iter_mut().flat_map(|g| &mut g.held);
-        let said = self.log.iter_mut().chain(held).chain(self.eyes.iter_mut().flat_map(|e| &mut e.news));
+        let said = self.log.iter_mut().chain(held).chain(self.eyes.iter_mut().flat_map(|e| &mut e.news).map(|n| &mut n.0));
         said.flat_map(|e| &mut e.words).filter(|w| all.contains(&w.object)).for_each(|w| w.object = 0);
         self.eyes.iter_mut().for_each(|e| e.numbers.retain(|id, _| !all.contains(id)));
         self.came.retain(|id, _| !all.contains(id));
@@ -421,7 +422,7 @@ impl Desk {
             }
             e.stale = true;
             // What a thing was before may not be known of it now, so the lines name nobody but the players.
-            let mut u = Update { events: e.lines(fresh, &self.log, self.seats.len() as u32), ..Default::default() };
+            let mut u = Update { events: e.lines(fresh, &self.log, self.seats.len() as u32, &self.seats), ..Default::default() };
             if fresh {
                 // Those that it speaks of. There is no more to be seen of them.
                 let players = (1..).zip(&self.names).map(|(id, name)| Player { id, name: Some(name.clone()), ..Default::default() });
@@ -522,11 +523,14 @@ impl Desk {
             }
         }
     }
-    /// What was shown to anybody but these is not kept, as they are not shown what comes after it.
+    /// What was shown to anybody but these is not kept, as they are not shown what comes after it. What
+    /// was for one of them alone still waits for them.
     fn forget(&mut self, but: Eyes) {
         for i in 0..self.eyes.len() {
             if but & self.bit(i) == 0 && self.eyes[i].stream != 0 {
-                self.eyes[i] = Eye::default();
+                let news = std::mem::take(&mut self.eyes[i].news);
+                self.eyes[i] = Eye { news, ..Default::default() };
+                self.eyes[i].keep_words(&self.seats);
             }
         }
     }
@@ -607,7 +611,7 @@ impl Desk {
             state::renumber_ask(&mut a, &mut number);
             a
         });
-        let mut u = Update { events: e.lines(fresh, &self.log, e.last), ..Default::default() };
+        let mut u = Update { events: e.lines(fresh, &self.log, e.last, &self.seats), ..Default::default() };
         if fresh {
             u.state = State { cards, ..new.clone() }.into();
         } else {
@@ -689,10 +693,25 @@ impl Eye {
             mirror: checking.then(State::default), ..Default::default()
         };
     }
+    /// Whether there is something for whoever sits here alone that they have not been told yet.
+    fn owes(&self) -> bool {
+        self.news.iter().any(|n| n.1)
+    }
+    /// Nobody is here to be told anything, so of what there is only the last that was for them alone is
+    /// kept. By the time they are told, what it names may be where nobody can tell that it is the same.
+    fn keep_words(&mut self, seats: &[u32]) {
+        self.news.retain(|n| n.1);
+        self.news.drain(..self.news.len().saturating_sub(WORDS));
+        self.news.iter_mut().flat_map(|n| &mut n.0.words).filter(|w| !seats.contains(&w.object)).for_each(|w| w.object = 0);
+    }
+    /// How many of the last lines of the log have not been told here.
+    fn behind(&self) -> usize {
+        self.news.iter().filter(|n| !n.1).count()
+    }
     /// What there is to be told here now, and if this is the first, what was said before.
-    fn lines(&mut self, first: bool, log: &VecDeque<Event>, last: u32) -> Vec<Event> {
+    fn lines(&mut self, first: bool, log: &VecDeque<Event>, last: u32, seats: &[u32]) -> Vec<Event> {
         let mut all = if first { self.told(log) } else { vec![] };
-        all.extend(self.new_lines(last));
+        all.extend(self.new_lines(last, seats));
         all
     }
     /// Sends this, with how the game ended and until when they pass, if they do not know that yet. If it
@@ -712,15 +731,20 @@ impl Eye {
     }
     /// The lines of the log that have been told here, or were before anybody looked.
     fn told(&self, log: &VecDeque<Event>) -> Vec<Event> {
-        let n = log.len().saturating_sub(self.behind);
+        let n = log.len().saturating_sub(self.behind());
         log.iter().take(n).zip(self.given.iter().skip(self.given.len().saturating_sub(n))).map(|(x, last)| self.line(x, *last)).collect()
     }
     /// What has been said since anybody here was last told anything, which they are now. The lines give
-    /// numbers up to `last`.
-    fn new_lines(&mut self, last: u32) -> Vec<Event> {
-        self.given.extend(std::iter::repeat_n(last, std::mem::take(&mut self.behind)));
+    /// numbers up to `last`. While whoever is asked something is away, this is for when they come back, and
+    /// may be gone by then. So what is for them alone is not in it, and waits.
+    fn new_lines(&mut self, last: u32, seats: &[u32]) -> Vec<Event> {
+        self.given.extend(std::iter::repeat_n(last, self.behind()));
         self.given.drain(..self.given.len().saturating_sub(LOG));
-        std::mem::take(&mut self.news).iter().map(|x| self.line(x, last)).collect()
+        let away = self.followers.is_empty();
+        let (wait, now): (Vec<_>, Vec<_>) = std::mem::take(&mut self.news).into_iter().partition(|n| away && n.1);
+        self.news = wait;
+        self.keep_words(seats);
+        now.iter().map(|x| self.line(&x.0, last)).collect()
     }
     /// A line as it is told here. What it names has its number, if that is not a later one than `last`:
     /// what got one since may have come out of a hand or a library, and nobody can tell that it was in there.
@@ -1013,12 +1037,15 @@ pub mod tests {
     /// Comes back to this eye with what the last update they had says. Gives whether that is all there is
     /// to have, and what they are sent.
     fn back(d: &mut Desk, eye: usize, had: &Update) -> (bool, Vec<Update>) {
+        let (all, heard) = back_to(d, eye, had);
+        let heard = std::mem::take(&mut *lock(&heard));
+        (all, heard)
+    }
+    fn back_to(d: &mut Desk, eye: usize, had: &Update) -> (bool, Arc<Mutex<Vec<Update>>>) {
         let heard: Arc<Mutex<Vec<Update>>> = Default::default();
         let to = heard.clone();
         let out: Out = Arc::new(move |p| if let Some(What::Update(u)) = Packet::decode_from_slice(&p[4..]).unwrap().what { lock(&to).push(*u) });
-        let all = d.follow(eye, Follower { peer: 5, game: 1, out }, had.stream, had.n);
-        let heard = std::mem::take(&mut *lock(&heard));
-        (all, heard)
+        (d.follow(eye, Follower { peer: 5, game: 1, out }, had.stream, had.n), heard)
     }
 
     #[test]
@@ -1074,9 +1101,9 @@ pub mod tests {
 
     #[test]
     fn a_word_for_one_player_waits_until_they_are_shown_something_and_names_no_card() {
-        // While the past is made again, whether or not they are there, and as they have only just come.
-        // By then she had been told, or only Bob.
-        for (quiet, had, there, told) in [(true, 0, false, true), (true, 0, true, true), (true, 2, false, true), (true, 1, false, false), (true, 1, true, false), (false, 0, true, true), (false, 0, false, false)] {
+        // While the past is made again and now, whether or not they are there. By then she had been told,
+        // or only Bob.
+        for (quiet, had, there, told) in [(true, 0, false, true), (true, 0, true, true), (true, 2, false, true), (true, 1, false, false), (true, 1, true, false), (false, 0, true, true), (false, 0, false, true)] {
             let mut d = Desk::new(false);
             d.begin(&[7, 8], &["ann".into(), "bob".into()], 0);
             let heard = [0, 1].map(|eye| there.then(|| join(&mut d, eye)));
@@ -1090,6 +1117,73 @@ pub mod tests {
             let [ann, bob] = heard.map(|h| lock(&h)[0].clone());
             assert_eq!((named(&ann), ann.events.len()), if told { (vec![("ann", 1)], 1) } else { (vec![], 0) }, "{quiet} {had} {there}");
             assert!(ann.state.objects.len() == 1 && bob.events.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_word_for_somebody_who_is_away_waits_though_others_are_shown_how_it_goes_on() {
+        let mut d = Desk::new(false);
+        d.begin(&[7, 8], &["ann".into(), "bob".into()], 0);
+        let table = || Moment::of(Default::default(), vec![Object { id: 10, zone: Some(Zone::ZONE_BATTLEFIELD.into()), ..Default::default() }]);
+        let word = |d: &mut Desk, n: usize| d.tell(Kind::KIND_NOTICE, &format!("<font color='#20B2AA'>ann</font> sees <font object_id='{}'>{n}</font>", id_text(10, 0)), Some(7));
+        let ann = join(&mut d, 0);
+        d.look(0, 1, &table(), None);
+        d.unfollow(Arc::as_ptr(&ann) as u64, 1);
+        let bob = join(&mut d, 1);
+        // The first is said while there is nothing newer to see than what she had, and the second after that.
+        word(&mut d, 1);
+        d.tell(Kind::KIND_LOG, "a line", None);
+        for n in [2, 3] {
+            d.show_these(2, table(), None, None);
+            assert_eq!((d.stream(0), d.owes()), (0, 1));
+            word(&mut d, n);
+        }
+        let ann = join(&mut d, 0);
+        d.show_these(3, table(), None, None);
+        let texts = |u: &Update| u.events.iter().map(said).collect::<Vec<_>>();
+        // The card may have been anywhere in between.
+        let first = lock(&ann)[0].clone();
+        assert_eq!((texts(&first), named(&first)), (vec!["a line".to_string(), "ann sees 1".into(), "ann sees 2".into(), "ann sees 3".into()], vec![("ann", 1); 3]));
+        assert_eq!((d.owes(), lock(&bob).iter().flat_map(texts).collect::<Vec<_>>()), (0, vec!["a line".to_string()]));
+        // They do not wait without end.
+        d.unfollow(Arc::as_ptr(&ann) as u64, 1);
+        (0..=WORDS).for_each(|n| word(&mut d, n));
+        d.show_these(2, table(), None, None);
+        let ann = join(&mut d, 0);
+        d.show_these(3, table(), None, None);
+        let words = texts(&lock(&ann)[0]);
+        assert_eq!((words.len(), words[1].as_str()), (1 + WORDS, "ann sees 1"));
+    }
+
+    #[test]
+    fn a_word_for_somebody_who_is_away_waits_though_they_are_asked_something() {
+        let table = || Moment::of(Default::default(), vec![Object { id: 10, zone: Some(Zone::ZONE_BATTLEFIELD.into()), ..Default::default() }]);
+        let none = Update::default();
+        let texts = |heard: &Mutex<Vec<Update>>| lock(heard).iter().flat_map(|u| &u.events).map(said).collect::<Vec<_>>();
+        // They come back to where they were, or have forgotten that. The desk may have been packed away
+        // in the meantime, and the game may not be there to be read.
+        for (knows, slept, read) in [(true, false, true), (true, true, true), (false, false, true), (false, true, true), (true, false, false)] {
+            let mut d = Desk::new(false);
+            d.begin(&[7, 8], &["ann".into(), "bob".into()], 0);
+            let ann = join(&mut d, 0);
+            let show = |d: &mut Desk| if read { d.look(0, 1, &table(), None) } else { d.speak(None) };
+            show(&mut d);
+            let had = lock(&ann)[0].clone();
+            d.unfollow(Arc::as_ptr(&ann) as u64, 1);
+            d.tell(Kind::KIND_LOG, "a line", None);
+            d.tell(Kind::KIND_NOTICE, &format!("a <font object_id='{}'>word</font>", id_text(10, 0)), Some(7));
+            show(&mut d);
+            assert_eq!(d.owes(), 1);
+            if slept {
+                d.sleep();
+            }
+            let (all, heard) = back_to(&mut d, 0, if knows { &had } else { &none });
+            // That is not all there is for them, so they are shown the game.
+            assert!(!all && texts(&heard) == ["a line"]);
+            show(&mut d);
+            assert_eq!((texts(&heard), d.owes()), (vec!["a line".to_string(), "a word".into()], 0));
+            // Nor can they tell where that has been in between.
+            assert_eq!(named(lock(&heard).last().unwrap()), []);
         }
     }
 

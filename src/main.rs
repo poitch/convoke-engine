@@ -1,28 +1,26 @@
+use convoke_engine::flags::{self, setting, Flags};
 use convoke_engine::game;
 use convoke_engine::ids;
 use convoke_engine::server;
 use convoke_engine::vm::program::Program;
-use convoke_engine::wire::{self, setting};
+use convoke_engine::wire;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::time::Duration;
 
 fn checkout() -> PathBuf {
-    std::env::var_os("XMAGE_SRC").map_or("xmage".into(), PathBuf::from)
+    std::env::var_os("XMAGE_SRC").filter(|v| !v.is_empty()).map_or("xmage".into(), PathBuf::from)
 }
 fn roots() -> Vec<PathBuf> {
     game::roots(&checkout())
 }
 
-/// Runs this where Java calls can nest deeply, which they do on the machine's own stack.
-fn deep<T: Send>(work: impl FnOnce() -> T + Send) -> T {
-    std::thread::scope(|s| std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(s, work).unwrap().join()).unwrap_or_else(|_| std::process::exit(101))
-}
-
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("serve") => serve(&args[1..]),
-        Some("status") => ask(&args[1..], serde_json::json!({"op": "status"})),
-        Some("drain") => ask(&args[1..], serde_json::json!({"op": "drain", "on": !Flags(&args).has("--undo")})),
+        Some("serve") => done(serve(&args[1..])),
+        Some("status") => done(ask(&args[1..], &[], |_| serde_json::json!({"op": "status"}))),
+        Some("drain") => done(ask(&args[1..], &["--undo"], |f| serde_json::json!({"op": "drain", "on": !f.has("--undo")}))),
         _ => {
             eprintln!("usage: convoke-engine serve [--port n] [--threads n] [--sleep secs] [--name name] [--diary dir [--keep]] | status [--at host:port] | drain [--at host:port] [--undo]");
             std::process::exit(2);
@@ -31,51 +29,67 @@ fn main() {
 }
 
 /// Hosts games for whatever speaks one of its two protocols.
-fn serve(args: &[String]) {
-    let f = Flags(args);
+fn serve(args: &[String]) -> Result<(), String> {
+    let f = Flags::new(args, &["--port", "--threads", "--sleep", "--name", "--diary"], &["--keep"])?;
     let mut config = server::Config::default();
-    config.threads = f.num("--threads", config.threads as u64) as usize;
-    config.sleep = std::time::Duration::from_secs(f.num("--sleep", config.sleep.as_secs()));
-    config.name = f.text("--name").cloned().or(setting("ENGINE_NAME")).unwrap_or_default();
+    if let Some(n) = f.number::<NonZeroUsize>("--threads", "")? {
+        config.threads = n.get();
+    }
+    if let Some(n) = f.number("--sleep", "")? {
+        config.sleep = Duration::from_secs(n);
+    }
+    config.name = f.text("--name", "ENGINE_NAME")?.unwrap_or_default();
     if !config.name.is_empty() && !ids::is_name(&config.name) {
-        stop("an engine's name is up to 32 letters, digits, dashes and underscores");
+        return Err("an engine's name is up to 32 letters, digits, dashes and underscores".into());
     }
-    config.key = setting("ENGINE_KEY");
-    config.players = setting("ENGINE_PLAYERS").is_some_and(|p| p == "1");
+    flags::trials()?;
+    config.key = setting("ENGINE_KEY")?;
+    config.players = flags::is_on("ENGINE_PLAYERS", setting("ENGINE_PLAYERS")?.as_deref())?;
     if config.players && config.key.is_none() {
-        stop("with ENGINE_PLAYERS=1 set ENGINE_KEY too: without it, whoever comes to play may do all that you may");
+        return Err("with ENGINE_PLAYERS=1 set ENGINE_KEY too: without it, whoever comes to play may do all that you may".into());
     }
-    config.diary = f.text("--diary").cloned().or(setting("ENGINE_DIARY")).map(PathBuf::from);
+    config.diary = f.text("--diary", "ENGINE_DIARY")?.map(PathBuf::from);
     config.keep = f.has("--keep");
+    if config.keep && config.diary.is_none() {
+        return Err("--keep is about diaries, and none are written without --diary or ENGINE_DIARY".into());
+    }
+    let place = place(&f)?;
     let start = std::time::Instant::now();
     let prog = Program::new(&roots());
-    let cards = deep(|| {
-        prog.data.facts();
-        prog.data.cards().by_name.len()
-    });
-    if cards == 0 {
-        stop("no cards found; set XMAGE_SRC to a checkout of XMage's sources")
+    // All that every game reads, while there is nothing else to do.
+    prog.data.facts();
+    let cards = prog.data.cards().by_name.len();
+    if cards == 0 || prog.data.tokens().all.is_empty() {
+        return Err(format!("no {} found; set XMAGE_SRC to a checkout of XMage's sources", if cards == 0 { "cards" } else { "tokens" }));
     }
-    let (on, at) = listen(&f);
+    let (on, at) = listen(place)?;
     let (name, threads) = (config.name.clone(), config.threads);
-    let s = server::Server::new(prog, config).unwrap_or_else(|e| stop(&e));
+    let s = server::Server::new(prog, config)?;
     println!("[engine] {cards} cards read in {:.1?}; {} is listening on {at} with {threads} threads", start.elapsed(), ids::called(&name));
     match s.returning() {
         0 => {}
-        n => println!("[engine] {n} games were on when the last server went down, and are coming back"),
+        n => println!("[engine] {n} games of the last server are coming back"),
+    }
+    if s.is_closing() {
+        println!("[engine] it was draining then, and still is: it takes no new tables until `drain --undo`");
     }
     s.listen(on);
+    Ok(())
 }
-/// Listens where the flags or the environment say.
-fn listen(f: &Flags) -> (std::net::TcpListener, String) {
-    let port = f.num("--port", setting("BRIDGE_PORT").and_then(|p| p.parse().ok()).unwrap_or(17200)) as u16;
-    // Only this machine is let in unless told otherwise.
-    let host = setting("BRIDGE_HOST").unwrap_or("127.0.0.1".into());
-    let on = std::net::TcpListener::bind((host.as_str(), port)).unwrap_or_else(|e| stop(&format!("cannot listen on {host}:{port}: {e}")));
-    if setting("ENGINE_KEY").is_none() && on.local_addr().is_ok_and(|a| !a.ip().is_loopback()) {
-        eprintln!("[engine] other machines can reach {host}:{port} and there is no ENGINE_KEY, so whoever does may start, see and stop every game");
+/// Where to listen, by the flags or the environment. Only this machine is let in unless told otherwise.
+fn place(f: &Flags) -> Result<(String, u16), String> {
+    Ok((setting("BRIDGE_HOST")?.unwrap_or("127.0.0.1".into()), f.number("--port", "BRIDGE_PORT")?.unwrap_or(17200)))
+}
+fn listen((host, port): (String, u16)) -> Result<(std::net::TcpListener, std::net::SocketAddr), String> {
+    let on = std::net::TcpListener::bind((host.as_str(), port)).map_err(|e| format!("cannot listen on {host}:{port}: {e}"))?;
+    let at = on.local_addr().map_err(|e| format!("{host}:{port}: {e}"))?;
+    if setting("ENGINE_KEY")?.is_none() && !at.ip().is_loopback() {
+        eprintln!("[engine] other machines can reach {at} and there is no ENGINE_KEY, so whoever does may start, see and stop every game");
     }
-    (on, format!("{host}:{port}"))
+    Ok((on, at))
+}
+fn done(r: Result<(), String>) {
+    r.unwrap_or_else(|e| stop(&e))
 }
 fn stop(why: &str) -> ! {
     eprintln!("{why}");
@@ -84,23 +98,12 @@ fn stop(why: &str) -> ! {
 
 /// Asks a running server something, and prints what it says. Fails if it does not answer, so that
 /// `status` serves as a health check.
-fn ask(args: &[String], what: serde_json::Value) {
-    let at = Flags(args).text("--at").cloned().unwrap_or_else(|| format!("127.0.0.1:{}", setting("BRIDGE_PORT").unwrap_or("17200".into())));
-    match wire::ask(&at, what) {
-        Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap()),
-        Err(e) => stop(&e),
-    }
-}
-
-struct Flags<'a>(&'a [String]);
-impl Flags<'_> {
-    fn num(&self, n: &str, or: u64) -> u64 {
-        self.0.iter().position(|a| a == n).and_then(|i| self.0.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(or)
-    }
-    fn has(&self, n: &str) -> bool {
-        self.0.iter().any(|a| a == n)
-    }
-    fn text(&self, n: &str) -> Option<&String> {
-        self.0.iter().position(|a| a == n).and_then(|i| self.0.get(i + 1))
-    }
+fn ask(args: &[String], alone: &[&str], what: impl FnOnce(&Flags) -> serde_json::Value) -> Result<(), String> {
+    let f = Flags::new(args, &["--at"], alone)?;
+    let at = match f.text("--at", "")? {
+        Some(at) => at,
+        None => place(&f).map(|(host, port)| flags::near(&host, port))?,
+    };
+    println!("{}", serde_json::to_string_pretty(&wire::ask(&at, what(&f))?).unwrap());
+    Ok(())
 }

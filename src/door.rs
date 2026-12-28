@@ -4,7 +4,7 @@ use crate::desk::{framed, lock, Follower, Out};
 use crate::diary::Keys;
 use crate::game::{self, Rules, Seat};
 use crate::ids::random;
-use crate::live::Live;
+use crate::live::{self, Live};
 use crate::post::{same, sender};
 use crate::proto::{self, packet, reply, request::What, Code, Deck, Packet, Reply, Request};
 use crate::server::{Server, Table, NAME, STOPPED};
@@ -151,7 +151,7 @@ impl Drop for Due {
     /// Whoever was to answer has gone down over it.
     fn drop(&mut self) {
         if !*self.said.get_mut() {
-            say(&self.out, self.id, no(Code::CODE_FAILED, "the engine could not carry that out"));
+            say(&self.out, self.id, no(Code::CODE_FAILED, live::FAILED));
         }
     }
 }

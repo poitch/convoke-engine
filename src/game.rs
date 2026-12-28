@@ -1,4 +1,5 @@
 //! A game: XMage's own, set up here and moved along one answer at a time.
+use crate::disk;
 use crate::java::sym::{intern, Sym};
 use crate::vm::db;
 use crate::vm::host::{self, constant, make};
@@ -11,11 +12,8 @@ use std::sync::Arc;
 /// Where XMage's sources are under a checkout.
 pub fn roots(checkout: &std::path::Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = ["Mage/src/main/java", "Mage.Sets/src", "Mage.Common/src/main/java", "Mage.Server/src/main/java", "Mage.Server.Plugins/Mage.Player.Human/src", "Mage.Server.Plugins/Mage.Player.AI/src", "Mage.Server.Plugins/Mage.Player.AI.MAD/src", "Mage.Server.Plugins/Mage.Deck.Constructed/src"].iter().map(|d| checkout.join(d)).collect();
-    if let Ok(rd) = std::fs::read_dir(checkout.join("Mage.Server.Plugins")) {
-        let mut games: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("Mage.Game.")).map(|p| p.join("src")).collect();
-        games.sort();
-        out.extend(games);
-    }
+    let plugins = disk::list(&checkout.join("Mage.Server.Plugins"));
+    out.extend(plugins.iter().filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("Mage.Game.")).map(|p| p.join("src")));
     out
 }
 

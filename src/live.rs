@@ -2,7 +2,8 @@
 //! messages are the ones XMage's own server sends its clients.
 use crate::ask::{self, Do, Goal, Next, Open};
 use crate::auto::{self, Again, Go, Manner, Skip, Spot};
-use crate::desk::{lock, Desk, Follower, Replay};
+use crate::desk::{lock, Desk, Follower, Lap, Replay};
+use crate::diary::Move;
 use crate::door::Refused;
 use crate::game::{Game, Question, Status};
 use crate::java::sym::{intern, Sym};
@@ -64,7 +65,7 @@ struct Room {
 /// answer of a player's can be several.
 pub trait Scribe: std::marker::Send + Sync {
     /// The move as a diary has it.
-    fn before(&self, user: &str, m: &serde_json::Value, at: u64);
+    fn before(&self, user: &str, m: &Move, lap: Option<&Lap>, at: u64);
     /// `late` if it took too long, or too much memory, and was given up.
     fn after(&self, mark: u32, over: bool, late: bool);
 }
@@ -425,8 +426,8 @@ fn cause(vm: &mut Vm, a: &[V]) -> String {
     }
 }
 
-/// The same for those who follow it at a desk.
-fn show(vm: &mut Vm, game: &V, desk: &Mutex<Desk>, kind: Sym, a: &[V]) -> R<()> {
+/// The same for those who follow it at a desk. `people` are the players who are no computers.
+fn show(vm: &mut Vm, game: &V, desk: &Mutex<Desk>, people: &[u32], kind: Sym, a: &[V]) -> R<()> {
     let mut d = lock(desk);
     // What is said is told even if this cannot be found out, as being of the last turn that is known.
     if let Err(e) = d.tick(vm, game) {
@@ -438,7 +439,10 @@ fn show(vm: &mut Vm, game: &V, desk: &Mutex<Desk>, kind: Sym, a: &[V]) -> R<()> 
     }
     let text = a.iter().find_map(|x| if let V::Str(t) = x { Some(t.clone()) } else { None });
     if let ("informPlayer", Some(V::Id(p)), Some(t)) = (kind.str(), a.first(), &text) {
-        d.tell(Kind::KIND_NOTICE, t, Some(*p));
+        // It would wait for a computer without end.
+        if people.contains(p) {
+            d.tell(Kind::KIND_NOTICE, t, Some(*p));
+        }
     }
     let (Some(V::Enum(c, i)), "fireTableEvent") = (a.first(), kind.str()) else { return Ok(()) };
     match (vm.class(*c).consts[*i as usize].str(), text) {
@@ -503,7 +507,7 @@ impl Live {
         let (to, it) = (desk.clone(), l.game.game.clone());
         l.game.vm.tap = Some(Arc::new(move |vm, kind, a| {
             vm.besides(|vm| {
-                if let Err(e) = show(vm, &it, &to, kind, a) {
+                if let Err(e) = show(vm, &it, &to, &people, kind, a) {
                     eprintln!("[engine] {}: could not show {kind}: {}", lock(&to).name, vm.describe(&e));
                 }
             });
@@ -734,6 +738,12 @@ impl Live {
         if self.is_over() {
             return;
         }
+        let p = match &self.game.status {
+            // At a desk that is a choice of this question's, and it may be about somebody else, whose turn
+            // they play. By the old protocol it is what they did themselves, as in XMage.
+            Some(q) if what.str() == "UNDO" && self.desk.is_some() => q.player,
+            _ => p,
+        };
         let before = self.asked.clone();
         self.go(if what.str() == "CONCEDE" { Answer::Concede(p) } else { Answer::Act(p, what, about) });
         // The table takes the question away as it sends some of these. If it still stands, put it again.
@@ -1114,7 +1124,7 @@ impl Live {
     }
     fn settle_manner(&mut self, seat: usize, m: Manner, heard: impl FnOnce()) {
         let user = self.game.names[seat].clone();
-        self.before(&user, serde_json::json!({"kind": "settings", "value": m.write()}));
+        self.before(&user, Move::Settings(m));
         heard();
         self.manner(&user, m);
         self.noted();
@@ -1180,7 +1190,7 @@ impl Live {
         self.tell_passing(seat);
         // The table is another one from here on, whoever's loop it was.
         self.end_round();
-        self.before(&user, serde_json::json!({"kind": "action", "value": "CONCEDE"}));
+        self.before(&user, Move::Act(intern("CONCEDE"), None));
         heard();
         self.step(Answer::Concede(p));
         let next = self.follows();
@@ -1205,23 +1215,22 @@ impl Live {
     fn note(&mut self, user: &str, x: Do, player: u32) {
         let id = |n| self.game.vm.id_text(n);
         let m = match x {
-            Do::Id(n) => serde_json::json!({"kind": "uuid", "value": id(n)}),
-            Do::Yes | Do::No => serde_json::json!({"kind": "boolean", "value": x == Do::Yes}),
-            Do::Int(n) => serde_json::json!({"kind": "integer", "value": n}),
-            Do::Text(t) => serde_json::json!({"kind": "string", "value": t}),
-            Do::Mana(c) => serde_json::json!({"kind": "manaType", "value": c.str(), "playerId": id(player)}),
-            Do::Back => serde_json::json!({"kind": "action", "value": "UNDO"}),
+            Do::Id(n) => Move::Named(id(n)),
+            Do::Yes => Move::Bool(true),
+            Do::No => Move::Bool(false),
+            Do::Int(n) => Move::Int(n),
+            Do::Text(t) => Move::Text(t),
+            Do::Mana(c) => Move::Mana(c, id(player)),
+            Do::Back => Move::Act(intern("UNDO"), None),
         };
         self.before(user, m);
     }
-    fn before(&mut self, user: &str, mut m: serde_json::Value) {
-        if let Some(l) = self.desk.as_ref().and_then(|d| lock(d).lap()) {
-            m["loop"] = l.write();
-        }
+    fn before(&mut self, user: &str, m: Move) {
+        let lap = self.desk.as_ref().and_then(|d| lock(d).lap());
         let at = now();
         self.at(Some(at));
         if let Some(s) = &self.scribe {
-            s.before(user, &m, at);
+            s.before(user, &m, lap.as_ref(), at);
         }
     }
     fn noted(&mut self) {
@@ -1404,8 +1413,9 @@ pub mod tests {
                 ("t/Kind", "package t; public enum Kind { INFO, UPDATE }"),
                 ("t/Player", "package t; public class Player {
                     java.util.UUID id;
-                    Player(java.util.UUID id) { this.id = id; }
-                    java.util.UUID getTurnControlledBy() { return id; }
+                    java.util.UUID by;
+                    Player(java.util.UUID id, java.util.UUID by) { this.id = id; this.by = by; }
+                    java.util.UUID getTurnControlledBy() { return by; }
                     String getLogName() { return \"somebody\"; }
                     boolean isInGame() { return true; }
                 }"),
@@ -1433,6 +1443,7 @@ pub mod tests {
                                 next = first;
                                 inform(\"begins anew\");
                             }
+                            if (n == 8) return;
                             if (n == 0 || n == 9) throw new IllegalStateException(\"it broke\");
                             int left = more;
                             do {
@@ -1458,7 +1469,12 @@ pub mod tests {
                     UUID next;
                     UUID first;
                     boolean extra;
+                    UUID by;
+                    UUID undone;
 
+                    void plays(UUID by) { this.by = by; }
+                    void undo(UUID player) { undone = player; }
+                    UUID undone() { return undone; }
                     void turns(int turn, UUID active, UUID next, boolean extra) {
                         if (turn == 1) first = next;
                         this.turn = turn;
@@ -1471,7 +1487,7 @@ pub mod tests {
                     int getTurnNum() { return turn; }
                     UUID getActivePlayerId() { return active; }
                     Object getTurnStepType() { return null; }
-                    Player getPlayer(UUID id) { return new Player(id); }
+                    Player getPlayer(UUID id) { return new Player(id, by == null ? id : by); }
                 }"),
                 ("mage/view/GameView", "package mage.view; import java.util.*; public class GameView {
                     public String what = \"the table\";
@@ -1514,12 +1530,15 @@ pub mod tests {
             native("inform", |vm, _, a| vm.emit(crate::java::sym::intern("informPlayer"), vec![V::Id(1), a[0].clone()]).map(|_| V::Null));
             native("update", |vm, _, a| vm.emit(crate::java::sym::intern("fireTableEvent"), vec![a[0].clone()]).map(|_| V::Null));
             native("nap", |_, _, _| {
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(100));
                 Ok(V::Null)
             });
-            native("answer", |vm, _, _| match vm.take_answer()? {
-                Answer::Int(n) => Ok(V::Int(n)),
-                _ => Err(vm.fatal("not a number")),
+            native("answer", |vm, this, _| loop {
+                match vm.take_answer()? {
+                    Answer::Int(n) => return Ok(V::Int(n)),
+                    Answer::Act(who, _, _) => drop(vm.call_str(this, "undo", &[V::Id(who)])?),
+                    _ => return Err(vm.fatal("not a number")),
+                }
             });
             Little(dir, prog)
         }
@@ -1558,7 +1577,7 @@ pub mod tests {
             assert!(l.views(&all, asked).iter().map(|v| serde_json::from_str::<serde_json::Value>(v).unwrap()["before"].clone()).eq(before));
         }
         // Nobody can say what Ann could play, or it takes all the memory or the time there is.
-        (l.game.vm.room, l.longest_look) = (50_000, Duration::from_millis(900));
+        (l.game.vm.room, l.longest_look) = (50_000, Duration::from_millis(1500));
         for playable in ["", "too much", "too long"] {
             set(&mut l, "says", &[V::str(playable)]);
             assert_eq!(whats(&mut l, ann), ["the table", "the table"], "{playable}");
@@ -1574,11 +1593,52 @@ pub mod tests {
         // There is room for one of these views at a time.
         set(&mut l, "hides", &[V::Null, V::str("")]);
         set(&mut l, "takes", &[V::Int(30_000)]);
-        for asked in [None, ann, bob] {
-            assert!(whats(&mut l, asked).iter().all(|v| !v.is_empty()));
+        for (asked, seen) in [(None, ["the table", "the table"]), (ann, ["a card", "the table"]), (bob, ["the table", "a card"])] {
+            assert_eq!(whats(&mut l, asked), seen);
         }
         // What they have in common is only good as long as nothing happens.
         assert!(l.game.vm.moment.is_none());
+    }
+
+    /// Has what it is told of to look at.
+    struct Notes(Arc<Mutex<Vec<(String, Move)>>>);
+    impl Scribe for Notes {
+        fn before(&self, user: &str, m: &Move, _: Option<&Lap>, _: u64) {
+            lock(&self.0).push((user.into(), m.clone()));
+        }
+        fn after(&self, _: u32, _: bool, _: bool) {}
+    }
+
+    #[test]
+    fn what_is_taken_back_for_somebody_is_so_as_well_when_that_is_made_again() {
+        let little = Little::new("undoes");
+        let begin = |mut l: Live| {
+            let it = l.game.game.clone();
+            // Bob plays Ann's turn, and so is asked what she is.
+            l.game.call(&it, "plays", &[V::Id(2)]).unwrap_or_else(|_| panic!());
+            l.start();
+            assert_eq!((l.asked.as_ref().map(|a| a.0.as_str()), l.game.status.as_ref().map(|q| q.player)), (Some("bob"), Some(1)));
+            l
+        };
+        let at_desk = || begin(Live::at_desk(little.game(), &TWO(), Arc::new(Mutex::new(Desk::new(false)))));
+        let undone = |l: &mut Live| {
+            let it = l.game.game.clone();
+            let V::Id(id) = l.game.call(&it, "undone", &[]).unwrap_or_else(|_| panic!()) else { panic!("nothing is undone") };
+            id
+        };
+        let mut l = at_desk();
+        let notes: Arc<Mutex<Vec<(String, Move)>>> = Default::default();
+        l.scribe = Some(Box::new(Notes(notes.clone())));
+        l.run(Some(Do::Back), || {});
+        assert_eq!(undone(&mut l), 1);
+        let mut again = at_desk();
+        let (user, m) = lock(&notes).remove(0);
+        m.clone().make(&mut again, &user);
+        assert_eq!((user.as_str(), undone(&mut again)), ("bob", 1));
+        // By the old protocol it is about what they did themselves.
+        let mut old = begin(Live::new(little.game(), &TWO(), hearing().0));
+        m.make(&mut old, "bob");
+        assert_eq!(undone(&mut old), 2);
     }
 
     #[test]
@@ -1609,18 +1669,30 @@ pub mod tests {
     }
 
     #[test]
+    fn no_word_waits_for_a_computer() {
+        let little = Little::new("computer");
+        for (ann, waits) in [(Some("ann".to_string()), 1), (None, 0)] {
+            let desk = Arc::new(Mutex::new(Desk::new(false)));
+            let mut l = Live::at_desk(little.game(), &[ann, Some("bob".into())], desk.clone());
+            // As it begins, she is told something that nobody else is.
+            l.start();
+            assert_eq!(lock(&desk).owes(), waits);
+        }
+    }
+
+    #[test]
     fn what_it_takes_to_show_a_move_is_not_the_moves_own_time() {
         let little = Little::new("shows");
         let (send, heard) = hearing();
         let mut l = Live::new(little.game(), &TWO(), send);
         l.start();
         // Ann's views never end, and all of Bob's together take longer than a move may.
-        (l.longest, l.longest_look) = (Duration::from_millis(100), Duration::from_millis(800));
+        (l.longest, l.longest_look) = (Duration::from_millis(250), Duration::from_millis(2400));
         let it = l.game.game.clone();
         let set = |l: &mut Live, what: &str, to: &[V]| l.game.call(&it, what, to).map(|_| ()).unwrap_or_else(|_| panic!());
         set(&mut l, "hides", &[V::Id(1), V::str("too long")]);
         set(&mut l, "slows", &[]);
-        set(&mut l, "repeats", &[V::Int(14)]);
+        set(&mut l, "repeats", &[V::Int(2)]);
         let answer = |l: &mut Live| {
             lock(&heard).clear();
             l.answer("ann", Answer::Int(5));
@@ -1631,10 +1703,11 @@ pub mod tests {
         for _ in 0..2 {
             let all = answer(&mut l);
             let all: Vec<_> = all.iter().map(|x| (x.0.as_str(), x.1.as_str(), x.2.as_str())).collect();
-            assert!(all[..15].iter().all(|x| *x == ("bob", "GAME_UPDATE", "the table")), "{all:?}");
-            assert_eq!(all[15..], [("ann", "GAME_INFORM_PERSONAL", ""), ("ann", "GAME_GET_AMOUNT", ""), ("bob", "GAME_UPDATE_AND_INFORM", "the table")]);
+            assert!(all.len() == 6 && all[..3].iter().all(|x| *x == ("bob", "GAME_UPDATE", "the table")), "{all:?}");
+            assert_eq!(all[3..], [("ann", "GAME_INFORM_PERSONAL", ""), ("ann", "GAME_GET_AMOUNT", ""), ("bob", "GAME_UPDATE_AND_INFORM", "the table")]);
         }
         // A move that shows the table over and over comes to an end for all that.
+        l.longest_look = Duration::from_millis(1000);
         set(&mut l, "hides", &[V::Null, V::str("")]);
         set(&mut l, "repeats", &[V::Int(-1)]);
         let all = answer(&mut l);
@@ -1644,7 +1717,7 @@ pub mod tests {
         // The same at a desk, which hangs here before it has anything to show.
         let mut l = Live::at_desk(little.game(), &TWO(), Arc::new(Mutex::new(Desk::new(false))));
         l.start();
-        (l.longest, l.longest_look) = (Duration::from_millis(100), Duration::from_millis(300));
+        (l.longest, l.longest_look) = (Duration::from_millis(400), Duration::from_millis(300));
         set(&mut l, "sticks", &[]);
         for (more, failures) in [(0, 0), (-1, 1)] {
             set(&mut l, "repeats", &[V::Int(more)]);
@@ -1757,7 +1830,7 @@ pub mod tests {
         // By the engine's own protocol it goes to the desk, for whoever comes there.
         let desk = Mutex::new(Desk::new(false));
         lock(&desk).begin(&[1, 2], &["ann".into(), "bob".into()], 0);
-        assert!(show(&mut vm, &V::Null, &desk, crate::java::sym::intern("fireTableEvent"), &[V::Enum(kinds, 0), V::str("a line")]).is_ok());
+        assert!(show(&mut vm, &V::Null, &desk, &[], crate::java::sym::intern("fireTableEvent"), &[V::Enum(kinds, 0), V::str("a line")]).is_ok());
         let heard = crate::desk::tests::join(&mut lock(&desk), 0);
         lock(&desk).gone("broken");
         assert_eq!(lock(&heard)[0].events[0].words[0].text, "a line");

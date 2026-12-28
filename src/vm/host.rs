@@ -3,6 +3,7 @@
 use super::program::Native;
 use super::run::{Answer, Exc, Vm, R};
 use super::value::*;
+use crate::disk;
 use crate::java::sym::{intern, Sym};
 use regex::Regex;
 use rustc_hash::FxHashMap;
@@ -66,11 +67,8 @@ impl Data {
             let card_re = Regex::new(r#"new (?:ExpansionSet\.)?SetCardInfo\("((?:[^"\\]|\\.)*)",\s*"?([^",]+)"?,\s*Rarity\.(\w+),\s*([\w.]+)\.class"#).unwrap();
             let mut out = Cards::default();
             for r in &self.roots {
-                let Ok(rd) = std::fs::read_dir(r.join("mage/sets")) else { continue };
-                let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-                files.sort();
-                for f in files {
-                    let src = std::fs::read_to_string(&f).unwrap_or_default();
+                for f in disk::list(&r.join("mage/sets")) {
+                    let src = disk::text(&f).unwrap_or_default();
                     // Cards that are switched off are lines with `//` before them.
                     let src: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).flat_map(|l| [l, "\n"]).collect();
                     let Some(m) = set_re.captures(&src) else { continue };
@@ -107,7 +105,7 @@ impl Data {
         self.tokens.get_or_init(|| {
             let mut out = Tokens::default();
             for r in &self.roots {
-                let text = std::fs::read_to_string(r.join("../resources/tokens-database.txt")).unwrap_or_default();
+                let text = disk::text(&r.join("../resources/tokens-database.txt")).unwrap_or_default();
                 for l in text.lines().filter(|l| l.starts_with('|')) {
                     let p: Vec<&str> = l.split('|').map(str::trim).collect();
                     let [_, kind, name, image, class, _] = p[..] else { continue };
@@ -122,7 +120,7 @@ impl Data {
                     out.all.push(Token { kind: intern(kind), name: name.into(), set: set.into(), image: image.parse().unwrap_or(0), class: class.into() });
                 }
                 // The helper cards (Copy, Morph, The Monarch) are written out in code.
-                let src = std::fs::read_to_string(r.join("mage/cards/repository/TokenRepository.java")).unwrap_or_default();
+                let src = disk::text(&r.join("mage/cards/repository/TokenRepository.java")).unwrap_or_default();
                 let names: FxHashMap<String, String> =
                     Regex::new(r#"String (XMAGE_IMAGE_NAME_\w+) = "([^"]*)""#).unwrap().captures_iter(&src).map(|m| (m[1].to_string(), m[2].to_string())).collect();
                 for m in Regex::new(r"createXmageToken\((XMAGE_IMAGE_NAME_\w+), (\d+),").unwrap().captures_iter(&src) {
@@ -302,7 +300,7 @@ const NATIVES: &[(&str, &str, Native)] = &[
     ("mage.cards.RateCard", "readLines", |vm, _, a| {
         let name = vm.str(&a[0])?;
         let p = vm.prog.clone();
-        let text = p.data.roots.iter().filter(|r| r.ends_with("src/main/java")).find_map(|r| std::fs::read_to_string(r.join("../resources").join(name.trim_start_matches('/'))).ok());
+        let text = p.data.roots.iter().filter(|r| r.ends_with("src/main/java")).find_map(|r| disk::text(&r.join("../resources").join(name.trim_start_matches('/'))));
         if text.is_none() {
             p.note(format!("no card is rated by {name}, which is not there"));
         }

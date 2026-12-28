@@ -235,8 +235,7 @@ such games, try what each kind of client may and may not do, and send noise.
 
 ## In which order
 
-1. Done: the schema, starting and following, the state and its changes, answers, and the check against the
-   old protocol.
+1. Done: the schema, starting and following, the state and its changes, and answers.
 2. Done: settings, skipping ahead, only what can be answered, taking back, and loops. Left for later: what
    cannot be paid for, and which lines of the log no longer hold.
 3. Done: convoke has moved over, and has let go of XMage and its bridge.

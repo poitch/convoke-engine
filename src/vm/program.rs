@@ -3,6 +3,7 @@ use super::compile::Code;
 use super::jdk;
 use super::run::{Exc, Vm};
 use super::value::{Cls, Fields, V};
+use crate::disk;
 use crate::java::ast::*;
 use crate::java::parse::parse;
 use crate::java::sym::{intern, s, Sym};
@@ -125,6 +126,7 @@ pub struct Class {
 /// More than anything of XMage's that has no constructor of its own passes on.
 pub const MOST_ARGS: usize = 15;
 
+#[derive(Clone)]
 struct Pending {
     decl: Arc<ClassDecl>,
     file: Arc<FileCtx>,
@@ -312,19 +314,18 @@ impl Program {
         let line = format!("\nclass {n} ");
         let mut near: Vec<&PathBuf> = self.files.iter().filter(|(f, _)| f.str().rsplit_once('.').is_some_and(|(p, _)| p == package.str())).map(|(_, p)| p).collect();
         near.sort();
-        let path = near.into_iter().find(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains(&line)))?;
+        let path = near.into_iter().find(|p| disk::text(p).is_some_and(|t| t.contains(&line)))?;
         self.locked(|| self.read_file(path));
         self.known(intern(&format!("{package}.{n}")))
     }
 
     fn read_file(&self, path: &Path) {
-        if !self.read.lock().unwrap().insert(path.to_path_buf()) {
+        if self.read.lock().unwrap().contains(path) {
             return;
         }
-        let src = match path.to_str().and_then(super::ours::java) {
-            Some(j) => j.to_string(),
-            None => std::fs::read_to_string(path).unwrap_or_default(),
-        };
+        let src = path.to_str().and_then(super::ours::java).map(String::from).or_else(|| disk::text(path));
+        let src = src.unwrap_or_else(|| disk::down(path, &"it was there when the engine started, and is not any more"));
+        self.read.lock().unwrap().insert(path.to_path_buf());
         let stem = path.file_stem().map_or(String::new(), |s| format!(".{}", s.to_string_lossy()));
         let class = super::ours::PATCHES.iter().map(|p| p.class).find(|c| c.ends_with(&stem) && path.ends_with(format!("{}.java", c.replace('.', "/"))));
         let src = match class {
@@ -377,7 +378,16 @@ impl Program {
                 p = self.pending.lock().unwrap().remove(&c);
             }
             let Some(p) = p else { panic!("class {} is not known", self.name(c)) };
+            /// Has the class there to be linked again if a file that it needs cannot be read now.
+            struct Back<'a>(&'a Program, Cls, Option<Pending>);
+            impl Drop for Back<'_> {
+                fn drop(&mut self) {
+                    self.2.take().into_iter().for_each(|p| drop(self.0.pending.lock().unwrap().insert(self.1, p)));
+                }
+            }
+            let mut back = Back(self, c, Some(p.clone()));
             let cls = self.build(c, p);
+            back.2 = None;
             self.put(cls);
             self.classes[c as usize].get().unwrap()
         })
@@ -728,10 +738,8 @@ pub fn zero(t: Ct) -> V {
 }
 
 fn index(root: &Path, d: &Path, files: &mut FxHashMap<Sym, PathBuf>, packages: &mut FxHashSet<Sym>) {
-    let Ok(rd) = std::fs::read_dir(d) else { return };
     let mut any = false;
-    for e in rd.flatten() {
-        let p = e.path();
+    for p in disk::list(d) {
         if p.is_dir() {
             index(root, &p, files, packages);
         } else if p.extension().is_some_and(|x| x == "java") {
