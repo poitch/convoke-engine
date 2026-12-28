@@ -90,11 +90,17 @@ the same machine runs them, and each replacement has to keep them passing.
 - That is only for what is wrong with the game. A file that cannot be read, as when too many
   are open, is tried again for some three seconds. After that the thread goes down with
   whatever needed it, so that nothing is kept of half a card, and the next game to want
-  that card reads it again. A game that cannot go on without such a file, or whose diary is
-  the file, is given up as well, but its diary stays where it is for the next server, unless
-  somebody ends the game before that. To that one it is as if this one had been down from
-  then on, so the diary is no older. By the bridge's protocol people can still leave such a
-  game, which is written down as in any other.
+  that card reads it again. A move that needed it is left out like any other, but that does
+  not count towards the three times.
+- A game is given up as well if it cannot be made again without such a file, if its diary is
+  the file, or if it came to one three times after the same move, since then it may not get
+  past it. But its diary stays where it is for the next server, unless somebody ends
+  the game before that. To that one it is as if this one had been down from then on, so the
+  diary is no older. By the bridge's protocol people can still leave such a game, which is
+  written down as in any other.
+- Of a diary that cannot be read as the server starts, only the name is known, which is that of
+  the game. So there is no table to follow it at or to remove, and nobody can leave it. `Stop`
+  ends it all the same, whichever protocol it was played by.
 - A diary says when its game has ended. For an hour it still comes back so that whoever was
   away can see how, but after those that are on, unless servers went down with them. One
   that will not, or that the server went down with, is deleted: nothing is lost. Only

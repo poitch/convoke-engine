@@ -366,9 +366,12 @@ impl Client {
             }),
             Some(What::Stop(x)) => {
                 hosts()?;
-                let t = s.played(&x.game).ok_or_else(|| (Code::CODE_NO_GAME, s.none("game", &x.game)))?;
-                s.at(&t, |live| if let Some(l) = live { l.stop(STOPPED) });
-                s.close(&t);
+                if let Some(t) = s.played(&x.game) {
+                    s.at(&t, |live| if let Some(l) = live { l.stop(STOPPED) });
+                    s.close(&t);
+                } else if !s.forget(&x.game) {
+                    return no(Code::CODE_NO_GAME, s.none("game", &x.game));
+                }
                 Ok(Some(None))
             }
         }

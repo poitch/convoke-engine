@@ -45,7 +45,8 @@ const LOG_KEPT: usize = 300;
 pub const PATIENCE: Duration = Duration::from_secs(5);
 /// A game that has ended is dropped after this long, if not everyone has left it by then.
 const AFTER: Duration = Duration::from_secs(3600);
-/// How often one game may bring down the thread it is on before it is given up.
+/// How often one game may bring down the thread it is on before it is given up. If that is because of a file
+/// that cannot be read, how often at the same place.
 const FALLS: u32 = 3;
 /// How far a game that was on may be taken back to get past an error.
 const BACK: usize = 20;
@@ -98,7 +99,7 @@ pub struct Config {
     /// new protocol.
     pub players: bool,
     /// Where to write down how each game goes, move by move, to have it again if the server goes
-    /// down. It holds the players' decks. A game that has ended is taken out.
+    /// down. It holds the players' decks and the keys to their seats. A game that has ended is taken out.
     pub diary: Option<PathBuf>,
     /// Keeps the diaries of games that have ended, in a directory beside the others.
     pub keep: bool,
@@ -210,9 +211,15 @@ struct Stand {
     /// A move is being made, so if the thread goes down now that is why.
     making: bool,
     falls: u32,
+    /// After so many moves a file could not be read, and how often it was there.
+    stuck: (usize, u32),
 }
 
 impl Stand {
+    /// For the same game from its start.
+    fn anew(&self) -> Stand {
+        Stand { falls: self.falls, stuck: self.stuck, ..Default::default() }
+    }
     /// For the diary, with the next move.
     fn mark(&self) -> Option<Mark> {
         let owed = || self.told.iter().map(|n| self.made + 1 - n).collect();
@@ -327,7 +334,7 @@ impl Table {
     /// The game has begun.
     fn begun(&self, l: &Live) {
         let mut s = lock(&self.stand);
-        *s = Stand { mark: Some(l.mark()), told: vec![0; self.size], falls: s.falls, ..Default::default() };
+        *s = Stand { mark: Some(l.mark()), told: vec![0; self.size], ..s.anew() };
         drop(s);
         self.goes_on(l.is_over());
         self.settle();
@@ -636,7 +643,7 @@ impl Server {
             };
             let later = |why: &dyn std::fmt::Display| {
                 eprintln!("[engine] {why}. {LATER}");
-                diaries.unread.fetch_add(1, Ordering::Relaxed);
+                lock(&diaries.unread).push(path.clone());
             };
             let l = match diary::left(&path) {
                 Ok(l) => l,
@@ -679,7 +686,7 @@ impl Server {
         diaries.beat();
         // Once the last game is over the engine is stopped, and the next one is there for new games. One
         // that cannot be read may still be on.
-        if diaries.unread.load(Ordering::Relaxed) == 0 && found.iter().all(|f| f.1.over) {
+        if lock(&diaries.unread).is_empty() && found.iter().all(|f| f.1.over) {
             self.drain(false)?;
         }
         // What was touched last is most likely waited for, unless it has ended.
@@ -916,7 +923,7 @@ impl Server {
         *t.kept() = Kept::default();
         {
             let mut s = lock(&t.stand);
-            *s = Stand { falls: s.falls, ..Default::default() };
+            *s = s.anew();
         }
         let mut l = self.deal(t, &past.start)?;
         l.call(lock(&t.game).clone().unwrap_or_default());
@@ -965,8 +972,18 @@ impl Server {
         }
         let (at, falls) = {
             let mut s = lock(&t.stand);
-            s.falls += 1;
-            (std::mem::take(&mut s.making).then_some(s.made), s.falls)
+            let falls = match why {
+                Fault::Game(_) => {
+                    s.falls += 1;
+                    s.falls
+                }
+                // That is not the game's fault, and only counts for as long as it gets no further.
+                Fault::Disk(_) => {
+                    s.stuck = (s.made, if s.stuck.0 == s.made { s.stuck.1 + 1 } else { 1 });
+                    s.stuck.1
+                }
+            };
+            (std::mem::take(&mut s.making).then_some(s.made), falls)
         };
         // The players may have heard of an end that is taken back now.
         t.over.store(t.had_ended(), Ordering::Relaxed);
@@ -988,6 +1005,9 @@ impl Server {
                 }
                 Err(e) => why = e,
             }
+        } else if let (Fault::Disk(_), Some(at)) = (&why, at) {
+            // The next server may not have the file either, and is to have the game all the same.
+            lock(&t.diary).iter_mut().for_each(|d| d.cut(at));
         }
         self.give_up(t, &why);
     }
@@ -1199,6 +1219,18 @@ impl Server {
             s.drop_table(&it);
         });
     }
+    /// Ends a game that this server has no table for, as its diary could not be read. Says whether there is
+    /// such a game.
+    pub fn forget(&self, game: &str) -> bool {
+        let Some(d) = &self.diaries else { return false };
+        let path = d.of(game);
+        let mut unread = lock(&d.unread);
+        let Some(i) = unread.iter().position(|p| *p == path) else { return false };
+        unread.remove(i);
+        drop(unread);
+        self.done_with(&path);
+        true
+    }
     /// Notes that a game has begun. If its start was given up it is over, and there is nothing to bring
     /// back: how far it came by then cannot be found out again, and another time it might not even end.
     pub fn begun(&self, t: &Table, l: &mut Live) {
@@ -1383,7 +1415,7 @@ impl Server {
 
     /// How many games this server could not go on with, and leaves to the next one.
     fn for_next(&self) -> usize {
-        let unread = self.diaries.as_ref().map_or(0, |d| d.unread.load(Ordering::Relaxed));
+        let unread = self.diaries.as_ref().map_or(0, |d| lock(&d.unread).len());
         unread + lock(&self.tables).values().filter(|t| t.is_for_next()).count()
     }
     /// How much is going on here, for whoever decides where the next table goes or looks after this
@@ -1777,8 +1809,8 @@ struct Diaries {
     held: std::fs::File,
     /// How long there was no server.
     down: Duration,
-    /// So many could not be read, and are left to the next server.
-    unread: AtomicUsize,
+    /// Those that could not be read, and are left to the next server.
+    unread: Mutex<Vec<PathBuf>>,
     /// Those that could not be taken away yet, and where they are to go.
     done: Mutex<Vec<(PathBuf, &'static str)>>,
 }
@@ -1822,7 +1854,7 @@ impl Diaries {
     /// The server runs. If there is one that it could not read, the date stays as it is, as in
     /// `Server::beat`.
     fn beat(&self) {
-        if self.unread.load(Ordering::Relaxed) == 0 {
+        if lock(&self.unread).is_empty() {
             let _ = self.held.set_modified(std::time::SystemTime::now());
         }
     }
@@ -2385,6 +2417,8 @@ mod tests {
             settled(&s, &t);
         };
         (4..7).for_each(make);
+        lock(&t.stand).falls = 1;
+        lock(&t.stand).stuck = (2, 1);
         // There is no time for anything this time. What is known to have ended needs none, and nothing says
         // that of the last move, so that is given up. That is written down, and holds from then on.
         for _ in 0..2 {
@@ -2413,6 +2447,9 @@ mod tests {
         // Until it is dealt again there is no saying how far it has come. This one cannot be.
         let size = lock(&t.diary).as_ref().unwrap().size().unwrap();
         assert!(s.remake(&t, size, false, &AtomicUsize::new(0)).is_err() && lock(&t.stand).mark().is_none());
+        // What went wrong before is still known.
+        let known = lock(&t.stand).anew();
+        assert_eq!((known.falls, known.stuck), (1, (2, 1)));
         std::fs::remove_file(&path).unwrap();
         // If it is the start that is given up, there is nothing to make again.
         *lock(&t.diary) = Some(Diary::begin(path.clone(), &t.place("g"), &start));
@@ -2650,15 +2687,29 @@ mod tests {
         // The thread goes down with it for the last time, because of the game or of a file that it needs.
         for (name, ended, why, at) in [
             ("fell", false, Fault::Game("no".into()), "engine/lost"), ("fell-ended", true, Fault::Game("no".into()), ""),
+            // A file does not count, so this is had again, which fails because of the game. Unless it is always
+            // the same place that it cannot get past.
+            ("fell-card", false, Fault::Disk("no".into()), "engine/lost"), ("fell-ended-card", true, Fault::Disk("no".into()), ""),
+            ("fell-stuck", false, Fault::Disk("no".into()), "engine"),
+            // Here its diary cannot be read either.
             ("fell-unread", false, Fault::Disk("no".into()), "engine"), ("fell-ended-unread", true, Fault::Disk("no".into()), "engine"),
+            // Nobody tries to, after so many times that were the game's fault.
+            ("fell-again-unread", false, Fault::Game("no".into()), "engine/lost"),
         ] {
             let (s, t, _) = seated();
-            let mut d = diary::tests::begun(&dir.join(format!("engine/{name}.jsonl")));
+            let path = dir.join(format!("engine/{name}.jsonl"));
+            let mut d = diary::tests::begun(&path);
             if ended {
                 d.over();
             }
             *lock(&t.diary) = Some(d);
-            lock(&t.stand).falls = FALLS - 1;
+            if name.ends_with("unread") {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            // It is the fourth move that it cannot make, or it was making none.
+            let (stuck, file) = (name == "fell-stuck", matches!(why, Fault::Disk(_)));
+            *lock(&t.stand) = Stand { made: 3, making: stuck, falls: FALLS - 1, stuck: (stuck as usize * 3, FALLS - 1), ..Default::default() };
             s.at(&t, move |_| match why {
                 Fault::Disk(why) => disk::down(std::path::Path::new("a card"), &why),
                 Fault::Game(why) => panic!("{why}"),
@@ -2666,7 +2717,37 @@ mod tests {
             settled(&s, &t);
             let is: Vec<_> = ["engine", "engine/lost", "engine/over"].into_iter().filter(|d| dir.join(d).join(format!("{name}.jsonl")).exists()).collect();
             assert_eq!(is.join(" "), at, "{name}");
+            assert_eq!(lock(&t.stand).stuck.0, file as usize * 3, "{name}");
+            // The next server has it without that move, as it may not have the file either.
+            assert!(!stuck || std::fs::read_to_string(&path).unwrap().contains("{\"cut\":3}\n{\"again\":false}"));
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_game_whose_diary_could_not_be_read_can_be_stopped() {
+        let _files = lock(&FILES);
+        let dir = std::env::temp_dir().join(format!("diaries-unread-{}", std::process::id()));
+        let at = |name: &str| dir.join(format!("engine/{name}.jsonl"));
+        ["one", "two"].iter().for_each(|name| std::fs::create_dir_all(at(name)).unwrap());
+        let s = next(&dir);
+        let on = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (to, it) = (on.local_addr().unwrap().to_string(), s.clone());
+        std::thread::spawn(move || it.listen(on));
+        let mut host = crate::client::Caller::with(&to, "").unwrap();
+        let mut stop = |game: &str| host.ask(proto::Stop { game: game.into(), ..Default::default() }).is_ok();
+        let beats = || {
+            let long_ago = std::time::SystemTime::now() - Duration::from_secs(30 * 3600);
+            diary::touched(&dir.join("engine/lock"), long_ago);
+            s.beat(&[]);
+            std::fs::metadata(dir.join("engine/lock")).unwrap().modified().unwrap() > long_ago + Duration::from_secs(3600)
+        };
+        assert!(!stop("three") && s.about().for_next == 2);
+        assert!(stop("one") && !stop("one") && !beats());
+        assert_eq!((s.about().for_next, at("one").exists(), at("over/one").exists(), at("two").exists()), (1, false, true, true));
+        // The next server has nothing to wait for any more.
+        assert!(stop("two") && s.about().for_next == 0 && beats());
+        drop(s);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

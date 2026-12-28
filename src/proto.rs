@@ -2490,7 +2490,7 @@ pub struct Status {
     /// Field 4: `draining`
     pub draining: bool,
     /// Games it could not go on with, because a file could not be read. The next engine with the same
-    /// diaries has them, unless they are stopped.
+    /// diaries has them, unless somebody ends them before that.
     ///
     /// Field 5: `for_next`
     pub for_next: u32,
@@ -3357,7 +3357,8 @@ pub struct Start {
     pub open: bool,
     /// What you call this request, in up to 100 letters that nobody else would come up with. If no answer
     /// comes, or CODE_AWAY, send it again as it is: a game that has begun because of it is not started
-    /// twice. Without it, the game would be there with nobody to know its keys.
+    /// twice, unless its diary cannot be read. Without it, the game would be there with nobody to know its
+    /// keys.
     ///
     /// Field 7: `token`
     pub token: ::buffa::alloc::string::String,
@@ -4361,7 +4362,8 @@ pub const __CONCEDE_TEXT_ANY: ::buffa::type_registry::TextAnyEntry =
         text_encode: ::buffa::type_registry::any_encode_text::<Concede>,
         text_merge: ::buffa::type_registry::any_merge_text::<Concede>,
     };
-/// Ends a game without a winner. Only with the server's own key.
+/// Ends a game without a winner, also one of which the engine only knows that it cannot read its diary.
+/// Only with the server's own key.
 #[derive(Clone, PartialEq, Default)]
 pub struct Stop {
     /// Field 1: `game`

@@ -79,10 +79,12 @@ computers as long as they had to think.
 - Every move notes how the game stood before it. A game that comes out differently,
   because the cards or the engine have changed since, is given up and not continued:
   let games end before upgrading. Its diary is moved to `lost`.
-- If a file cannot be read, a diary or a card, that does not make the game a lost one. This `serve`
-  cannot go on with it, but unless somebody ends it, its diary stays where it is for the next one, and
-  is no older by then. `status` has the number of such games, `forNext`. A `serve` that cannot tell
-  which diaries there are does not start.
+- If a file cannot be read, a diary or a card, that does not make the game a lost one. A move that
+  needs it is taken back, and the game goes on. If it gets no further that way, it is over for this
+  `serve`, but unless somebody ends it, its diary stays where it is for the next one, and is no older
+  by then. `status` has the number of such games, `forNext`. If it was the diary that could not be read
+  as this `serve` started, only `Stop` of the engine's own protocol ends the game. A `serve` that cannot
+  tell which diaries there are does not start.
 - A move that brings the server down time and again is left out. If that does not help, or it
   is the very first one, the game is given up, so it cannot go on for ever.
 - Lines of chat are not kept. A power cut can also cost the last moves, and then the
@@ -90,7 +92,9 @@ computers as long as they had to think.
 - While the disk cannot be written, games go on and what is missing is kept in memory.
   It is written as soon as that is possible, but would not survive a crash until then.
 
-The files hold the players' decks. One is deleted an hour after its game has ended, or when
+The files hold the players' decks, the keys to their seats and what the rest of a game is shuffled by.
+So only the user that `serve` runs as can read them, and a copy of one is a secret for as long as the
+game is on. A diary is deleted an hour after its game has ended, or when
 nobody has played it for 24 hours, not counting those the server was down. It goes at once when
 the game is stopped or its table removed, and, by the bridge's protocol, when everybody has left it.
 With `--keep` it is moved to `over` instead. A server that starts within that hour tries once to

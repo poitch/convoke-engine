@@ -111,7 +111,7 @@ message Status {
   // No new games are taken, because the engine is to be stopped.
   bool draining = 4;
   // Games it could not go on with, because a file could not be read. The next engine with the same
-  // diaries has them, unless they are stopped.
+  // diaries has them, unless somebody ends them before that.
   uint32 for_next = 5;
 }
 
@@ -162,7 +162,8 @@ message Start {
   bool open = 6;
   // What you call this request, in up to 100 letters that nobody else would come up with. If no answer
   // comes, or CODE_AWAY, send it again as it is: a game that has begun because of it is not started
-  // twice. Without it, the game would be there with nobody to know its keys.
+  // twice, unless its diary cannot be read. Without it, the game would be there with nobody to know its
+  // keys.
   string token = 7;
 }
 
@@ -208,7 +209,8 @@ message Concede {
   uint32 game = 1;
 }
 
-// Ends a game without a winner. Only with the server's own key.
+// Ends a game without a winner, also one of which the engine only knows that it cannot read its diary.
+// Only with the server's own key.
 message Stop {
   string game = 1;
 }

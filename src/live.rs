@@ -1691,11 +1691,14 @@ pub mod tests {
         };
         assert_eq!([0, 1].map(&mut hears), [(true, (1, 1)), (true, (1, 2))]);
         // This game cannot be shown to anybody, which nobody tries during a loop.
-        let _bob = crate::desk::tests::join(&mut lock(&desk), 1);
+        let bob = crate::desk::tests::join(&mut lock(&desk), 1);
         lock(&desk).round("ann");
         assert_eq!([0, 1].map(&mut hears), [(true, (2, 1)), (true, (2, 2))]);
         lock(&desk).at_lap(None);
         assert_eq!([0, 1].map(&mut hears), [(true, (3, 1)), (false, (3, 2))]);
+        // The lines are from every other turn. He gets them all, now that there is an update.
+        let turns: Vec<_> = lock(&bob).iter().flat_map(|u| &u.events).map(|e| e.turn).collect();
+        assert_eq!(turns, [1, 3, 5]);
     }
 
     #[test]
