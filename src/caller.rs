@@ -1,7 +1,7 @@
 //! The other end of the new protocol: a connection, bots that play whole games on it knowing only
 //! what they are sent, and somebody who looks on. The bots do not think. What they check is that
 //! every game can be played like this, and that what they have been sent adds up.
-use crate::crash::is_played;
+use crate::crash::{is_played, Plays};
 use crate::desk::framed;
 use crate::door::{read, MAGIC, VERSION};
 use crate::game::{self, Seat};
@@ -405,6 +405,18 @@ pub struct Crowd {
     pub restless: bool,
     trace: bool,
 }
+impl Plays for Crowd {
+    fn answers(&self, table: usize) -> usize {
+        self.tables[table].answers
+    }
+    fn has_gone_on(&self, table: usize, before: usize) -> bool {
+        let t = &self.tables[table];
+        t.answers > before + 1 || !t.gone && t.over.as_deref().is_some_and(is_played)
+    }
+    fn play_for(&mut self, long: Duration) -> Res<()> {
+        self.play_on(long)
+    }
+}
 impl Crowd {
     /// Starts all these tables and sits down at them.
     pub fn sit(at: &str, key: &str, tables: &[Vec<Seat>], seed: u64) -> Res<Crowd> {
@@ -484,12 +496,7 @@ impl Crowd {
     pub fn is_following(&self) -> bool {
         self.asked.is_empty() && self.away.is_empty()
     }
-    /// Whether the game at this table has gone on since so many answers were given to it: one more that
-    /// was taken leads to another question, which is answered as well, or to the end of the game.
-    pub fn has_gone_on(&self, t: usize, before: usize) -> bool {
-        let t = &self.tables[t];
-        t.answers > before + 1 || !t.gone && t.over.as_deref().is_some_and(is_played)
-    }
+
     fn wrong(&mut self, what: String) {
         *self.report.errors.entry(what).or_default() += 1;
     }

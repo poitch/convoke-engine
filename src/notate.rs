@@ -5,6 +5,7 @@
 //! turns into the same again.
 
 use crate::proto::{event, Event};
+use crate::see::Rounds;
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -102,6 +103,11 @@ struct Writer<'a> {
     /// The players in the order of their turns.
     order: Vec<u32>,
     rounds: Vec<Round>,
+    /// The turns, also those that were skipped, and the number of the last that was not.
+    turns: Rounds,
+    number: u32,
+    /// Whether an extra turn is about to begin.
+    extra: bool,
     active: u32,
     lives: Vec<Option<i32>>,
     out: Vec<u32>,
@@ -116,13 +122,25 @@ struct Writer<'a> {
 fn lines(about: &About, log: &[Event]) -> Vec<String> {
     log.iter().filter(|e| e.kind == event::Kind::KIND_LOG).map(|e| marked(e, &about.players)).collect()
 }
-/// The players' ids from seat 1 on. Whoever has not had a turn sits after the last who had, the way the
-/// players are listed.
+/// Whose turn begins with this line, XMage's number of it, or none if it is skipped, and whether it is an
+/// extra one. Of one that is skipped only the line before says that.
+fn begins<'l>(l: &'l str, extra: &mut bool) -> Option<(&'l str, Option<u32>, bool)> {
+    if like!(l, "^{P} takes an extra turn").is_some() {
+        *extra = true;
+        return None;
+    }
+    let turn = like!(l, "^TURN (\\d+)( \\(extra\\))? for {P}").map(|c| (c[2], c[0].parse().ok(), !c[1].is_empty()));
+    let begun = turn.or_else(|| like!(l, "^{P} skips their turn").map(|c| (c[0], None, *extra)))?;
+    *extra = false;
+    Some(begun)
+}
+/// The players' ids from seat 1 on, in the order of their first usual turns, which may be skipped. Whoever
+/// did not get to have one sits after the last who did, the way the players are listed.
 fn order(about: &About, lines: &[String]) -> Vec<u32> {
-    let mut order: Vec<u32> = vec![];
+    let (mut order, mut extra) = (vec![], false);
     for l in lines {
-        if let Some(c) = like!(l, "^TURN \\d+ for {P}") {
-            let id = c[0].parse().unwrap_or(0);
+        if let Some((who, _, false)) = begins(l, &mut extra) {
+            let id: u32 = who.parse().unwrap_or(0);
             if !order.contains(&id) {
                 order.push(id);
             }
@@ -139,7 +157,7 @@ fn order(about: &About, lines: &[String]) -> Vec<u32> {
 pub fn rounds(about: &About, log: &[Event]) -> (Vec<Round>, Vec<String>) {
     let lines = lines(about, log);
     let order = order(about, &lines);
-    let mut w = Writer { about, lives: vec![None; order.len()], order, rounds: vec![Round::default()], active: 0, out: vec![], x: None, under: None, left: vec![] };
+    let mut w = Writer { about, lives: vec![None; order.len()], order, rounds: vec![Round::default()], turns: Rounds::default(), number: 0, extra: false, active: 0, out: vec![], x: None, under: None, left: vec![] };
     lines.iter().for_each(|l| w.line(l));
     if !about.lives.is_empty() {
         w.settle(&about.lives);
@@ -204,17 +222,17 @@ impl Writer<'_> {
     }
 
     fn line(&mut self, l: &str) {
-        if let Some(c) = like!(l, "^TURN \\d+ for {P} \\((.*)\\)") {
-            let listed: Vec<i32> = c[1].split(" - ").filter_map(|n| n.trim().parse().ok()).collect();
+        if let Some((who, number, extra)) = begins(l, &mut self.extra) {
+            let place = self.seat(who);
+            // A turn that is skipped has the number of the next.
+            self.turns.turn(number.unwrap_or(self.number.saturating_add(1)), place.max(1) - 1, self.order.len(), extra);
+            let Some(number) = number else { return self.note(who, "", "skips their turn", &[]) };
+            self.number = number;
+            // How much life everyone has comes last.
+            let listed: Vec<i32> = l.rsplit('(').next().unwrap_or("").trim_end_matches(')').split(" - ").filter_map(|n| n.trim().parse().ok()).collect();
             self.settle(&listed);
-            let place = self.seat(c[0]);
-            let last = self.rounds.last().unwrap();
-            // An extra turn belongs to the round it is in.
-            let round = if place < last.place || last.round == 0 { last.round + 1 } else { last.round };
-            let again = last.place == place && last.round == round;
-            // With one turn after the other by the only one left, there is no telling, and no need.
-            self.rounds.push(Round { round: round + (again && self.order.len() - self.out.len() < 2) as u32, place, ..Default::default() });
-            self.active = c[0].parse().unwrap_or(0);
+            self.rounds.push(Round { round: self.turns.now().round, place, ..Default::default() });
+            self.active = who.parse().unwrap_or(0);
         } else if let Some(c) = like!(l, "^{P} decides to take mulligan") {
             self.add(c[0], Deed::Mulligan);
         } else if let Some(c) = like!(l, "^{P} plays {O}") {
@@ -719,10 +737,39 @@ mod tests {
 
     #[test]
     fn seats_are_numbered_by_who_begins() {
-        let log = "TURN 1 for <@8> (40 - 40 - 40)\n<@8> plays <Mountain>\nTURN 2 for <@9> (40 - 40 - 40)\nTURN 3 for <@7> (40 - 38 - 40)\n<@7> casts <Sol Ring> from hand\nTURN 4 for <@8> (40 - 38 - 40)\nTURN 5 for <@8> (40 - 38 - 40)";
-        assert_eq!(body(log), "1.1   land Mountain\n1.2   = 38 40 40\n1.3   cast Sol Ring\n2.1\n2.1\n");
+        let log = "TURN 1 for <@8> (40 - 40 - 40)\n<@8> plays <Mountain>\nTURN 2 for <@9> (40 - 40 - 40)\nTURN 3 for <@7> (40 - 38 - 40)\n<@7> casts <Sol Ring> from hand\nTURN 4 for <@8> (40 - 38 - 40)";
+        assert_eq!(body(log), "1.1   land Mountain\n1.2   = 38 40 40\n1.3   cast Sol Ring\n2.1\n");
         let (about, log) = game(log);
         assert!(write(&about, &log).starts_with("[Game \"Commander\"]\n[Date \"2026-12-26\"]\n[Seat 1 \"P8\"]\n[Seat 2 \"P9\"]\n[Seat 3 \"P7\"]\n\n1.1 "));
+    }
+    #[test]
+    fn an_extra_turn_is_of_the_round_it_is_in() {
+        // XMage's own lines: T is a turn, X an extra one, S one that is skipped, N an extra one that is, and E one that is only said.
+        let of = |turns: &str| body(&turns.split(' ').map(|t| {
+            let (kind, who, number) = (&t[..1], &t[1..2], &t[2..]);
+            match kind {
+                "T" => format!("TURN {number} for <@{who}> (40 - 40 - 40)"),
+                "X" => format!("<@{who}> takes an extra turn\nTURN {number} (extra) for <@{who}> (40 - 40 - 40)"),
+                "E" => format!("<@{who}> takes an extra turn"),
+                "S" => format!("<@{who}> skips their turn"),
+                _ => format!("<@{who}> takes an extra turn\n<@{who}> skips their turn"),
+            }
+        }).collect::<Vec<_>>().join("\n")).lines().filter_map(|l| l.split(' ').next().filter(|n| !n.is_empty()).map(String::from)).collect::<Vec<_>>().join(" ");
+        // Somebody has one right away, somebody who had theirs already, and somebody who has it yet to come.
+        assert_eq!(of("T71 X72 T83 X74 T95 T76 X97 T88 T99 T710"), "1.1 1.1 1.2 1.1 1.3 2.1 2.3 2.2 2.3 3.1");
+        // The same in the first round, where somebody else skips theirs, and the seats are not as listed.
+        assert_eq!(of("T81 X92 S7 T93 T84 T75"), "1.1 1.3 1.3 2.1 2.2");
+        // Somebody skips the first turn they would have.
+        assert_eq!(of("T71 S8 T92 T73"), "1.1 1.3 2.1");
+        // With only two left, whoever goes on when the other skips theirs is in the next round. Of an extra
+        // turn that is skipped nothing is left.
+        assert_eq!(of("T71 T82 S9 T73 S8 S9 T74 S8 N7 S9 T75"), "1.1 1.2 2.1 3.1 4.1");
+        // Everybody skips theirs, and it is the turn of whoever would have had it.
+        assert_eq!(of("T71 T82 T93 S7 S8 S9 T74"), "1.1 1.2 1.3 3.1");
+        // A move breaks after a turn has begun, and is made again.
+        assert_eq!(of("T71 T82 T82 T93 T74 X75 X75 T86"), "1.1 1.2 1.2 1.3 2.1 2.1 2.1 2.2");
+        // It breaks before an extra turn has begun, and then there is none.
+        assert_eq!(of("T71 E7 T82 T93 T74"), "1.1 1.2 1.3 2.1");
     }
     #[test]
     fn what_is_unusual_about_a_spell_is_said() {

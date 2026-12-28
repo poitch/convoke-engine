@@ -1,7 +1,7 @@
 //! What `crash` does, by the new protocol: kills engines with games on, and checks that whoever was
 //! playing dials again and finds every game as it was.
 use crate::caller::{Caller, Crowd};
-use crate::crash::{address, behind_router, diaries, is_played, serve, Server, NAMES};
+use crate::crash::{address, behind_router, diaries, is_played, serve, Plays, Server, NAMES, RETURNS};
 use crate::game::Seat;
 use crate::ids;
 use crate::live::FAILED;
@@ -160,7 +160,7 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
         if others > 0 {
             faults.push(format!("a move that brings down the {what}: the players of other games were told of {others} falls"));
         }
-        let before = c.tables[t].answers;
+        let before = c.answered(&[t]);
         // The question is the same, and everything in it may have another number.
         let mut w = Caller::with(&server.at, "")?;
         let (game, key) = (c.tables[t].id.clone(), c.tables[t].keys[Crowd::place(n).1].clone());
@@ -170,12 +170,8 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
             faults.push(format!("a move that brings down the {what}: an answer from before it is taken: {said:?}"));
         }
         // Before the next of these, as a server that starts again forgets what was wrong with this one.
-        let start = Instant::now();
         c.play_on(play)?;
-        while !c.has_gone_on(t, before) && c.tables[t].over.is_none() && start.elapsed() < Duration::from_secs(30) {
-            c.play_on(Duration::from_millis(50))?;
-        }
-        if !c.has_gone_on(t, before) {
+        if c.go_on(&[t], &before, Duration::from_secs(30))?.0 == 0 {
             faults.push(format!("a move that brings down the {what}: nobody goes on with game {t}, {:?}", c.tables[t].over));
         }
     }
@@ -258,36 +254,18 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     let all: Vec<String> = NAMES.iter().map(|n| ask_of(&mut host, n)).collect();
     check(all.iter().all(|e| e.contains("no game")), format!("each engine says that it does not have a game: {all:?}"));
 
-    let answers = |c: &Crowd, of: &[usize]| of.iter().map(|t| c.tables[*t].answers).collect::<Vec<_>>();
-    // Plays until each of these games has gone on since it had so many answers, but not for ever: a game
-    // takes about as long to come back as it took to play. Gives how many have, and how long that took.
-    let go_on = |c: &mut Crowd, of: &[usize], before: &[usize]| -> Res<(usize, Duration)> {
-        let start = Instant::now();
-        loop {
-            let went = of.iter().zip(before).filter(|(t, b)| c.has_gone_on(**t, **b)).count();
-            if went == of.len() || start.elapsed() > Duration::from_secs(90) {
-                return Ok((went, start.elapsed()));
-            }
-            c.play_on(Duration::from_millis(50))?;
-        }
-    };
     for (i, n) in NAMES.iter().enumerate() {
         let its = on(&c, n);
         let others: Vec<usize> = (0..c.tables.len()).filter(|t| c.tables[*t].over.is_none() && !its.contains(t)).collect();
         engines[i].kill();
-        let (before, wholes) = (answers(&c, &others).iter().sum::<usize>(), c.report.wholes);
-        // For a second, or until somebody has answered, who may have to wait for a computer first. The
-        // router must not give the engine up by then.
-        let (down, mut meanwhile) = (Instant::now(), 0);
-        while down.elapsed() < Duration::from_secs(1) || meanwhile == 0 && down.elapsed() < Duration::from_secs(WAIT / 2) {
-            c.play_on(Duration::from_millis(50))?;
-            meanwhile = answers(&c, &others).iter().sum::<usize>() - before;
-        }
+        let wholes = c.report.wholes;
+        // The router must not give the engine up by then.
+        let meanwhile = c.play_meanwhile(&others, Duration::from_secs(WAIT / 2))?;
         let again = c.report.wholes - wholes;
         let (kept, refused) = (status(&mut host).is_ok(), ask_of(&mut host, n));
         engines[i].again()?;
-        let before = answers(&c, &its);
-        let (on, back) = go_on(&mut c, &its, &before)?;
+        let before = c.answered(&its);
+        let (on, back) = c.go_on(&its, &before, RETURNS)?;
         c.play_on(play)?;
         check(meanwhile > 0 && on == its.len(), format!("{n} is killed: {meanwhile} answers in the other games meanwhile, {again} seats were shown a game in full, and {on} of its own {} go on {back:.1?} after it starts again", its.len()));
         let after = ask_of(&mut host, n);
@@ -306,8 +284,8 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     }
     let noticed = start.elapsed();
     engines[1].signal("-CONT");
-    let before = answers(&c, &its);
-    let (on_again, _) = go_on(&mut c, &its, &before)?;
+    let before = c.answered(&its);
+    let (on_again, _) = c.go_on(&its, &before, RETURNS)?;
     c.play_on(play)?;
     check(stopped && noticed < Duration::from_secs(14) && on_again == its.len(), format!("west hangs, which is noticed after {noticed:.1?}, and {on_again} of its {} games go on when it does", its.len()));
 

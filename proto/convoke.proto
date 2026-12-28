@@ -486,6 +486,7 @@ message Turn {
   // Counts every player's turn.
   uint32 number = 1;
   // As people count them: the place's turn in this round. 2.3 is the third player's second turn.
+  // An extra turn is of the round it is in.
   uint32 round = 2;
   uint32 place = 3;
   // Players.

@@ -88,6 +88,8 @@ pub struct Vm {
     pub sure: bool,
     /// When to stop, whatever has been done.
     pub deadline: Option<std::time::Instant>,
+    /// How much longer may be spent `besides` the move that is being made.
+    pub besides_left: std::time::Duration,
     /// Set every millisecond while profiling, so that the next call is counted.
     tick: Arc<AtomicBool>,
     profile: FxHashMap<&'static str, (u32, u32)>,
@@ -172,7 +174,7 @@ impl Vm {
     pub fn new(prog: Arc<Program>) -> Vm {
         Vm {
             prog, heap: Heap::default(), stack: vec![], frames: vec![], nest: 0, safe: 0, trying: false, inside: false, clean: None, answers: vec![], used: 0, was_clean: true,
-            events: vec![], delivered: 0, tap: None, asker: None, hurry: false, secret: 0, looking: false, looks: 0, moment: None, roots: vec![], ops: 0, watch: vec![], budget: u64::MAX, room: 6_000_000, sure: false, deadline: None, tick: Default::default(), profile: Default::default(), think: 0, hour: 0, thought: None, profiling: false, found: Default::default(), checking: std::env::var_os("CHECK").is_some(), stress: std::env::var("STRESS").ok().and_then(|n| n.parse().ok()).unwrap_or(0), #[cfg(feature = "count")] counts: Default::default(), look_up: 0,
+            events: vec![], delivered: 0, tap: None, asker: None, hurry: false, secret: 0, looking: false, looks: 0, moment: None, roots: vec![], ops: 0, watch: vec![], budget: u64::MAX, room: 6_000_000, sure: false, deadline: None, besides_left: Default::default(), tick: Default::default(), profile: Default::default(), think: 0, hour: 0, thought: None, profiling: false, found: Default::default(), checking: std::env::var_os("CHECK").is_some(), stress: std::env::var("STRESS").ok().and_then(|n| n.parse().ok()).unwrap_or(0), #[cfg(feature = "count")] counts: Default::default(), look_up: 0,
         }
     }
 
@@ -444,7 +446,9 @@ impl Vm {
             if let Some(t) = self.tap.take() {
                 let r = self.look(|vm| t(vm, kind, &args).map(|_| V::Null));
                 self.tap = Some(t);
-                return r.map(|_| ());
+                r?;
+                // What was told may have run past the next point where this is looked at, each time.
+                return self.limits();
             }
         }
         Ok(())
@@ -784,6 +788,17 @@ impl Vm {
         let r = self.look(f);
         self.deadline = was;
         r
+    }
+    /// Does something that is not part of the move that is being made, such as showing it. It has half of
+    /// what is left for that, and so much does not count as the move's own time.
+    pub fn besides<T>(&mut self, f: impl FnOnce(&mut Vm) -> T) -> T {
+        let (start, end) = (std::time::Instant::now(), self.deadline);
+        self.deadline = end.map(|_| start + self.besides_left / 2);
+        let out = f(self);
+        let took = start.elapsed().min(self.besides_left);
+        self.besides_left -= took;
+        self.deadline = end.map(|d| d + took);
+        out
     }
     pub fn is_looking(&self) -> bool {
         self.looking
@@ -1335,15 +1350,17 @@ impl Vm {
                 return Err(self.throw(jc::InterruptedException, ""));
             }
         }
-        if self.ops & 0xFFFF < 1024 {
-            let room = self.room * if self.sure { 4 } else { 1 };
-            if self.heap.len() > room || self.heap.logged() > room * 4 {
-                let (now, kept, undo) = (self.heap.len(), self.heap.live_after_gc, self.heap.logged());
-                return Err(Exc::Late(format!("out of memory: {now} objects, {kept} of them after the last clean-up, and {undo} changes to undo\n{}", self.trace(14))));
-            }
-            if self.deadline.is_some_and(|d| std::time::Instant::now() > d) {
-                return Err(Exc::Late(format!("out of time\n{}", self.trace(14))));
-            }
+        if self.ops & 0xFFFF < 1024 { self.limits() } else { Ok(()) }
+    }
+    /// Whether there are memory and time left.
+    fn limits(&self) -> R<()> {
+        let room = self.room * if self.sure { 4 } else { 1 };
+        if self.heap.len() > room || self.heap.logged() > room * 4 {
+            let (now, kept, undo) = (self.heap.len(), self.heap.live_after_gc, self.heap.logged());
+            return Err(Exc::Late(format!("out of memory: {now} objects, {kept} of them after the last clean-up, and {undo} changes to undo\n{}", self.trace(14))));
+        }
+        if self.deadline.is_some_and(|d| std::time::Instant::now() > d) {
+            return Err(Exc::Late(format!("out of time\n{}", self.trace(14))));
         }
         Ok(())
     }
@@ -2473,6 +2490,31 @@ mod tests {
             assert!(r.is_ok() && vm.deadline == was);
         }
         assert_eq!(seen, [None, Some(true)]);
+    }
+
+    #[test]
+    fn what_is_done_besides_a_move_does_not_take_its_time() {
+        use std::time::{Duration, Instant};
+        let mut vm = Vm::new(Program::new(&[]));
+        let (long, nap) = (Duration::from_secs(1000), Duration::from_millis(20));
+        // Without a limit there is none for this either.
+        assert!(vm.besides(|vm| vm.deadline.is_none()) && vm.deadline.is_none());
+        let end = Instant::now() + long;
+        (vm.deadline, vm.besides_left) = (Some(end), long);
+        for most in [long / 2, (long - nap) / 2] {
+            let left = vm.besides(|vm| {
+                std::thread::sleep(nap);
+                vm.deadline.unwrap() - Instant::now()
+            });
+            assert!(left <= most - nap && left > most / 2, "{left:?}");
+        }
+        assert!(vm.deadline.unwrap() >= end + nap * 2 && vm.besides_left <= long - nap * 2);
+        // What it takes beyond that is the move's own time after all.
+        (vm.deadline, vm.besides_left) = (Some(end), nap / 2);
+        for _ in 0..2 {
+            vm.besides(|_| std::thread::sleep(nap));
+            assert_eq!((vm.deadline.unwrap() - end, vm.besides_left), (nap / 2, Duration::ZERO));
+        }
     }
 
     #[test]

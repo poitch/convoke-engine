@@ -9138,6 +9138,7 @@ pub struct Turn {
     /// Field 1: `number`
     pub number: u32,
     /// As people count them: the place's turn in this round. 2.3 is the third player's second turn.
+    /// An extra turn is of the round it is in.
     ///
     /// Field 2: `round`
     pub round: u32,

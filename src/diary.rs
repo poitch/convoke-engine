@@ -396,12 +396,14 @@ impl Made {
 pub struct Past {
     pub start: Start,
     pub moves: Vec<Made>,
+    /// How many of them had come to an end when something was cut last, if the start had.
+    by_cut: Option<usize>,
 }
 impl Past {
     fn read(all: &[u8]) -> Result<Past, String> {
         let mut lines = lines(all);
         let start = lines.next().as_ref().and_then(Start::read).ok_or("this is not a game's diary")?;
-        let mut moves: Vec<Made> = vec![];
+        let (mut moves, mut by_cut): (Vec<Made>, _) = (vec![], None);
         for l in lines {
             if let Some(user) = l["user"].as_str() {
                 let mark = l["mark"].as_array().and_then(|m| Some((m.first()?.as_u64()? as usize, m.get(1)?.as_u64()? as u32)));
@@ -410,11 +412,13 @@ impl Past {
                 m.late = true;
             } else if let Some(from) = l["cut"].as_u64() {
                 let after = moves.split_off(moves.len().min(from as usize));
+                // What they say of those before them still holds.
+                by_cut = by_cut.max(marked(&after)).map(|n| n.min(moves.len()));
                 // The game that these say they were made in is not there any more, nor is the loop.
                 moves.extend(after.into_iter().skip(1).filter(|x| x.m.holds()).map(|x| Made { mark: None, lap: None, late: false, ..x }));
             }
         }
-        Ok(Past { start, moves })
+        Ok(Past { start, moves, by_cut })
     }
     /// How many moves there are up to the last one that is about the game. Taking the game back costs
     /// nobody those after it.
@@ -423,12 +427,16 @@ impl Past {
     }
     /// Whether its start is known to have come to an end. No move has a mark that was sent before that.
     pub fn start_ended(&self) -> bool {
-        self.moves.iter().any(|m| m.mark.is_some())
+        self.by_cut.max(marked(&self.moves)).is_some()
     }
     /// How many of its moves are known to have come to an end. Any later one may be why there is no more.
     pub fn ended(&self) -> usize {
-        self.moves.iter().filter_map(|m| m.mark).map(|m| m.0).max().unwrap_or(0)
+        self.by_cut.max(marked(&self.moves)).unwrap_or(0)
     }
+}
+/// How many moves had come to an end by the last mark that these have.
+fn marked(moves: &[Made]) -> Option<usize> {
+    moves.iter().filter_map(|m| m.mark).map(|m| m.0).max()
 }
 
 fn lines(all: &[u8]) -> impl Iterator<Item = Value> + '_ {
@@ -512,7 +520,7 @@ mod tests {
         // The server went down in the middle of a line.
         std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"user\":\"an").unwrap();
         let l = left(&path).unwrap();
-        assert_eq!((l.place, l.size, l.start.write()), (place, size, start.write()));
+        assert_eq!((&l.place, l.size, l.start.write()), (&place, size, start.write()));
         // What is given away of it plays the same game and lets nobody in.
         let given = without_keys(&std::fs::read_to_string(&path).unwrap());
         let again = Past::read(given.as_bytes()).unwrap();
@@ -567,6 +575,23 @@ mod tests {
         assert_eq!((left(&path).unwrap().tries, left(&path).unwrap().doing), (0, None));
         // One that stays was given up after those that go were written down. Those who watch still do.
         assert_eq!(late(read(&path).unwrap()), [false, false, true, false, false]);
+        // No move that is left says so, but those before the one that is gone had ended, and so had the start.
+        let ended = || read(&path).map(|p| (p.moves.iter().rposition(|m| m.mark.is_some()), p.ended(), p.start_ended())).unwrap();
+        assert_eq!(ended(), (Some(2), 3, true));
+        d.cut(1);
+        assert_eq!(ended(), (None, 1, true));
+        d.note("ann", &json!({"kind": "string", "value": "x"}), 2, None);
+        d.cut(1);
+        assert_eq!(ended(), (None, 1, true));
+        // None had ended before the very first, but the start had.
+        d.cut(0);
+        assert_eq!(ended(), (None, 0, true));
+        std::fs::remove_file(&path).unwrap();
+        // Here nothing says that it had.
+        let mut d = Diary::begin(path.clone(), &place, &start);
+        d.note("ann", &json!({"kind": "string", "value": "x"}), 2, None);
+        d.cut(0);
+        assert_eq!(ended(), (None, 0, false));
         std::fs::remove_file(&path).unwrap();
         for (kind, value) in [("manaType", "PINK"), ("action", "PASS_PRIORITY_FOR_GOOD")] {
             assert!(Move::read(&json!({"kind": kind, "value": value, "playerId": "x"})).is_err() && !crate::java::sym::is_known(value));

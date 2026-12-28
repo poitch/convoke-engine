@@ -8,7 +8,7 @@ use crate::auto::Cards;
 use crate::game::Question;
 use crate::ids::random;
 use crate::proto::{event::Kind, Ask, Event, Object, Over, Player, State, Until, Update, Words, Zone};
-use crate::see::{self, Eyes, Known, Moment, Reader, Seen, WATCH};
+use crate::see::{self, Eyes, Known, Moment, Reader, Rounds, Seen, WATCH};
 use crate::squash::{self, num, squash, unsquash};
 use crate::state;
 use crate::vm::run::{id_parse, Vm, R};
@@ -109,6 +109,27 @@ struct Eye {
     mirror: Option<State>,
 }
 
+/// Whether the past is being made again, from a game's diary.
+#[derive(Default)]
+pub struct Replay {
+    /// It is, so nobody is shown anything. Only the log is written.
+    pub quiet: bool,
+    /// What is made again came to its end before, so what comes of it counts as told.
+    pub old_news: bool,
+    /// When this happened, if that was not just now.
+    pub clock: Option<u64>,
+}
+impl Replay {
+    /// Whether what comes of this has been told.
+    pub fn was_told(&self) -> bool {
+        self.quiet && self.old_news
+    }
+    /// When this happens or happened, in seconds since 1970.
+    pub fn time(&self) -> u64 {
+        self.clock.unwrap_or_else(crate::live::now)
+    }
+}
+
 #[derive(Default)]
 pub struct Desk {
     /// What the server calls this game.
@@ -120,13 +141,10 @@ pub struct Desk {
     open: bool,
     /// What the game's ids are hidden with.
     secret: u64,
-    /// Nobody is shown anything, because the past is being made again.
-    pub quiet: bool,
-    /// What is made again came to its end before, so what comes of it counts as told.
-    pub old_news: bool,
-    /// When this happened, if that was not just now.
-    pub clock: Option<u64>,
+    pub replay: Replay,
     known: Known,
+    /// The turns before the move that is being made.
+    before: Rounds,
     log: VecDeque<Event>,
     /// Where each thing is and when it came there, counted.
     came: FxHashMap<u32, (i32, u32)>,
@@ -262,12 +280,23 @@ impl Desk {
         self.eyes.iter_mut().for_each(|e| e.followers.retain(|f| (f.peer, f.game) != (peer, game)));
     }
 
+    /// A move is about to be made.
+    pub fn moves(&mut self) {
+        self.before.clone_from(&self.known.rounds);
+    }
+    /// It came to nothing, and was taken back.
+    pub fn takes_back(&mut self) {
+        self.known.rounds.clone_from(&self.before);
+    }
     /// Keeps count of the turns. Has to come at least once in each.
     pub fn tick(&mut self, vm: &mut Vm, game: &V) -> R<()> {
         let state = vm.call_str(game, "getState", &[])?;
-        let (n, who) = (vm.call_str(&state, "getTurnNum", &[])?, vm.call_str(&state, "getActivePlayerId", &[])?);
-        if let V::Id(who) = who {
-            self.known.rounds.turn(vm.int(&n)?.max(0) as u32, who);
+        let extra = vm.call_str(&state, "isExtraTurn", &[])?.truthy();
+        // Whose turn comes next may be asked something before it begins, and then it counts as theirs.
+        let who = vm.call_str(&state, if extra { "getActivePlayerId" } else { "getPlayerByOrderId" }, &[])?;
+        let n = vm.call_str(&state, "getTurnNum", &[])?;
+        if let Some(seat) = self.seats.iter().position(|s| matches!(who, V::Id(id) if id == *s)) {
+            self.known.rounds.turn(vm.int(&n)?.max(0) as u32, seat, self.seats.len(), extra);
         }
         Ok(())
     }
@@ -279,7 +308,7 @@ impl Desk {
     pub fn tell(&mut self, kind: Kind, text: &str, to: Option<u32>) {
         self.wake();
         let player = |n: &str| self.names.iter().position(|x| x == n).and_then(|i| self.seats.get(i)).copied().unwrap_or(0);
-        let e = Event { kind: kind.into(), words: words(text, |s| self.id(s), player), at: self.clock.unwrap_or_else(crate::live::now) as u32, turn: self.known.rounds.number, ..Default::default() };
+        let e = Event { kind: kind.into(), words: words(text, |s| self.id(s), player), at: self.replay.time() as u32, turn: self.known.rounds.now().number, ..Default::default() };
         if e.words.is_empty() {
             return;
         }
@@ -331,7 +360,7 @@ impl Desk {
             let who = self.names.iter().position(|x| *x == g.who).and_then(|i| self.seats.get(i)).copied().unwrap_or(0);
             let word = |text: String, object| Words { text, object, ..Default::default() };
             let words = vec![word(g.who.clone(), who), word(format!(" does that {n} more time{}", if n == 1 { "" } else { "s" }), 0)];
-            self.put(Event { kind: Kind::KIND_LOG.into(), words, at, turn: self.known.rounds.number, ..Default::default() }, None);
+            self.put(Event { kind: Kind::KIND_LOG.into(), words, at, turn: self.known.rounds.now().number, ..Default::default() }, None);
         }
         std::mem::take(&mut g.held).into_iter().for_each(|e| self.put(e, None));
     }
@@ -343,7 +372,7 @@ impl Desk {
             if eye.stream != 0 {
                 eye.news.push(e.clone());
                 eye.behind += to.is_none() as usize;
-            } else if to.is_some() && if self.quiet { !self.old_news } else { !eye.followers.is_empty() } {
+            } else if to.is_some() && !self.replay.was_told() && (self.replay.quiet || !eye.followers.is_empty()) {
                 // What is for this seat alone is not in the log that comes with the first they are shown. By
                 // then, what it names may be where nobody can tell that it is the same.
                 let mut e = e.clone();
@@ -440,7 +469,7 @@ impl Desk {
     pub fn show(&mut self, vm: &mut Vm, game: &V, q: Option<(&Question, u32, u32)>, odd: bool, say: Option<Say>) -> R<Option<Said>> {
         let out = self.read(vm, game, q, odd, say);
         // A question that cannot be read is tried again as an odd one.
-        if out.is_err() && !self.quiet && (odd || q.is_none()) {
+        if out.is_err() && !self.replay.quiet && (odd || q.is_none()) {
             self.speak(q.map(|q| q.2));
         }
         out
@@ -449,7 +478,7 @@ impl Desk {
         self.wake();
         self.tick(vm, game)?;
         let to = q.and_then(|q| self.seats.iter().position(|p| *p == q.1));
-        if self.quiet {
+        if self.replay.quiet {
             return Ok(None);
         }
         // Whoever is asked may have answered already, or comes back to do so.
@@ -502,7 +531,7 @@ impl Desk {
             }
         }
     }
-    /// What was shown to nobody but these is not kept, as they are not shown what comes after it.
+    /// What was shown to anybody but these is not kept, as they are not shown what comes after it.
     fn forget(&mut self, but: Eyes) {
         for i in 0..self.eyes.len() {
             if but & self.bit(i) == 0 && self.eyes[i].stream != 0 {
@@ -970,9 +999,9 @@ pub mod tests {
         };
         let said = |lines: &str, state: bool, over: &str| vec![(lines.to_string(), state, over.to_string())];
         // Nobody is told of the past while it is made again, nor before the question has been tried as an odd one.
-        d.quiet = true;
+        d.replay.quiet = true;
         assert_eq!(shows(&mut d, None, false), [vec![], vec![]]);
-        d.quiet = false;
+        d.replay.quiet = false;
         let q = Question { kind: crate::java::sym::intern("ask"), text: "Yes?".into(), player: 7, args: vec![], by: None };
         assert_eq!(shows(&mut d, Some(&q), false), [vec![], vec![]]);
         // Bob has not been shown anything yet, and gets all there is to be told.
@@ -986,6 +1015,10 @@ pub mod tests {
         assert_eq!(shows(&mut d, None, false), [vec![], vec![]]);
     }
 
+    /// Which round it is, and whose place in it.
+    pub fn round(d: &Desk) -> (u32, u32) {
+        (d.known.rounds.now().round, d.known.rounds.now().place)
+    }
     /// Comes back to this eye with what the last update they had says. Gives whether that is all there is
     /// to have, and what they are sent.
     fn back(d: &mut Desk, eye: usize, had: &Update) -> (bool, Vec<Update>) {
@@ -1055,9 +1088,9 @@ pub mod tests {
             let mut d = Desk::new(false);
             d.begin(&[7, 8], &["ann".into(), "bob".into()], 0);
             let heard = [0, 1].map(|eye| there.then(|| join(&mut d, eye)));
-            (d.quiet, d.old_news) = (quiet, old_news);
+            d.replay = Replay { quiet, old_news, clock: None };
             d.tell(Kind::KIND_NOTICE, &format!("<font color='#20B2AA'>ann</font> sees <font object_id='{}'>Forest</font>", id_text(10, 0)), Some(7));
-            d.quiet = false;
+            d.replay.quiet = false;
             let heard = [0, 1].map(|eye| heard[eye].clone().unwrap_or_else(|| join(&mut d, eye)));
             // It lies on the table by now, and could be any other that looks like it.
             let m = Moment::of(Default::default(), vec![Object { id: 10, zone: Some(Zone::ZONE_BATTLEFIELD.into()), ..Default::default() }]);

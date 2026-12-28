@@ -2,7 +2,7 @@
 //! messages are the ones XMage's own server sends its clients.
 use crate::ask::{self, Do, Goal, Next, Open};
 use crate::auto::{self, Again, Go, Manner, Skip, Spot};
-use crate::desk::{lock, Desk, Follower};
+use crate::desk::{lock, Desk, Follower, Replay};
 use crate::door::Refused;
 use crate::game::{Game, Question, Status};
 use crate::java::sym::{intern, Sym};
@@ -15,6 +15,7 @@ use crate::vm::jdk::items;
 use crate::vm::ours;
 use crate::vm::run::{Answer, Exc, Vm, R};
 use crate::vm::value::{Base, V};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,8 +31,9 @@ struct Viewer {
     player: Option<u32>,
 }
 
-/// One answer sets off at most this much work before the machine gives up on it. With computers at
-/// the table it is longer, since their turns are part of it.
+/// One answer sets off at most this much work before the machine gives up on it, and as much again to
+/// show what comes of it meanwhile. With computers at the table it is longer, since their turns are part
+/// of it.
 const LONGEST: Duration = Duration::from_secs(60);
 /// How often in a row a question may end in an error before the game is stopped.
 const TRIES: u32 = 3;
@@ -49,14 +51,13 @@ struct Room {
     /// What its server calls this game, for messages about it.
     name: String,
     viewers: Vec<Viewer>,
-    /// While a game is made again from its diary nobody is shown anything. Only its log is written.
-    quiet: bool,
-    /// What is made again came to its end before, so what comes of it counts as told.
-    old_news: bool,
-    /// What came of the rest: whom to tell when everyone is shown the game again, how and what.
+    replay: Replay,
+    /// What came of moves that are made again and are no old news: whom to tell when everyone is shown
+    /// the game again, how and what.
     held: Vec<(String, &'static str, String)>,
-    /// When this happened, if that was not just now.
-    clock: Option<u64>,
+    /// Of whom no view could be made during this move. They get none before it is over, so that nobody
+    /// has to wait for that again and again.
+    missed: Vec<u32>,
 }
 
 /// Is told of every move of a game that is played through a desk, before and after it is made. One
@@ -83,7 +84,10 @@ pub struct Live {
     /// Who the open question was put to, and what they were sent.
     asked: Option<(String, &'static str, String)>,
     failures: u32,
+    /// How long a move may take.
     longest: Duration,
+    /// How long it may take to look at the game, and in all to tell what a move reports while it is made.
+    longest_look: Duration,
     pace: Option<Pace>,
     /// The last move was given up.
     late: bool,
@@ -151,24 +155,55 @@ pub fn chat(user: &str, text: &str, color: &str, kind: &str, turn: Option<&str>,
 /// Time spent making views and writing them out, in nanoseconds, and how many. For the benchmark.
 pub static VIEWS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// What each of these people can see of the game now. Whoever is `asked` is told what they could play.
-/// One that cannot be made is empty, and the others are made for all that.
+/// What each of these people can see of the game now. Whoever is `asked` is told what they could play, or
+/// gets the table without that if it cannot be found out. A view that cannot be made is empty, and does
+/// not keep the others from having theirs: each has a share of the time there is, and is tried again
+/// without what was made before it.
 fn views(vm: &mut Vm, game: &V, name: &str, all: &[Viewer], asked: Option<u32>) -> Vec<String> {
-    // ALONE=1 makes every view by itself, to check that sharing changes nothing.
-    vm.moment = std::env::var_os("ALONE").is_none().then(Default::default);
-    let seen = |w: &Viewer| view(vm, game, w, asked == Some(w.id)).unwrap_or_else(|e| {
-        eprintln!("[engine] {name}: no view for {}: {}", w.user, vm.describe(&e));
-        String::new()
-    });
-    let out = all.iter().map(seen).collect();
-    vm.moment = None;
+    let end = vm.deadline;
+    let mut out = vec![String::new(); all.len()];
+    let mut left: VecDeque<(usize, bool)> = all.iter().enumerate().map(|(i, w)| (i, asked == Some(w.id) && w.player.is_some())).collect();
+    // What somebody could play can take the longest, so that comes last.
+    left.make_contiguous().sort_by_key(|x| x.1);
+    while !left.is_empty() {
+        // Together, as they have much in common. The outcome is in `out`, and this comes to nothing.
+        let _ = vm.look(|vm| {
+            // ALONE=1 makes every view by itself, to check that sharing changes nothing.
+            vm.moment = std::env::var_os("ALONE").is_none().then(Default::default);
+            let mut first = true;
+            while let Some((i, playable)) = left.pop_front() {
+                // Whoever is asked may need another one for the table alone.
+                let shares = 1 + left.len() + left.back().map_or(playable, |x| x.1) as usize;
+                let now = Instant::now();
+                vm.deadline = end.map(|e| now + e.saturating_duration_since(now) / shares as u32);
+                match view(vm, game, &all[i], playable) {
+                    Ok(v) => (out[i], first) = (v, false),
+                    // It may be because of what was made before it, so it comes first in the next look.
+                    Err(_) if !first => {
+                        left.push_front((i, playable));
+                        break;
+                    }
+                    Err(e) => {
+                        let what = if playable { "what they could play is not known" } else { "no view" };
+                        eprintln!("[engine] {name}: {what} for {}: {}", all[i].user, vm.describe(&e));
+                        if playable {
+                            left.push_front((i, false));
+                        }
+                        break;
+                    }
+                }
+            }
+            vm.moment = None;
+            Ok(V::Null)
+        });
+    }
+    vm.deadline = end;
     out
 }
-fn view(vm: &mut Vm, game: &V, who: &Viewer, asked: bool) -> R<String> {
+fn view(vm: &mut Vm, game: &V, who: &Viewer, playable: bool) -> R<String> {
     const PLAYER: &str = "mage.server.game.GameSessionPlayer";
     let start = Instant::now();
     let (user, seat) = (V::Id(who.id), who.player.map_or(V::Null, V::Id));
-    let playable = asked && who.player.is_some();
     let v = if playable {
         host::call_static(vm, PLAYER, "prepareGameView", &[game.clone(), seat, user])?
     } else {
@@ -328,26 +363,34 @@ fn turn(vm: &mut Vm, game: &V, name: &str) -> Option<String> {
 /// it is no old news. They may still hear it twice, as a move can have ended without the diary saying so.
 fn deliver(room: &Mutex<Room>, send: &Send, user: &str, method: &'static str, data: String) {
     let mut r = lock(room);
-    if !r.quiet {
+    if !r.replay.quiet {
         drop(r);
         send(user, method, &data);
-    } else if !r.old_news {
+    } else if !r.replay.was_told() {
         r.held.push((user.into(), method, data));
     }
 }
+/// The same in the middle of a move, for whoever has a view then.
+fn glances(vm: &mut Vm, game: &V, room: &Mutex<Room>, name: &str, mut all: Vec<Viewer>) -> Vec<(Viewer, String)> {
+    all.retain(|w| !lock(room).missed.contains(&w.id));
+    let seen = views(vm, game, name, &all, None);
+    let (seen, missed): (Vec<_>, Vec<_>) = all.into_iter().zip(seen).partition(|x| !x.1.is_empty());
+    lock(room).missed.extend(missed.iter().map(|x| x.0.id));
+    seen
+}
 /// Tells everyone what the game reports while it runs.
 fn hear(vm: &mut Vm, game: &V, room: &Mutex<Room>, send: &Send, kind: Sym, a: &[V]) {
-    let (name, viewers, quiet, clock) = {
+    let (name, viewers, quiet, time) = {
         let r = lock(&room);
-        (r.name.clone(), r.viewers.clone(), r.quiet, r.clock)
+        (r.name.clone(), r.viewers.clone(), r.replay.quiet, r.replay.time())
     };
     let text = a.iter().find_map(|x| if let V::Str(t) = x { Some(t.clone()) } else { None });
     if kind.str() == "informPlayer" {
         if let (Some(V::Id(p)), Some(t)) = (a.first(), text) {
             for w in viewers.iter().filter(|w| w.player == Some(*p)) {
                 // Whoever hears it later is shown the game as it is then.
-                let seen = if quiet { String::new() } else { views(vm, game, &name, std::slice::from_ref(w), None).remove(0) };
-                deliver(room, send, &w.user, "GAME_INFORM_PERSONAL", message(&seen, Some(&t), ""));
+                let seen = if quiet { None } else { glances(vm, game, room, &name, vec![w.clone()]).pop() };
+                deliver(room, send, &w.user, "GAME_INFORM_PERSONAL", message(seen.as_ref().map_or("", |x| &x.1), Some(&t), ""));
             }
         }
         return;
@@ -356,7 +399,7 @@ fn hear(vm: &mut Vm, game: &V, room: &Mutex<Room>, send: &Send, kind: Sym, a: &[
     match (vm.class(*c).consts[*i as usize].str(), text) {
         ("UPDATE", _) if quiet => {}
         ("UPDATE", _) => {
-            for (w, seen) in viewers.iter().zip(views(vm, game, &name, &viewers, None)).filter(|x| !x.1.is_empty()) {
+            for (w, seen) in glances(vm, game, room, &name, viewers) {
                 send(&w.user, "GAME_UPDATE", &seen);
             }
         }
@@ -364,7 +407,7 @@ fn hear(vm: &mut Vm, game: &V, room: &Mutex<Room>, send: &Send, kind: Sym, a: &[
             let mut flags = a.iter().filter_map(|x| if let V::Bool(b) = x { Some(*b) } else { None });
             let (timed, with_turn) = (flags.next().unwrap_or(true), flags.next().unwrap_or(true));
             let turn = if with_turn { turn(vm, game, &name) } else { None };
-            let line = chat("", &t, if k == "INFO" { "BLACK" } else { "ORANGE" }, "GAME", turn.as_deref(), timed.then(|| clock.unwrap_or_else(now)));
+            let line = chat("", &t, if k == "INFO" { "BLACK" } else { "ORANGE" }, "GAME", turn.as_deref(), timed.then_some(time));
             viewers.iter().for_each(|w| send(&w.user, "CHATMESSAGE", &line));
         }
         // With where in XMage's source it was, as XMage's own server tells them.
@@ -408,7 +451,7 @@ fn show(vm: &mut Vm, game: &V, desk: &Mutex<Desk>, kind: Sym, a: &[V]) -> R<()> 
         ("ERROR", t) => {
             let t = t.map_or_else(|| "Something went wrong".to_string(), |t| t.to_string());
             // Where in XMage's source is nothing for players.
-            if !(d.quiet && d.old_news) {
+            if !d.replay.was_told() {
                 eprintln!("[engine] {}: {t}{}", d.name, cause(vm, a));
             }
             d.tell(Kind::KIND_ERROR, &t, None)
@@ -467,9 +510,11 @@ impl Live {
         let mut l = Live::new(game, users, Arc::new(|_, _, _| {}));
         let (to, it) = (desk.clone(), l.game.game.clone());
         l.game.vm.tap = Some(Arc::new(move |vm, kind, a| {
-            if let Err(e) = show(vm, &it, &to, kind, a) {
-                eprintln!("[engine] {}: could not show {kind}: {}", lock(&to).name, vm.describe(&e));
-            }
+            vm.besides(|vm| {
+                if let Err(e) = show(vm, &it, &to, kind, a) {
+                    eprintln!("[engine] {}: could not show {kind}: {}", lock(&to).name, vm.describe(&e));
+                }
+            });
             unless_deserted(vm, &it, a, &seats, &people)
         }));
         let n = l.game.players.len();
@@ -492,11 +537,11 @@ impl Live {
         let (who, to, it) = (room.clone(), send.clone(), game.game.clone());
         let (seats, people) = sitting(&game, users);
         game.vm.tap = Some(Arc::new(move |vm, kind, a| {
-            hear(vm, &it, &who, &to, kind, a);
+            vm.besides(|vm| hear(vm, &it, &who, &to, kind, a));
             unless_deserted(vm, &it, a, &seats, &people)
         }));
         let longest = if users.contains(&None) { LONGEST * 15 } else { LONGEST };
-        Live { game, room, send, longest, pace: None, late: false, asked: None, failures: 0, ended: None, desk: None, scribe: None, goals: vec![], manners: vec![], skips: vec![], always: vec![], trails: vec![], looked: None, round: None, free: (0, Instant::now()), began: None, more: false, moves: 0 }
+        Live { game, room, send, longest, longest_look: LONGEST, pace: None, late: false, asked: None, failures: 0, ended: None, desk: None, scribe: None, goals: vec![], manners: vec![], skips: vec![], always: vec![], trails: vec![], looked: None, round: None, free: (0, Instant::now()), began: None, more: false, moves: 0 }
     }
     pub fn vm(&mut self) -> &mut Vm {
         &mut self.game.vm
@@ -531,41 +576,33 @@ impl Live {
     /// Shows nobody anything from here on, while the past is made again. `loud` is the way back. The start
     /// of the game is `old_news` if it is known to have come to its end before. `recalls` says it of a move.
     pub fn quiet(&mut self, old_news: bool) {
-        lock(&self.room).quiet = true;
         self.game.vm.hurry = true;
-        if let Some(d) = &self.desk {
-            lock(d).quiet = true;
-        }
-        self.is_old_news(old_news);
-    }
-    fn is_old_news(&mut self, is: bool) {
-        lock(&self.room).old_news = is;
-        if let Some(d) = &self.desk {
-            lock(d).old_news = is;
-        }
+        self.replay(|r| (r.quiet, r.old_news) = (true, old_news));
     }
     /// Says when what comes next happened.
     pub fn at(&mut self, when: Option<u64>) {
-        lock(&self.room).clock = when;
+        self.replay(|r| r.clock = when);
+    }
+    fn replay(&mut self, set: impl Fn(&mut Replay)) {
+        set(&mut lock(&self.room).replay);
         if let Some(d) = &self.desk {
-            lock(d).clock = when;
+            set(&mut lock(d).replay);
         }
     }
     /// Shows everyone the game as it is now, with the open question or how it ended. What they may not
     /// have been told yet comes first.
     pub fn loud(&mut self) {
-        let mut r = lock(&self.room);
-        (r.quiet, r.clock) = (false, None);
-        let mut held = std::mem::take(&mut r.held);
-        held.retain(|h| r.viewers.iter().any(|w| w.user == h.0));
-        drop(r);
         self.game.vm.hurry = false;
-        if let Some(d) = &self.desk {
-            let mut d = lock(d);
-            (d.quiet, d.clock) = (false, None);
-            drop(d);
+        self.replay(|r| *r = Replay::default());
+        if self.desk.is_some() {
             return self.show();
         }
+        let held = {
+            let mut r = lock(&self.room);
+            let mut held = std::mem::take(&mut r.held);
+            held.retain(|h| r.viewers.iter().any(|w| w.user == h.0));
+            held
+        };
         held.iter().for_each(|(user, method, data)| (self.send)(user, method, data));
         if self.is_over() {
             let all = self.everyone();
@@ -589,7 +626,7 @@ impl Live {
     /// Does something with the game that leaves no trace in it.
     fn aside<T>(&mut self, f: impl FnOnce(&mut Vm, &V) -> R<T>) -> Result<T, String> {
         // None while a diary is played again, as who is asked next has to come out as it did.
-        let limit = self.pace.is_none().then_some(LONGEST);
+        let limit = self.pace.is_none().then_some(self.longest_look);
         let (vm, game) = (&mut self.game.vm, self.game.game.clone());
         let mut out = None;
         match vm.look_for(limit, |vm| {
@@ -602,16 +639,7 @@ impl Live {
     }
     fn views(&mut self, all: &[Viewer], asked: Option<u32>) -> Vec<String> {
         let name = self.name();
-        let mut make = |all: &[Viewer], asked| self.aside(|vm, game| Ok(views(vm, game, &name, all, asked))).unwrap_or_else(|_| vec![String::new(); all.len()]);
-        let (mut out, first) = (make(all, asked), Instant::now());
-        // One of them may have taken all the time or memory there was, so each that is missing is made once
-        // more by itself, but not for ever. Whoever is asked gets the table without what they could play.
-        for (w, v) in all.iter().zip(&mut out).filter(|x| x.1.is_empty()) {
-            if first.elapsed() < LONGEST {
-                *v = make(std::slice::from_ref(w), None).remove(0);
-            }
-        }
-        out
+        self.aside(|vm, game| Ok(views(vm, game, &name, all, asked))).unwrap_or_else(|_| vec![String::new(); all.len()])
     }
     /// Shows everyone the game.
     fn tell(&mut self, method: &str) {
@@ -627,7 +655,7 @@ impl Live {
     /// Sends these the same kind of message, each with their own view in it. One that would be nothing
     /// but a view that could not be made is not sent.
     fn tell_these(&mut self, all: &[Viewer], method: &str, data: impl Fn(String) -> String) {
-        if self.desk.is_some() || lock(&self.room).quiet {
+        if self.desk.is_some() || lock(&self.room).replay.quiet {
             return;
         }
         for (w, v) in all.iter().zip(self.views(all, None)) {
@@ -646,8 +674,8 @@ impl Live {
         }
         let name = self.name();
         let turn = if kind == "TALK" { None } else { self.aside(|vm, g| Ok(turn(vm, g, &name))).ok().flatten() };
-        let clock = lock(&self.room).clock;
-        let line = chat(user, text, color, kind, turn.as_deref(), Some(clock.unwrap_or_else(now)));
+        let time = lock(&self.room).replay.time();
+        let line = chat(user, text, color, kind, turn.as_deref(), Some(time));
         self.everyone().iter().for_each(|w| (self.send)(&w.user, "CHATMESSAGE", &line));
     }
 
@@ -815,13 +843,16 @@ impl Live {
         }
         self.late = false;
         let late = self.pace == Some(Pace::Late);
+        if let Some(d) = &self.desk {
+            lock(d).moves();
+        }
         let s = self.timed(|g| if late { g.late(a) } else { g.answer(a) });
         self.settle(s);
     }
     /// Says how the next move went the first time, if it is one from a diary.
     pub fn recalls(&mut self, pace: Option<Pace>) {
         self.pace = pace;
-        self.is_old_news(pace.is_some());
+        self.replay(|r| r.old_news = pace.is_some());
         // Also for looking at the game in between, which says who is asked next.
         self.game.vm.sure = pace.is_some();
     }
@@ -832,6 +863,8 @@ impl Live {
     }
     /// Gives the game as long as a move may take, unless it is known how that went.
     fn timed(&mut self, f: impl FnOnce(&mut Game) -> Status) -> Status {
+        lock(&self.room).missed.clear();
+        self.game.vm.besides_left = self.longest_look;
         self.game.vm.deadline = self.pace.is_none().then(|| Instant::now() + self.longest);
         let s = f(&mut self.game);
         self.game.vm.deadline = None;
@@ -1350,8 +1383,7 @@ impl Live {
                     s = Status::Failed(e);
                 }
                 Status::Failed(e) => {
-                    let old_news = { let r = lock(&self.room); r.quiet && r.old_news };
-                    if !old_news {
+                    if !lock(&self.room).replay.was_told() {
                         eprintln!("[engine] {}: {e}", self.name());
                     }
                     self.failures += 1;
@@ -1364,6 +1396,9 @@ impl Live {
                     }
                     if self.failures >= TRIES {
                         return self.finish(&format!("{BROKEN}: {why}"));
+                    }
+                    if let Some(d) = &self.desk {
+                        lock(d).takes_back();
                     }
                     s = self.timed(Game::retreat);
                     match &s {
@@ -1412,7 +1447,7 @@ impl Live {
             q.player
         });
         let asked = all.iter().find(|w| w.player == Some(to)).map(|w| w.id);
-        if self.desk.is_some() || lock(&self.room).quiet {
+        if self.desk.is_some() || lock(&self.room).replay.quiet {
             // Who may answer is all there is to know.
             self.asked = all.iter().find(|w| Some(w.id) == asked).map(|w| (w.user.clone(), "", q.text.clone())).or(self.asked.take());
             return;
@@ -1449,7 +1484,8 @@ pub mod tests {
     use crate::vm::program::Program;
 
     /// A game with nothing of XMage in it. It tells its first player that it begins, and then asks them for
-    /// a number and tells them which it was, over and over. At 0 it breaks.
+    /// a number, shows everyone the table and tells them which it was, over and over. At 0 it breaks, and
+    /// at 9 as well, but by then the game has begun anew.
     pub struct Little(std::path::PathBuf, Arc<Program>);
     impl Little {
         pub fn new(name: &str) -> Little {
@@ -1461,38 +1497,86 @@ pub mod tests {
                     Player(java.util.UUID id) { this.id = id; }
                     java.util.UUID getTurnControlledBy() { return id; }
                     String getLogName() { return \"somebody\"; }
+                    boolean isInGame() { return true; }
                 }"),
                 ("t/Game", "package t; import java.util.UUID; public class Game {
                     UUID unseen;
-                    boolean endless;
+                    String why;
+                    int size;
+                    int seen;
+                    int more;
+                    boolean slow;
+                    boolean stuck;
+                    Object kept;
                     String playable = \"what can be played\";
                     void ask() {}
                     int answer() { return 0; }
                     void inform(String text) {}
+                    void update(Kind kind) {}
                     void start(Object options) {
                         inform(\"it begins\");
                         while (true) {
                             ask();
                             int n = answer();
-                            if (n == 0) throw new IllegalStateException(\"it broke\");
+                            if (n == 9) {
+                                turn = 1;
+                                next = first;
+                                inform(\"begins anew\");
+                            }
+                            if (n == 0 || n == 9) throw new IllegalStateException(\"it broke\");
+                            int left = more;
+                            do {
+                                update(Kind.UPDATE);
+                            } while (left-- != 0);
                             inform(\"number \" + n);
+                            for (int i = 0; i < 20000; i++) {}
                         }
                     }
-                    void hides(UUID player, boolean endless) { unseen = player; this.endless = endless; }
+                    void hides(UUID player, String why) { unseen = player; this.why = why; }
+                    void takes(int size) { this.size = size; }
                     void says(String playable) { this.playable = playable; }
-                    Game getState() { return this; }
-                    int getTurnNum() { return 1; }
-                    UUID getActivePlayerId() { return null; }
+                    void repeats(int more) { this.more = more; }
+                    void slows() { slow = true; }
+                    void nap() {}
+                    void sticks() { stuck = true; }
+                    Game getState() {
+                        while (stuck) {}
+                        return this;
+                    }
+                    int turn = 1;
+                    UUID active;
+                    UUID next;
+                    UUID first;
+                    boolean extra;
+
+                    void turns(int turn, UUID active, UUID next, boolean extra) {
+                        if (turn == 1) first = next;
+                        this.turn = turn;
+                        this.active = active;
+                        this.next = next;
+                        this.extra = extra;
+                    }
+                    boolean isExtraTurn() { return extra; }
+                    UUID getPlayerByOrderId() { return next; }
+                    int getTurnNum() { return turn; }
+                    UUID getActivePlayerId() { return active; }
                     Object getTurnStepType() { return null; }
                     Player getPlayer(UUID id) { return new Player(id); }
                 }"),
                 ("mage/view/GameView", "package mage.view; import java.util.*; public class GameView {
                     public String what = \"the table\";
+                    public int before;
                     public GameView(t.Game state, t.Game game, UUID player, UUID user) {
-                        for (int i = 0; i < 100000; i++) {}
-                        if (!player.equals(game.unseen)) return;
+                        before = game.seen++;
+                        if (game.slow) game.nap();
                         List<Object> all = new ArrayList<>();
-                        while (game.endless) all.add(new Object());
+                        for (int i = 0; i < game.size; i++) all.add(new Object());
+                        game.kept = all;
+                        // More than the 65,536 steps after which time and memory are looked at.
+                        for (int i = 0; i < 70000; i++) {}
+                        if (!player.equals(game.unseen)) return;
+                        while (game.why.equals(\"too much\")) all.add(new Object());
+                        while (game.why.equals(\"too long\")) {}
                         throw new IllegalStateException(\"nothing to be seen\");
                     }
                 }"),
@@ -1503,6 +1587,7 @@ pub mod tests {
                         if (v.what.isEmpty()) throw new IllegalStateException(\"nobody knows\");
                         List<Object> all = new ArrayList<>();
                         while (v.what.equals(\"too much\")) all.add(new Object());
+                        while (v.what.equals(\"too long\")) {}
                         return v;
                     }
                     public static void processControlledPlayers(t.Game game, t.Player player, GameView v) {}
@@ -1517,6 +1602,11 @@ pub mod tests {
             let mut native = |name: &str, f| Arc::get_mut(&mut prog).unwrap().natives.insert((crate::java::sym::intern("t.Game"), crate::java::sym::intern(name)), f);
             native("ask", |vm, _, _| vm.emit(crate::java::sym::intern("amount"), vec![V::Id(1), V::str("Which?"), V::Int(0), V::Int(9)]).map(|_| V::Null));
             native("inform", |vm, _, a| vm.emit(crate::java::sym::intern("informPlayer"), vec![V::Id(1), a[0].clone()]).map(|_| V::Null));
+            native("update", |vm, _, a| vm.emit(crate::java::sym::intern("fireTableEvent"), vec![a[0].clone()]).map(|_| V::Null));
+            native("nap", |_, _, _| {
+                std::thread::sleep(Duration::from_millis(10));
+                Ok(V::Null)
+            });
             native("answer", |vm, _, _| match vm.take_answer()? {
                 Answer::Int(n) => Ok(V::Int(n)),
                 _ => Err(vm.fatal("not a number")),
@@ -1547,38 +1637,117 @@ pub mod tests {
     #[test]
     fn a_view_that_cannot_be_made_is_missed_by_nobody_else() {
         let little = Little::new("views");
-        let (send, heard) = hearing();
-        let mut l = Live::new(little.game(), &TWO(), send.clone());
+        let mut l = Live::new(little.game(), &TWO(), hearing().0);
         let (all, it) = (l.everyone(), l.game.game.clone());
         let whats = |l: &mut Live, asked: Option<u32>| l.views(&all, asked).iter().map(|v| serde_json::from_str::<serde_json::Value>(v).map_or(String::new(), |v| v["what"].as_str().unwrap().into())).collect::<Vec<_>>();
-        let what = |l: &mut Live| whats(l, Some(all[0].id));
-        assert_eq!(what(&mut l), ["what can be played", "the table"]);
-        // Nobody can say what Ann could play, or it takes all the memory there is.
-        l.vm().room = 50_000;
-        for playable in ["", "too much"] {
-            l.game.call(&it, "says", &[V::str(playable)]).unwrap_or_else(|_| panic!());
-            assert_eq!(what(&mut l), ["the table", "the table"], "{playable}");
+        let (ann, bob) = (Some(all[0].id), Some(all[1].id));
+        let set = |l: &mut Live, what: &str, to: &[V]| l.game.call(&it, what, to).map(|_| ()).unwrap_or_else(|_| panic!());
+        assert_eq!(whats(&mut l, ann), ["what can be played", "the table"]);
+        // Together, with whoever is asked last, and nothing of that is left in the game.
+        for (asked, before) in [(None, [0, 1]), (ann, [1, 0]), (bob, [0, 1])] {
+            assert!(l.views(&all, asked).iter().map(|v| serde_json::from_str::<serde_json::Value>(v).unwrap()["before"].clone()).eq(before));
         }
-        l.game.call(&it, "says", &[V::str("a card")]).unwrap_or_else(|_| panic!());
-        for (id, endless, seen) in [(2, false, ["a card", ""]), (1, false, ["", "the table"]), (1, true, ["", "the table"])] {
-            l.game.call(&it, "hides", &[V::Id(id), V::Bool(endless)]).unwrap_or_else(|_| panic!());
-            assert_eq!(what(&mut l), seen);
+        // Nobody can say what Ann could play, or it takes all the memory or the time there is.
+        (l.vm().room, l.longest_look) = (50_000, Duration::from_millis(900));
+        for playable in ["", "too much", "too long"] {
+            set(&mut l, "says", &[V::str(playable)]);
+            assert_eq!(whats(&mut l, ann), ["the table", "the table"], "{playable}");
         }
-        for asked in [None, Some(all[1].id)] {
-            assert_eq!(whats(&mut l, asked), ["", "the table"]);
+        // The same goes for the view of one of them.
+        set(&mut l, "says", &[V::str("a card")]);
+        for (id, asked, seen) in [(1, None, ["", "the table"]), (1, ann, ["", "the table"]), (1, bob, ["", "a card"]), (2, None, ["the table", ""]), (2, ann, ["a card", ""])] {
+            for why in ["", "too much", "too long"] {
+                set(&mut l, "hides", &[V::Id(id), V::str(why)]);
+                assert_eq!(whats(&mut l, asked), seen, "{id} {why}");
+            }
         }
-        l.game.call(&it, "hides", &[V::Id(1), V::Bool(false)]).unwrap_or_else(|_| panic!());
-        // An update is nothing but the view.
-        let kinds = l.vm().prog.find_str("t.Kind").unwrap();
-        let room = l.room.clone();
-        hear(l.vm(), &it, &room, &send, crate::java::sym::intern("fireTableEvent"), &[V::Enum(kinds, 1)]);
-        assert!(lock(&heard).iter().map(|x| (x.0.as_str(), x.1.as_str(), x.2["what"].as_str())).eq([("bob", "GAME_UPDATE", Some("the table"))]), "{heard:?}");
+        // There is room for one of these views at a time.
+        set(&mut l, "hides", &[V::Null, V::str("")]);
+        set(&mut l, "takes", &[V::Int(30_000)]);
+        for asked in [None, ann, bob] {
+            assert!(whats(&mut l, asked).iter().all(|v| !v.is_empty()));
+        }
+        // What they have in common is only good as long as nothing happens.
+        assert!(l.vm().moment.is_none());
+    }
+
+    #[test]
+    fn a_turn_counts_for_whoever_has_it_or_is_about_to() {
+        let little = Little::new("turns");
+        let mut g = little.game();
+        let it = g.game.clone();
+        let mut d = Desk::new(false);
+        d.begin(&[1, 2, 3], &["ann".into(), "bob".into(), "eve".into()], 0);
+        // Eve is asked something before her first turn, and Bob has an extra one after it.
+        for (turn, active, next, extra, is) in [(1, 2, 2, false, (1, 1)), (2, 2, 3, false, (1, 2)), (2, 3, 3, false, (1, 2)), (3, 2, 3, true, (1, 1)), (4, 1, 1, false, (1, 3)), (5, 2, 2, false, (2, 1))] {
+            g.call(&it, "turns", &[V::Int(turn), V::Id(active), V::Id(next), V::Bool(extra)]).unwrap_or_else(|_| panic!());
+            d.tick(&mut g.vm, &it).unwrap_or_else(|_| panic!());
+            assert_eq!(crate::desk::tests::round(&d), is);
+        }
+        // A move that breaks takes the turns in it back, even if a card has begun the game anew.
+        let desk = Arc::new(Mutex::new(Desk::new(false)));
+        let mut l = Live::at_desk(little.game(), &TWO(), desk.clone());
+        l.start();
+        let it = l.game.game.clone();
+        for (turn, who, is) in [(1, 1, (1, 1)), (2, 2, (1, 2)), (3, 1, (2, 1)), (4, 2, (2, 2))] {
+            l.game.call(&it, "turns", &[V::Int(turn), V::Id(who), V::Id(who), V::Bool(false)]).unwrap_or_else(|_| panic!());
+            l.answer("ann", Answer::Int(5));
+            assert_eq!(crate::desk::tests::round(&lock(&desk)), is);
+        }
+        l.answer("ann", Answer::Int(9));
+        assert_eq!((l.failures, crate::desk::tests::round(&lock(&desk))), (1, (2, 2)));
+    }
+
+    #[test]
+    fn what_it_takes_to_show_a_move_is_not_the_moves_own_time() {
+        let little = Little::new("shows");
+        let (send, heard) = hearing();
+        let mut l = Live::new(little.game(), &TWO(), send);
+        l.start();
+        // Ann's views never end, and all of Bob's together take longer than a move may.
+        (l.longest, l.longest_look) = (Duration::from_millis(100), Duration::from_millis(800));
+        let it = l.game.game.clone();
+        let set = |l: &mut Live, what: &str, to: &[V]| l.game.call(&it, what, to).map(|_| ()).unwrap_or_else(|_| panic!());
+        set(&mut l, "hides", &[V::Id(1), V::str("too long")]);
+        set(&mut l, "slows", &[]);
+        set(&mut l, "repeats", &[V::Int(14)]);
+        let answer = |l: &mut Live| {
+            lock(&heard).clear();
+            l.answer("ann", Answer::Int(5));
+            let all = std::mem::take(&mut *lock(&heard));
+            all.into_iter().map(|x| (x.0, x.1, x.2["what"].as_str().or(x.2["gameView"]["what"].as_str()).or(x.2.as_str()).unwrap_or("").to_string())).collect::<Vec<_>>()
+        };
+        // An update is nothing but the view, so she gets none. Bob gets them all, and waits for her once.
+        for _ in 0..2 {
+            let all = answer(&mut l);
+            let all: Vec<_> = all.iter().map(|x| (x.0.as_str(), x.1.as_str(), x.2.as_str())).collect();
+            assert!(all[..15].iter().all(|x| *x == ("bob", "GAME_UPDATE", "the table")), "{all:?}");
+            assert_eq!(all[15..], [("ann", "GAME_INFORM_PERSONAL", ""), ("ann", "GAME_GET_AMOUNT", ""), ("bob", "GAME_UPDATE_AND_INFORM", "the table")]);
+        }
+        // A move that shows the table over and over comes to an end for all that.
+        set(&mut l, "hides", &[V::Null, V::str("")]);
+        set(&mut l, "repeats", &[V::Int(-1)]);
+        let all = answer(&mut l);
+        assert!(all.iter().any(|x| x.0 == "ann" && x.1 == "GAME_ERROR" && x.2.contains("out of time")), "{all:?}");
+        // She can be shown it again, so she is.
+        assert_eq!(all[0].0, "ann");
+        // The same at a desk, which hangs here before it has anything to show.
+        let mut l = Live::at_desk(little.game(), &TWO(), Arc::new(Mutex::new(Desk::new(false))));
+        l.start();
+        (l.longest, l.longest_look) = (Duration::from_millis(100), Duration::from_millis(300));
+        set(&mut l, "sticks", &[]);
+        for (more, failures) in [(0, 0), (-1, 1)] {
+            set(&mut l, "repeats", &[V::Int(more)]);
+            l.answer("ann", Answer::Int(5));
+            assert_eq!(l.failures, failures);
+        }
     }
 
     /// Has the past made again up to two moves that broke, and two that did not. The first of each is
     /// known to have come to its end back then, and maybe the start is. Eve watches and has left by the end.
     fn made_again(l: &mut Live, start: bool) {
         l.quiet(start);
+        l.at(Some(1));
         l.start();
         l.watch("eve");
         for (pace, n) in [(Some(Pace::InTime), 5), (None, 6)] {
@@ -1604,6 +1773,7 @@ pub mod tests {
             // They hear of it once.
             for news in [news, vec![]] {
                 l.loud();
+                assert!(lock(&l.room).replay.time() > 1);
                 let all = std::mem::take(&mut *lock(&heard));
                 let all: Vec<_> = all.iter().map(|x| (x.0.as_str(), x.1.as_str(), x.2.as_str().or(x.2["message"].as_str()).unwrap())).collect();
                 assert_eq!(all, [&news[..], &[("ann", "GAME_GET_AMOUNT", "Which?"), ("bob", "GAME_UPDATE_AND_INFORM", "Waiting for somebody")]].concat());
@@ -1621,6 +1791,7 @@ pub mod tests {
             made_again(&mut l, start);
             l.recalls(None);
             l.loud();
+            assert!(lock(&desk).replay.time() > 1);
             // There is nothing in this game that could be shown, but what was said is.
             let heard = [0, 1].map(|eye| crate::desk::tests::join(&mut lock(&desk), eye));
             l.show();
@@ -1641,9 +1812,7 @@ pub mod tests {
         let kinds = vm.prog.find_str("t.Kind").unwrap();
         let viewers = [("ann", Some(1)), ("bob", Some(2)), ("eve", None)].map(|(u, player)| Viewer { user: u.into(), id: 10, player });
         let room = Mutex::new(Room { name: "a game".into(), viewers: viewers.into(), ..Default::default() });
-        let heard: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> = Default::default();
-        let to = heard.clone();
-        let send: Send = Arc::new(move |user, method, data| lock(&to).push((user.into(), method.into(), serde_json::from_str(data).unwrap())));
+        let (send, heard) = hearing();
         let mut hears = |kind: &str, a: &[V]| {
             hear(&mut vm, &V::Null, &room, &send, crate::java::sym::intern(kind), a);
             std::mem::take(&mut *lock(&heard))

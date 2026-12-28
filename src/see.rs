@@ -43,29 +43,42 @@ impl Known {
 }
 
 /// Turns as people count them. XMage has one count for everybody's.
-#[derive(Default, Clone, Debug, PartialEq)]
-pub struct Rounds {
-    /// Players in the order in which they had their first turn.
-    order: Vec<u32>,
+#[derive(Default, Clone)]
+pub struct Rounds(Vec<Counted>);
+#[derive(Default, Clone, Copy)]
+pub struct Counted {
     pub number: u32,
+    seat: usize,
+    /// Whether it is besides the usual one that everybody has in a round.
+    extra: bool,
     pub round: u32,
+    /// The seat, counted from whoever began.
     pub place: u32,
 }
 impl Rounds {
-    pub fn turn(&mut self, number: u32, player: u32) {
-        if number == self.number || player == 0 {
+    pub fn now(&self) -> Counted {
+        self.0.last().copied().unwrap_or_default()
+    }
+    /// It is this turn, by XMage's count, of the player in this one of so many seats.
+    pub fn turn(&mut self, number: u32, seat: usize, seats: usize, extra: bool) {
+        let last = self.now();
+        if (number, seat, extra) == (last.number, last.seat, last.extra) {
             return;
         }
-        self.number = number;
-        let place = self.order.iter().position(|p| *p == player).unwrap_or_else(|| {
-            self.order.push(player);
-            self.order.len() - 1
-        }) as u32 + 1;
-        // An extra turn belongs to the round it is in.
-        if place < self.place || self.round == 0 {
-            self.round += 1;
+        if number < last.number {
+            // A card begins the game anew, or this is a log that has a move in it that was taken back.
+            self.0.truncate(self.0.partition_point(|t| t.number < number));
+        } else if number == last.number && self.0.iter().rev().skip(1).find(|t| !t.extra).is_none_or(|t| t.seat == last.seat) {
+            // XMage counts on before it says whose turn it is. A turn that is skipped has the number of the
+            // next one as well, but counts as had.
+            self.0.pop();
         }
-        self.place = place;
+        // The next round begins with whoever has had their usual turn in this one. This holds whoever is out,
+        // and whichever way round the turns go.
+        let round = self.now().round.max(1);
+        let had = !extra && self.0.iter().any(|t| !t.extra && (t.round, t.seat) == (round, seat));
+        let first = self.0.first().map_or(seat, |t| t.seat);
+        self.0.push(Counted { number, seat, extra, round: round + had as u32, place: ((seat + seats - first) % seats) as u32 + 1 });
     }
 }
 
@@ -977,7 +990,7 @@ impl<'a> Reader<'a> {
         let (active, priority) = (self.id(&state, "getActivePlayerId")?, self.id(&state, "getPriorityPlayerId")?);
         let step = self.get(&state, "getTurnStepType")?;
         let step = if let V::Enum(c, i) = step { self.vm.class(c).consts[i as usize].str() } else { "" };
-        let r = &self.known.rounds;
+        let r = self.known.rounds.now();
         self.out.turn = Turn { number: r.number, round: r.round, place: r.place, active, priority, waiting, step: step_of(step).into(), ..Default::default() };
         self.counts()?;
         Ok(std::mem::take(&mut self.out))
@@ -1017,12 +1030,26 @@ mod tests {
     #[test]
     fn rounds_are_counted_as_people_do() {
         let mut r = Rounds::default();
-        let mut at = |n, p| {
-            r.turn(n, p);
-            (r.round, r.place)
-        };
-        // The third seat begins, and has an extra turn in the second round. Then someone is out.
-        assert_eq!([at(1, 30), at(1, 30), at(2, 40), at(3, 10)], [(1, 1), (1, 1), (1, 2), (1, 3)]);
-        assert_eq!([at(4, 30), at(5, 30), at(6, 10), at(7, 30)], [(2, 1), (2, 1), (2, 3), (3, 1)]);
+        let mut at = |turns: &[(u32, char)]| turns.iter().map(|(number, who)| {
+            let seat = "abcd".find(who.to_ascii_lowercase()).unwrap();
+            r.turn(*number, seat, 4, who.is_uppercase());
+            assert_eq!((r.now().number, r.now().seat), (*number, seat));
+            format!("{}.{}", r.now().round, r.now().place)
+        }).collect::<Vec<_>>().join(" ");
+        // The third one begins.
+        assert_eq!(at(&[(1, 'c'), (1, 'c'), (2, 'd'), (3, 'a'), (4, 'b'), (5, 'c')]), "1.1 1.1 1.2 1.3 1.4 2.1");
+        // An extra turn right away, and one of somebody who had theirs before, or has it yet to come.
+        assert_eq!(at(&[(6, 'C'), (7, 'd'), (8, 'C'), (9, 'B'), (10, 'a'), (11, 'b'), (12, 'c')]), "2.1 2.2 2.1 2.4 2.3 2.4 3.1");
+        // The count goes on before the turn does, for a moment, also before and after an extra one.
+        assert_eq!(at(&[(13, 'c'), (13, 'C'), (14, 'C'), (14, 'c'), (14, 'd')]), "4.1 3.1 3.1 4.1 3.2");
+        assert_eq!(at(&[(15, 'A'), (16, 'd'), (16, 'a'), (17, 'b'), (18, 'c')]), "3.3 4.2 3.3 3.4 4.1");
+        // Turns that are skipped, one of them by whoever would be the only one left to have one in this round.
+        assert_eq!(at(&[(19, 'c'), (19, 'd'), (19, 'a'), (19, 'b'), (20, 'b'), (20, 'c'), (20, 'a')]), "5.1 4.2 4.3 4.4 5.4 5.1 5.3");
+        // From now on the turns go the other way, and one is out. In the end everybody skips theirs.
+        assert_eq!(at(&[(21, 'c'), (22, 'b'), (23, 'a'), (24, 'c'), (24, 'b'), (24, 'a'), (24, 'c')]), "6.1 6.4 6.3 7.1 7.4 7.3 8.1");
+        // A log has the moves that were taken back.
+        assert_eq!(at(&[(25, 'b'), (26, 'a'), (25, 'C'), (26, 'b')]), "8.4 8.3 8.1 8.4");
+        // A card begins the game anew. For a moment that seems to be in the turn it was in.
+        assert_eq!(at(&[(1, 'd'), (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'a')]), "1.1 1.1 1.2 1.3 1.4 2.1");
     }
 }
