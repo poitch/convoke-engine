@@ -16,10 +16,6 @@ smallvec = "1"
 # the same version, so the two are moved together.
 buffa = { version = "=0.9.2", default-features = false, features = ["std", "text"] }
 
-[features]
-# Counts every operation and call, for the benchmark. Very slow.
-count = []
-
 [profile.release]
 debug = 1
 lto = "fat"

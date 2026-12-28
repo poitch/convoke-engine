@@ -15,7 +15,6 @@ git sparse-checkout set --no-cone \
     /Mage.Common/src/main/java/mage/ \
     /Mage.Server/src/main/ \
     /Mage.Server.Plugins/ \
-    /Mage.Sets/src/ \
-    /Mage.Tests/src/ /Mage.Tests/piperDecks/ '/Mage.Tests/*.dck'
+    /Mage.Sets/src/
 git fetch -q --depth 1 --filter=blob:none origin "$WHICH"
 git checkout -q --detach FETCH_HEAD

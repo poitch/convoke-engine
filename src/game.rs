@@ -19,16 +19,6 @@ pub fn roots(checkout: &std::path::Path) -> Vec<PathBuf> {
     out
 }
 
-/// The same, with XMage's tests and what they are written against.
-pub fn test_roots(checkout: &std::path::Path) -> Vec<PathBuf> {
-    let mut out = roots(checkout);
-    let more = ["Mage.Tests/src/test/java", "Mage.Server.Plugins/Mage.Player.AIMCTS/src", "Mage.Server.Plugins/Mage.Deck.Limited/src"];
-    out.extend(more.iter().map(|d| checkout.join(d)));
-    // The tests of our own cards.
-    out.push(std::env::var_os("ENGINE_TESTS").map_or_else(|| "tests/java".into(), PathBuf::from));
-    out
-}
-
 #[derive(Clone, Debug)]
 pub struct Line {
     pub count: u32,
@@ -42,46 +32,6 @@ pub struct Deck {
     pub cards: Vec<Line>,
     /// The names of the sticker sheets that are with it.
     pub stickers: Vec<String>,
-}
-impl Deck {
-    /// Reads `1 Name (SET) 123` lines. Commanders are under a `Commander` heading, and sticker sheets
-    /// under `Stickers`, with or without a number before them.
-    pub fn parse(text: &str) -> Deck {
-        #[derive(PartialEq)]
-        enum Part {
-            Cards,
-            Commanders,
-            Stickers,
-        }
-        let re = regex::Regex::new(r"^(.*?)(?:\s+\((\w+)\)(?:\s+(\S+))?)?(?:\s+\*\w+\*)?$").unwrap();
-        let mut out = Deck::default();
-        let mut part = Part::Cards;
-        for l in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let (count, rest) = match l.split_once(' ').map(|(n, rest)| (n.trim_end_matches('x').parse::<u32>(), rest)) {
-                Some((Ok(count), rest)) => (count, rest),
-                // A sheet's name has three words, and no heading does.
-                _ if part == Part::Stickers && l.split(' ').count() > 2 => (1, l),
-                _ => {
-                    let l = l.to_lowercase();
-                    part = match () {
-                        _ if l.starts_with("commander") => Part::Commanders,
-                        _ if l.starts_with("sticker") => Part::Stickers,
-                        _ => Part::Cards,
-                    };
-                    continue;
-                }
-            };
-            let Some(m) = re.captures(rest) else { continue };
-            let name = m[1].trim().to_string();
-            let line = Line { count, name, set: m.get(2).map(|x| x.as_str().to_uppercase()), number: m.get(3).map(|x| x.as_str().to_string()) };
-            match part {
-                Part::Cards => out.cards.push(line),
-                Part::Commanders => out.commanders.push(line),
-                Part::Stickers => out.stickers.push(line.name),
-            }
-        }
-        out
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -138,44 +88,6 @@ pub fn printing(p: &Program, l: &Line) -> Option<u32> {
     found.iter().copied().max_by_key(score)
 }
 
-/// Decks of random cards that a commander's colours allow, to meet as much of the card pool as possible.
-pub fn random_seats(p: &Program, n: usize, seed: u64) -> Vec<Seat> {
-    let mut rng = crate::vm::value::Heap::default();
-    rng.seed(seed);
-    let (all, facts) = (p.data.cards(), p.data.facts());
-    let mut classes: Vec<Sym> = facts.by_class.keys().copied().filter(|c| !facts.by_class[c].types.is_empty()).collect();
-    classes.sort_by_key(|c| c.str());
-    let name = |c: Sym| all.cards[all.by_class[&c][0] as usize].name.clone();
-    let line = |c: Sym, count| Line { count, name: name(c), set: None, number: None };
-    let legends: Vec<Sym> = classes.iter().copied().filter(|c| facts.by_class[c].is("CREATURE") && facts.by_class[c].supers.iter().any(|x| x.str() == "LEGENDARY")).collect();
-    let basics = [('W', "Plains"), ('U', "Island"), ('B', "Swamp"), ('R', "Mountain"), ('G', "Forest")];
-    (0..n)
-        .map(|i| {
-            let mut pick = |v: &[Sym]| v[(rng.random() % v.len() as u64) as usize];
-            let leader = pick(&legends);
-            let colors: Vec<_> = basics.iter().filter(|b| facts.by_class[&leader].has(b.0)).collect();
-            let mut cards: Vec<Sym> = vec![];
-            while cards.len() < 62 {
-                let c = pick(&classes);
-                let f = &facts.by_class[&c];
-                let fits = basics.iter().all(|b| !f.has(b.0) || colors.contains(&b));
-                // The backs of melded cards have no cost, and are never in a deck.
-                if fits && !f.cost.is_empty() && !f.is("LAND") && f.mana_value() < 7 && !cards.contains(&c) {
-                    cards.push(c);
-                }
-            }
-            let mut cards: Vec<Line> = cards.into_iter().map(|c| line(c, 1)).collect();
-            for b in &colors {
-                cards.push(Line { count: 37 / colors.len() as u32, name: b.1.into(), set: None, number: None });
-            }
-            if colors.is_empty() {
-                cards.push(Line { count: 37, name: "Wastes".into(), set: None, number: None });
-            }
-            Seat { name: format!("P{}", i + 1), deck: Deck { commanders: vec![line(leader, 1)], cards, stickers: vec![] }, skill: None }
-        })
-        .collect()
-}
-
 /// What the game is waiting for.
 #[derive(Clone, Debug)]
 pub struct Question {
@@ -217,10 +129,6 @@ pub struct Game {
 }
 
 impl Game {
-    /// A Commander game, not yet started.
-    pub fn commander(prog: Arc<Program>, seats: &[Seat], seed: u64) -> Result<Game, String> {
-        Game::new(prog, &Rules::commander(seats.len()), seats, seed, 0)
-    }
     /// A game of any kind, not yet started. `secret` hides the ids in it from players.
     pub fn new(prog: Arc<Program>, rules: &Rules, seats: &[Seat], seed: u64, secret: u64) -> Result<Game, String> {
         let mut vm = Vm::new(prog);
@@ -286,6 +194,7 @@ impl Game {
             }
         }
     }
+    #[cfg(test)]
     pub fn call(&mut self, on: &V, name: &str, args: &[V]) -> R<V> {
         self.vm.call_str(on, name, args)
     }
@@ -294,10 +203,6 @@ impl Game {
             Ok(x) => x,
             Err(e) => self.vm.describe(&e),
         }
-    }
-    pub fn player(&mut self, id: u32) -> R<V> {
-        let g = self.game.clone();
-        self.call(&g, "getPlayer", &[V::Id(id)])
     }
 }
 
@@ -502,14 +407,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_list_has_its_commanders_and_sticker_sheets_under_headings() {
-        let d = Deck::parse("Commander\n1 Krenko, Mob Boss (M13) 138\n\nDeck\n1 _____ Goblin (UNF) 107\n30x Mountain\n\nStickers\nTrendy Circus Pirate\n1 Ancestral Hot Dog Minotaur\n\nSideboard\n");
-        assert_eq!(d.commanders.len(), 1);
-        assert_eq!(d.cards.iter().map(|l| (l.count, l.name.as_str(), l.number.as_deref())).collect::<Vec<_>>(), [(1, "_____ Goblin", Some("107")), (30, "Mountain", None)]);
-        assert_eq!(d.stickers, ["Trendy Circus Pirate", "Ancestral Hot Dog Minotaur"]);
-    }
-
-    #[test]
     fn a_name_can_be_read_in_the_log() {
         assert!(["ann", "Éowyn 2", &"x".repeat(60)].iter().all(|n| is_name(n)));
         assert!(["", "  ", "<b>x</b>", "a&b", &"x".repeat(61)].iter().all(|n| !is_name(n)));
@@ -536,13 +433,16 @@ mod tests {
     #[test]
     fn an_attraction_deck_is_ten_that_differ() {
         let all = ["Balloon Stand", "Bumper Cars", "Concession Stand", "Costume Shop", "Drop Tower", "Ferris Wheel", "Fortune Teller", "Garbage Fire", "Hall of Mirrors", "Trash Bin"];
-        let faults = |text: &str| attraction_faults(&Deck::parse(text), |l| all.iter().copied().find(|n| *n == l.name));
-        assert_eq!(faults("99 Forest"), [""; 0]);
-        let ten = all.map(|n| format!("1 {n}\n")).concat();
-        assert_eq!(faults(&format!("{ten}90 Forest")), [""; 0]);
-        assert_eq!(faults("1 Trash Bin\n2 Drop Tower\n1 Trash Bin"), ["Attractions: only one Drop Tower", "Attractions: only one Trash Bin", "Attractions: at least 10, not 4"]);
+        let lines = |of: &[(u32, &str)]| of.iter().map(|(count, name)| Line { count: *count, name: name.to_string(), set: None, number: None }).collect();
+        let faults = |cards: &[(u32, &str)], commanders: &[(u32, &str)]| {
+            attraction_faults(&Deck { cards: lines(cards), commanders: lines(commanders), stickers: vec![] }, |l| all.iter().copied().find(|n| *n == l.name))
+        };
+        assert_eq!(faults(&[(99, "Forest")], &[]), [""; 0]);
+        let ten = all.map(|n| (1, n));
+        assert_eq!(faults(&[&ten[..], &[(90, "Forest")]].concat(), &[]), [""; 0]);
+        assert_eq!(faults(&[(1, "Trash Bin"), (2, "Drop Tower"), (1, "Trash Bin")], &[]), ["Attractions: only one Drop Tower", "Attractions: only one Trash Bin", "Attractions: at least 10, not 4"]);
         // Wherever they are in it.
-        assert_eq!(faults(&format!("{ten}\nCommander\n1 Trash Bin")), ["Attractions: only one Trash Bin"]);
+        assert_eq!(faults(&ten, &[(1, "Trash Bin")]), ["Attractions: only one Trash Bin"]);
     }
 
     #[test]

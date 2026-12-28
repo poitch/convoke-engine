@@ -16,7 +16,6 @@ use crate::vm::value::V;
 use buffa::Message;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// How much of the log somebody who comes later is sent.
@@ -114,15 +113,18 @@ struct Eye {
 pub struct Replay {
     /// It is, so nobody is shown anything. Only the log is written.
     pub quiet: bool,
-    /// What is made again came to its end before, so what comes of it counts as told.
-    pub old_news: bool,
+    /// This is known to have come to its end back then.
+    pub ended: bool,
+    /// These seats are known to have been told what came of it for them alone.
+    pub told: Eyes,
     /// When this happened, if that was not just now.
     pub clock: Option<u64>,
 }
 impl Replay {
-    /// Whether what comes of this has been told.
-    pub fn was_told(&self) -> bool {
-        self.quiet && self.old_news
+    /// Whether what comes of this is in the server's log already. By the old protocol everyone was told
+    /// as well.
+    pub fn is_old(&self) -> bool {
+        self.quiet && self.ended
     }
     /// When this happens or happened, in seconds since 1970.
     pub fn time(&self) -> u64 {
@@ -159,20 +161,6 @@ pub struct Desk {
     /// Most of this as bytes, while the game sleeps.
     small: Option<Box<[u8]>>,
     checking: bool,
-}
-
-/// Time spent on reading questions, on reading the game, and on what to send, and how often. For the
-/// benchmark, in nanoseconds.
-static SPENT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// The same in milliseconds.
-pub fn spent() -> [u64; 4] {
-    let n = |i: usize| SPENT[i].load(Ordering::Relaxed);
-    [n(0) / 1_000_000, n(1) / 1_000_000, n(2) / 1_000_000, n(3)]
-}
-fn spend(on: usize, since: &mut std::time::Instant) {
-    let now = std::time::Instant::now();
-    SPENT[on].fetch_add((now - *since).as_nanos() as u64, Ordering::Relaxed);
-    *since = now;
 }
 
 /// A panic while something was held does not spoil it for good. What one game did would otherwise
@@ -304,11 +292,18 @@ impl Desk {
     fn id(&self, s: &str) -> Option<u32> {
         id_parse(s, self.secret).map(|id| self.known.mains.get(&id).copied().unwrap_or(id))
     }
+    /// The player of this name, or 0.
+    fn player(&self, name: &str) -> u32 {
+        self.names.iter().position(|x| x == name).and_then(|i| self.seats.get(i)).copied().unwrap_or(0)
+    }
+    /// The seats for which there is something that is for them alone and has not been told there yet.
+    pub fn owes(&self) -> Eyes {
+        self.eyes.iter().enumerate().filter(|(_, e)| e.news.len() > e.behind).fold(0, |all, (i, _)| all | self.bit(i))
+    }
     /// Something to be told with the next update: to everyone, or to one seat.
     pub fn tell(&mut self, kind: Kind, text: &str, to: Option<u32>) {
         self.wake();
-        let player = |n: &str| self.names.iter().position(|x| x == n).and_then(|i| self.seats.get(i)).copied().unwrap_or(0);
-        let e = Event { kind: kind.into(), words: words(text, |s| self.id(s), player), at: self.replay.time() as u32, turn: self.known.rounds.now().number, ..Default::default() };
+        let e = Event { kind: kind.into(), words: words(text, |s| self.id(s), |n| self.player(n)), at: self.replay.time() as u32, turn: self.known.rounds.now().number, ..Default::default() };
         if e.words.is_empty() {
             return;
         }
@@ -357,7 +352,7 @@ impl Desk {
         // The round that is on is told in full.
         let n = g.rounds - 1;
         if n > 0 {
-            let who = self.names.iter().position(|x| *x == g.who).and_then(|i| self.seats.get(i)).copied().unwrap_or(0);
+            let who = self.player(&g.who);
             let word = |text: String, object| Words { text, object, ..Default::default() };
             let words = vec![word(g.who.clone(), who), word(format!(" does that {n} more time{}", if n == 1 { "" } else { "s" }), 0)];
             self.put(Event { kind: Kind::KIND_LOG.into(), words, at, turn: self.known.rounds.now().number, ..Default::default() }, None);
@@ -372,7 +367,7 @@ impl Desk {
             if eye.stream != 0 {
                 eye.news.push(e.clone());
                 eye.behind += to.is_none() as usize;
-            } else if to.is_some() && !self.replay.was_told() && (self.replay.quiet || !eye.followers.is_empty()) {
+            } else if to.is_some() && if self.replay.quiet { self.replay.told & 1 << i == 0 } else { !eye.followers.is_empty() } {
                 // What is for this seat alone is not in the log that comes with the first they are shown. By
                 // then, what it names may be where nobody can tell that it is the same.
                 let mut e = e.clone();
@@ -440,6 +435,7 @@ impl Desk {
         }
     }
     /// What somebody has who looks from here, with all the cards, and what things are called there.
+    #[cfg(test)]
     pub fn seen(&self, eye: usize) -> (State, FxHashMap<u32, u32>) {
         let e = &self.eyes[eye];
         (State { cards: e.all_cards(&self.known), ..e.now.clone() }, e.numbers.clone())
@@ -487,7 +483,6 @@ impl Desk {
             self.forget(need);
             return Ok(None);
         }
-        let mut at = std::time::Instant::now();
         let asked = to.map_or(0, |i| 1 << i);
         let (moment, mut open, shown) = {
             let mut r = Reader::new(vm, game, &mut self.known, &self.seats, self.open, need)?;
@@ -500,7 +495,6 @@ impl Desk {
                 o.ask.player = if whose == at { 0 } else { whose };
                 (open, extra) = (Some(o), x);
             }
-            spend(0, &mut at);
             let moment = r.read(&extra, asked, q.map_or(0, |q| q.1))?;
             if let Some(o) = &mut open {
                 ask::name_unseen(&mut r, o, |id| moment.sees(asked, id))?;
@@ -512,10 +506,7 @@ impl Desk {
                 return Ok(Some(said));
             }
         }
-        spend(1, &mut at);
         self.show_these(need, moment, open.as_ref().zip(q.map(|q| q.2)), to);
-        spend(2, &mut at);
-        SPENT[3].fetch_add(1, Ordering::Relaxed);
         Ok(None)
     }
     /// Sends these eyes what is new to them now that the game has been read. Not before that is there
@@ -795,6 +786,7 @@ fn over(o: &Over, numbers: &FxHashMap<u32, u32>) -> Over {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::client::said;
     use crate::proto::{packet::What, Packet};
     use crate::vm::run::id_text;
 
@@ -993,11 +985,10 @@ pub mod tests {
         let mut shows = |d: &mut Desk, q: Option<&Question>, odd: bool| {
             assert!(d.show(&mut vm, &V::Null, q.map(|q| (q, 7, 1)), odd, None).is_err());
             [&ann, &bob].map(|heard| {
-                let line = |e: &Event| e.words.iter().map(|w| w.text.as_str()).collect::<String>();
-                std::mem::take(&mut *lock(heard)).iter().map(|u| (u.events.iter().map(line).collect::<Vec<_>>().join(", "), u.state.is_set(), u.over.text.clone())).collect::<Vec<_>>()
+                std::mem::take(&mut *lock(heard)).iter().map(|u| (u.events.iter().map(said).collect::<Vec<_>>().join(", "), u.state.is_set(), u.over.text.clone())).collect::<Vec<_>>()
             })
         };
-        let said = |lines: &str, state: bool, over: &str| vec![(lines.to_string(), state, over.to_string())];
+        let once = |lines: &str, state: bool, over: &str| vec![(lines.to_string(), state, over.to_string())];
         // Nobody is told of the past while it is made again, nor before the question has been tried as an odd one.
         d.replay.quiet = true;
         assert_eq!(shows(&mut d, None, false), [vec![], vec![]]);
@@ -1005,10 +996,10 @@ pub mod tests {
         let q = Question { kind: crate::java::sym::intern("ask"), text: "Yes?".into(), player: 7, args: vec![], by: None };
         assert_eq!(shows(&mut d, Some(&q), false), [vec![], vec![]]);
         // Bob has not been shown anything yet, and gets all there is to be told.
-        assert_eq!(shows(&mut d, Some(&q), true), [said("a line, a word", false, ""), said("a line", true, "")]);
+        assert_eq!(shows(&mut d, Some(&q), true), [once("a line, a word", false, ""), once("a line", true, "")]);
         assert_eq!(shows(&mut d, None, false), [vec![], vec![]]);
         d.end(vec![8], "bob won");
-        assert_eq!(shows(&mut d, None, false), [said("", false, "bob won"), said("", false, "bob won")]);
+        assert_eq!(shows(&mut d, None, false), [once("", false, "bob won"), once("", false, "bob won")]);
         // And that only once.
         assert_eq!(shows(&mut d, None, false), [vec![], vec![]]);
         d.gone("broken");
@@ -1084,11 +1075,12 @@ pub mod tests {
     #[test]
     fn a_word_for_one_player_waits_until_they_are_shown_something_and_names_no_card() {
         // While the past is made again, whether or not they are there, and as they have only just come.
-        for (quiet, old_news, there, told) in [(true, false, false, true), (true, false, true, true), (true, true, true, false), (false, false, true, true), (false, false, false, false)] {
+        // By then she had been told, or only Bob.
+        for (quiet, had, there, told) in [(true, 0, false, true), (true, 0, true, true), (true, 2, false, true), (true, 1, false, false), (true, 1, true, false), (false, 0, true, true), (false, 0, false, false)] {
             let mut d = Desk::new(false);
             d.begin(&[7, 8], &["ann".into(), "bob".into()], 0);
             let heard = [0, 1].map(|eye| there.then(|| join(&mut d, eye)));
-            d.replay = Replay { quiet, old_news, clock: None };
+            d.replay = Replay { quiet, ended: had != 0, told: had, clock: None };
             d.tell(Kind::KIND_NOTICE, &format!("<font color='#20B2AA'>ann</font> sees <font object_id='{}'>Forest</font>", id_text(10, 0)), Some(7));
             d.replay.quiet = false;
             let heard = [0, 1].map(|eye| heard[eye].clone().unwrap_or_else(|| join(&mut d, eye)));
@@ -1096,7 +1088,7 @@ pub mod tests {
             let m = Moment::of(Default::default(), vec![Object { id: 10, zone: Some(Zone::ZONE_BATTLEFIELD.into()), ..Default::default() }]);
             (0..2).for_each(|eye| d.look(eye, 1 << eye, &m, None));
             let [ann, bob] = heard.map(|h| lock(&h)[0].clone());
-            assert_eq!((named(&ann), ann.events.len()), if told { (vec![("ann", 1)], 1) } else { (vec![], 0) }, "{quiet} {old_news} {there}");
+            assert_eq!((named(&ann), ann.events.len()), if told { (vec![("ann", 1)], 1) } else { (vec![], 0) }, "{quiet} {had} {there}");
             assert!(ann.state.objects.len() == 1 && bob.events.is_empty());
         }
     }
@@ -1159,13 +1151,13 @@ pub mod tests {
         d.round("ann");
         d.tell(Kind::KIND_LOG, "and again", None);
         d.gone("broken");
-        let said = |u: &Update| u.events.iter().map(|e| e.words.iter().map(|w| w.text.as_str()).collect::<String>()).collect::<Vec<_>>();
+        let texts = |u: &Update| u.events.iter().map(said).collect::<Vec<_>>();
         let heard = std::mem::take(&mut *lock(&first));
-        assert_eq!((heard.len(), said(&heard[0]), named(&heard[0])), (1, vec!["ann does something".to_string(), "a word".into(), "and again".into()], vec![("ann", 1)]));
+        assert_eq!((heard.len(), texts(&heard[0]), named(&heard[0])), (1, vec!["ann does something".to_string(), "a word".into(), "and again".into()], vec![("ann", 1)]));
         // Somebody who only comes now has it from the log, without what was for one of them alone.
         let later = join(&mut d, 0);
         let later = &lock(&later)[0];
-        assert_eq!(said(later), ["ann does something", "and again"]);
+        assert_eq!(texts(later), ["ann does something", "and again"]);
         assert_eq!([&heard[0], later].map(|u| u.over.text.as_str()), ["broken"; 2]);
     }
 

@@ -8,6 +8,5 @@ pub mod ours;
 pub mod program;
 pub mod run;
 pub mod value;
-pub mod weigh;
 pub mod words;
 pub mod host;

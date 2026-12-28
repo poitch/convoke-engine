@@ -194,12 +194,7 @@ classes! {
     InstantiationException "InstantiationException" Class None [ReflectiveOperationException];
     IllegalAccessException "IllegalAccessException" Class None [ReflectiveOperationException];
     InvocationTargetException "InvocationTargetException" Class None [ReflectiveOperationException];
-    // JUnit, for XMage's own tests.
-    Assert "Assert" Class None [];
-    Assertions "Assertions" Class None [];
-    TestCase "TestCase" Class None [];
     Preconditions "Preconditions" Class None [];
-    ComparisonFailure "ComparisonFailure" Class None [AssertionError];
 }
 
 pub fn register(p: &mut Program) {
@@ -235,7 +230,6 @@ pub fn register(p: &mut Program) {
             full: intern(name),
             decl: None,
             kind: *kind,
-            is_abstract: *kind == Kind::Interface,
             file: file.clone(),
             outer: None,
             has_outer: false,
@@ -339,7 +333,7 @@ pub fn static_field(_: &Program, cls: Cls, n: Sym) -> Option<V> {
 
 pub fn is_static(cls: Cls, n: Sym, argc: usize) -> bool {
     match cls {
-        c::Objects | c::Math | c::Collections | c::Arrays | c::Collectors | c::System | c::Sets | c::Iterables | c::Assert | c::Assertions | c::TestCase | c::Preconditions => true,
+        c::Objects | c::Math | c::Collections | c::Arrays | c::Collectors | c::System | c::Sets | c::Iterables | c::Preconditions => true,
         c::String => n == s::valueOf || n == s::format,
         c::Integer | c::Long | c::Double | c::Boolean => matches!(n.str(), "valueOf" | "parseInt" | "logicalAnd" | "logicalOr" | "sum" | "max" | "min" | "parseLong" | "toHexString") || (n == s::compare && argc == 2) || (n == s::toString && argc == 1 && cls != c::Integer),
         c::Character => argc == 1,
@@ -356,7 +350,6 @@ pub fn is_static(cls: Cls, n: Sym, argc: usize) -> bool {
 /// Whether `import static` of all a library class has brings in this name.
 pub fn imports(cls: Cls, n: &str) -> bool {
     match cls {
-        c::Assert | c::Assertions | c::TestCase => n.starts_with("assert") || n == "fail",
         c::Calendar => n == "getInstance",
         c::Runtime => n == "getRuntime",
         c::Collectors => n.starts_with("to") || matches!(n, "joining" | "groupingBy" | "counting" | "mapping"),
@@ -2608,78 +2601,6 @@ fn format(vm: &mut Vm, f: &str, a: &[V]) -> R<String> {
 
 // static methods
 
-/// JUnit's assertions. A message comes first in version 4 and last in version 5.
-/// JUnit 4 puts the message first and JUnit 5 last.
-fn junit(vm: &mut Vm, five: bool, n: &str, a: &[V]) -> R<V> {
-    let num = |v: &V| match v {
-        V::Int(n) => Some(*n as f64),
-        V::Long(n) => Some(*n as f64),
-        V::Dbl(n) => Some(*n),
-        _ => None,
-    };
-    let takes = match n {
-        "fail" => 0,
-        "assertTrue" | "assertFalse" | "assertNull" | "assertNotNull" => 1,
-        "assertEquals" | "assertNotEquals" | "assertSame" | "assertNotSame" | "assertThrows" | "assertArrayEquals" => 2,
-        _ => return Err(vm.fatal(format!("no assertion {n}"))),
-    };
-    // `assertEquals(1.0, x, 0.01)`
-    let near = takes == 2 && a.len() > 2 && a[a.len() - 3..].iter().all(|x| num(x).is_some());
-    let extra = a.len() - takes - near as usize;
-    let first = extra > 0 && !five && (takes == 0 || takes == 1 && matches!(a[1], V::Bool(_)) || takes == 1 && n.contains("Null") || takes == 2 && matches!(a[0], V::Str(_)));
-    let (msg, x) = if extra == 0 { (None, a) } else if first { (Some(&a[0]), &a[1..]) } else { (a.last(), &a[..a.len() - 1]) };
-    let eq = |vm: &mut Vm| -> R<bool> {
-        Ok(match (num(&x[0]), num(&x[1])) {
-            (Some(p), Some(q)) => (p - q).abs() <= if near { num(&x[2]).unwrap() } else { 0.0 },
-            _ if n == "assertArrayEquals" => {
-                let (p, q) = (items(vm, &x[0])?, items(vm, &x[1])?);
-                let mut ok = p.len() == q.len();
-                for (p, q) in p.iter().zip(&q) {
-                    ok = ok && vm.eq(p, q)?;
-                }
-                ok
-            }
-            _ => vm.eq(&x[0], &x[1])?,
-        })
-    };
-    let ok = match n {
-        "fail" => false,
-        "assertTrue" => x[0].truthy(),
-        "assertFalse" => !x[0].truthy(),
-        "assertNull" => x[0].is_null(),
-        "assertNotNull" => !x[0].is_null(),
-        "assertSame" => same(&x[0], &x[1]),
-        "assertNotSame" => !same(&x[0], &x[1]),
-        "assertNotEquals" => !eq(vm)?,
-        "assertThrows" => match vm.call_str(&x[1], "execute", &[]) {
-            Ok(_) => false,
-            Err(Exc::Throw(e)) => {
-                let V::Class(c) = x[0] else { return Err(vm.fatal("assertThrows")) };
-                if vm.is_a(&e, c)? {
-                    return Ok(e);
-                }
-                return Err(Exc::Throw(e));
-            }
-            Err(e) => return Err(e),
-        },
-        _ => eq(vm)?,
-    };
-    if ok {
-        return Ok(V::Null);
-    }
-    let mut out = match msg {
-        Some(m) => vm.str(m)?,
-        None => String::new(),
-    };
-    if takes == 2 && n != "assertThrows" {
-        out += &format!(" expected:<{}> but was:<{}>", vm.str(&x[0])?, vm.str(&x[1])?);
-    } else if out.is_empty() {
-        out = n.into();
-    }
-    let text = matches!((x.first(), x.get(1)), (Some(V::Str(_)), Some(V::Str(_)))) && n == "assertEquals";
-    Err(vm.throw(if text { c::ComparisonFailure } else { c::AssertionError }, out))
-}
-
 pub fn call_static(vm: &mut Vm, cls: Cls, name: Sym, a: &[V]) -> R<V> {
     let n = name.str();
     let spread = |vm: &mut Vm, a: &[V]| -> R<Vec<V>> {
@@ -2692,7 +2613,6 @@ pub fn call_static(vm: &mut Vm, cls: Cls, name: Sym, a: &[V]) -> R<V> {
         Ok(a.to_vec())
     };
     Ok(match (cls, n) {
-        (c::Assert | c::Assertions | c::TestCase, _) => return junit(vm, cls == c::Assertions, n, a),
         (c::Math, _) => {
             let int = a.iter().all(|x| matches!(x, V::Int(_)));
             let long = a.iter().all(|x| matches!(x, V::Int(_) | V::Long(_)));

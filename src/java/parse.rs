@@ -9,13 +9,13 @@ pub fn parse(src: &str) -> R<File> {
     let toks = lex(src)?;
     let mut lines = vec![0u32];
     lines.extend(src.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i as u32 + 1));
-    let mut p = P { t: toks, i: 0, text: Arc::new(Text { src: src.into(), lines }), marks: vec![] };
+    let mut p = P { t: toks, i: 0, text: Arc::new(Text { src: src.into(), lines }) };
     let f = p.file();
     p.placed(f)
 }
 /// The statements of a method, from its `{` to its `}`.
 pub fn body(text: &Arc<Text>, (from, to): (u32, u32)) -> R<Vec<Stmt>> {
-    let mut p = P { t: lex_from(&text.src[..to as usize], from as usize)?, i: 0, text: text.clone(), marks: vec![] };
+    let mut p = P { t: lex_from(&text.src[..to as usize], from as usize)?, i: 0, text: text.clone() };
     let b = p.block();
     p.placed(b)
 }
@@ -24,8 +24,6 @@ struct P {
     t: Vec<Tok>,
     i: usize,
     text: Arc<Text>,
-    /// Annotations on what is being read.
-    marks: Vec<(Sym, Option<Sym>)>,
 }
 
 fn prim(n: Sym) -> bool {
@@ -144,19 +142,10 @@ impl P {
 
     fn annotation(&mut self) -> R<()> {
         self.need("@")?;
-        let name = *self.dotted()?.last().unwrap();
-        let from = self.i;
+        self.dotted()?;
         if self.is("(") {
             self.skip_parens();
         }
-        // `@Test(expected = X.class)` is the only argument anything needs.
-        let has = |n: &str| self.t[from..self.i].iter().any(|t| matches!(&t.t, T::Id(x) if x.str() == n));
-        let arg = if has("expected") {
-            self.t[from..self.i].iter().rev().filter_map(|t| if let T::Id(x) = &t.t { Some(*x) } else { None }).nth(1)
-        } else {
-            None
-        };
-        self.marks.push((name, arg));
         Ok(())
     }
     fn skip_parens(&mut self) {
@@ -346,11 +335,7 @@ impl P {
     }
 
     fn member(&mut self, c: &mut ClassDecl) -> R<()> {
-        let line = self.line();
-        let from = self.t[self.i.min(self.t.len() - 1)].pos;
-        self.marks.clear();
         let mut mods = self.mods()?;
-        let marks = std::mem::take(&mut self.marks);
         if self.is("{") {
             let body = self.block()?;
             c.inits.push(Init::Block { is_static: mods & m::STATIC != 0, body });
@@ -404,7 +389,7 @@ impl P {
             if body.is_none() {
                 mods |= m::ABSTRACT;
             }
-            c.methods.push(Method { name, mods, tparams, params, varargs, ret, body, line, at: (from, self.t[self.i - 1].pos + 1), marks });
+            c.methods.push(Method { name, mods, tparams, params, varargs, ret, body });
             return Ok(());
         }
         if c.kind == Kind::Interface {

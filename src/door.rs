@@ -515,7 +515,7 @@ fn start(s: &Arc<Server>, x: proto::Start, a: &Answer) -> Result<(), Refused> {
             let l = live.as_mut().unwrap();
             l.start();
             l.at(None);
-            it.begun(l);
+            s.begun(&it, l);
         }
         Err(e) => {
             s.drop_table(&it);

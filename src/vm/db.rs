@@ -36,9 +36,6 @@ pub enum Faces {
     Modal,
 }
 impl Fact {
-    pub fn is(&self, t: &str) -> bool {
-        self.types.iter().any(|x| x.str() == t)
-    }
     pub fn mana_value(&self) -> i32 {
         self.cost.split(['{', '}']).filter(|x| !x.is_empty()).map(|x| x.parse().unwrap_or(match x {
             "X" => 0,

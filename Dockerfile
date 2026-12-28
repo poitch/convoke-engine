@@ -3,8 +3,7 @@
 #   docker build -t convoke-engine .
 #   docker run -p 127.0.0.1:17200:17200 -v convoke-engine:/var/lib/convoke-engine convoke-engine
 #
-# The volume holds the games that are on, so that they are still there after a restart. The README
-# has the commands for several engines behind a router.
+# The volume holds the games that are on, so that they are still there after a restart.
 #
 # XMage's Java is fetched from its own repository at the version in `xmage.version`. It is read as
 # it is; no Java is installed or run.
@@ -19,7 +18,7 @@ FROM debian:bookworm-slim AS xmage
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY xmage.version /tmp/
 COPY scripts/sources /tmp/
-RUN /tmp/sources /opt/xmage "$(cat /tmp/xmage.version)" && rm -rf /opt/xmage/.git /opt/xmage/Mage.Tests
+RUN /tmp/sources /opt/xmage "$(cat /tmp/xmage.version)" && rm -rf /opt/xmage/.git
 
 FROM debian:bookworm-slim
 COPY --from=build /src/target/release/convoke-engine /usr/local/bin/

@@ -6,7 +6,8 @@ use crate::auto::Manner;
 use crate::desk::{Desk, Lap};
 use crate::game::{Deck, Game, Line, Rules, Seat};
 use crate::java::sym::{intern, Sym};
-use crate::live::{self, Live, Pace};
+use crate::live::{self, Live, Pace, Recall};
+use crate::see::ALL;
 use crate::vm::program::Program;
 use crate::vm::run::Answer;
 use serde_json::{json, Value};
@@ -77,15 +78,6 @@ impl Move {
     /// be asked. Any other is about the game as it was.
     fn holds(&self) -> bool {
         matches!(self, Move::Watch | Move::Leave | Move::Settings(_)) || matches!(self, Move::Act(what, _) if STANDING.contains(&what.str()))
-    }
-    /// As the game takes it, if it answers a question.
-    pub fn answer(&self, l: &Live) -> Option<Answer> {
-        Some(match self {
-            Move::Answer(a) => a.clone(),
-            Move::Named(id) => l.named(id),
-            Move::Mana(c, _) => Answer::Mana(*c, 0),
-            _ => return None,
-        })
     }
     pub fn make(self, l: &mut Live, user: &str) {
         match self {
@@ -202,8 +194,27 @@ impl Place {
     }
 }
 
-/// Where a game had got to after so many of its moves: `Live::mark`.
-pub type Mark = (usize, u32);
+/// Where a game had got to when a move of it was written down.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Mark {
+    /// After so many of its moves.
+    pub after: usize,
+    /// `Live::mark` by then.
+    pub mark: u32,
+    /// Of how many of the last ones, or of the start as well, each seat had not been told yet what was for
+    /// it alone. At a desk that waits until its player is shown the game. Those left out had been told all.
+    pub owed: Vec<usize>,
+}
+impl Mark {
+    fn read(v: &Value) -> Option<Mark> {
+        let n = |v: Option<&Value>| Some(v?.as_u64()? as usize);
+        let owed = v.get(2).and_then(Value::as_array).into_iter().flatten().map(|x| n(Some(x)).unwrap_or(0)).collect();
+        Some(Mark { after: n(v.get(0))?, mark: n(v.get(1))? as u32, owed })
+    }
+    fn write(&self) -> Value {
+        if self.owed.iter().all(|n| *n == 0) { json!([self.after, self.mark]) } else { json!([self.after, self.mark, self.owed]) }
+    }
+}
 
 /// Says when something last happened in the game that this diary is of.
 pub fn touched(path: &Path, last: std::time::SystemTime) {
@@ -310,8 +321,8 @@ impl Diary {
                 line[k] = v.clone();
             }
         }
-        if let Some((after, mark)) = mark {
-            line["mark"] = json!([after, mark]);
+        if let Some(mark) = mark {
+            line["mark"] = mark.write();
         }
         self.add(line);
     }
@@ -375,45 +386,85 @@ pub struct Made {
     pub late: bool,
 }
 impl Made {
-    /// What is known of how long it took. It is the move with this number, of a game in which so many are
-    /// known to have come to an end.
-    pub fn pace(&self, i: usize, ended: usize) -> Option<Pace> {
-        if self.late { Some(Pace::Late) } else { (i < ended).then_some(Pace::InTime) }
+    /// What is known of it, if it is the move with this number.
+    pub fn recall(&self, i: usize, went: &Went) -> Recall {
+        if self.late { Recall { pace: Some(Pace::Late), told: ALL } } else { went.of(i + 1) }
     }
     /// What says that the game was another one when this move was made, if these are the marks it has
     /// had until now: before the first move, and after each. A move may have been sent before the last
     /// ones were made.
     pub fn differs(&self, marks: &[u32]) -> Option<String> {
-        let (after, was) = self.mark?;
-        match marks.get(after) {
-            Some(now) if *now == was => None,
+        let Mark { after, mark: was, .. } = self.mark.as_ref()?;
+        match marks.get(*after) {
+            Some(now) if now == was => None,
             Some(now) => Some(format!("after move {after} the game is not what it was: {now:08x}, and it was {was:08x}")),
             None => Some(format!("after move {} the game is not what it was, as {after} had been made by then", marks.len() - 1)),
         }
+    }
+}
+/// How far a game is known to have come, by its diary. The start is the first thing that counts, and then
+/// each move does. Any later one may be why there is no more.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Went {
+    /// So many had come to an end.
+    ended: usize,
+    /// Of so many of the last of those a seat had not been told what came of them, as in `Mark`.
+    owed: Vec<usize>,
+}
+impl Went {
+    /// By all the marks that these have. No move has one that was sent before the start had ended.
+    fn by(moves: &[Made]) -> Went {
+        let all = moves.iter().filter_map(|x| x.mark.as_ref());
+        all.fold(Went::default(), |w, m| w.and(&Went { ended: m.after + 1, owed: m.owed.clone() }))
+    }
+    /// Of so many this seat had been told what came of them.
+    fn told(&self, seat: usize) -> usize {
+        self.ended.saturating_sub(self.owed.get(seat).copied().unwrap_or(0))
+    }
+    /// What either of them knows.
+    fn and(&self, other: &Went) -> Went {
+        let ended = self.ended.max(other.ended);
+        let seats = 0..self.owed.len().max(other.owed.len());
+        Went { ended, owed: seats.map(|i| ended - self.told(i).max(other.told(i))).collect() }
+    }
+    /// What it knows of the first so many.
+    fn of_first(&self, n: usize) -> Went {
+        let ended = self.ended.min(n);
+        Went { ended, owed: (0..self.owed.len()).map(|i| ended.saturating_sub(self.told(i))).collect() }
+    }
+    /// What is known of the start.
+    pub fn start(&self) -> Recall {
+        self.of(0)
+    }
+    fn of(&self, n: usize) -> Recall {
+        if n >= self.ended {
+            return Recall::default();
+        }
+        let owed = (0..self.owed.len()).filter(|i| n >= self.told(*i)).fold(0, |all, i| all | 1 << i);
+        Recall { pace: Some(Pace::InTime), told: ALL & !owed }
     }
 }
 /// A diary read back.
 pub struct Past {
     pub start: Start,
     pub moves: Vec<Made>,
-    /// How many of them had come to an end when something was cut last, if the start had.
-    by_cut: Option<usize>,
+    /// How far it had come when something was cut last, as far as it is still there.
+    by_cut: Went,
 }
 impl Past {
     fn read(all: &[u8]) -> Result<Past, String> {
         let mut lines = lines(all);
         let start = lines.next().as_ref().and_then(Start::read).ok_or("this is not a game's diary")?;
-        let (mut moves, mut by_cut): (Vec<Made>, _) = (vec![], None);
+        let (mut moves, mut by_cut): (Vec<Made>, _) = (vec![], Went::default());
         for l in lines {
             if let Some(user) = l["user"].as_str() {
-                let mark = l["mark"].as_array().and_then(|m| Some((m.first()?.as_u64()? as usize, m.get(1)?.as_u64()? as u32)));
-                moves.push(Made { user: user.into(), m: Move::read(&l)?, at: l["at"].as_u64(), mark, lap: Lap::read(&l["loop"]), late: false });
+                moves.push(Made { user: user.into(), m: Move::read(&l)?, at: l["at"].as_u64(), mark: Mark::read(&l["mark"]), lap: Lap::read(&l["loop"]), late: false });
             } else if let Some(m) = l["late"].as_u64().and_then(|i| moves.get_mut(i as usize)) {
                 m.late = true;
             } else if let Some(from) = l["cut"].as_u64() {
                 let after = moves.split_off(moves.len().min(from as usize));
                 // What they say of those before them still holds.
-                by_cut = by_cut.max(marked(&after)).map(|n| n.min(moves.len()));
+                by_cut = by_cut.and(&Went::by(&after)).of_first(moves.len() + 1);
                 // The game that these say they were made in is not there any more, nor is the loop.
                 moves.extend(after.into_iter().skip(1).filter(|x| x.m.holds()).map(|x| Made { mark: None, lap: None, late: false, ..x }));
             }
@@ -425,33 +476,17 @@ impl Past {
     pub fn answers(&self) -> usize {
         self.moves.iter().rposition(|x| !x.m.holds()).map_or(0, |i| i + 1)
     }
-    /// Whether its start is known to have come to an end. No move has a mark that was sent before that.
-    pub fn start_ended(&self) -> bool {
-        self.by_cut.max(marked(&self.moves)).is_some()
+    /// How far the game is known to have come.
+    pub fn went(&self) -> Went {
+        self.by_cut.and(&Went::by(&self.moves))
     }
-    /// How many of its moves are known to have come to an end. Any later one may be why there is no more.
-    pub fn ended(&self) -> usize {
-        self.by_cut.max(marked(&self.moves)).unwrap_or(0)
-    }
-}
-/// How many moves had come to an end by the last mark that these have.
-fn marked(moves: &[Made]) -> Option<usize> {
-    moves.iter().filter_map(|m| m.mark).map(|m| m.0).max()
 }
 
 fn lines(all: &[u8]) -> impl Iterator<Item = Value> + '_ {
     all.split(|b| *b == b'\n').map_while(|l| serde_json::from_slice(l).ok())
 }
-/// A diary's text without the keys of whoever plays and watches, for giving away.
-pub fn without_keys(text: &str) -> String {
-    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
-    let mut first: Value = serde_json::from_str(first).unwrap_or_default();
-    if let Some(p) = first["place"].as_array_mut() {
-        p.truncate(5);
-    }
-    format!("{first}\n{rest}")
-}
 /// A diary that nobody is writing in.
+#[cfg(test)]
 pub fn read(path: &Path) -> Result<Past, String> {
     Past::read(&std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
 }
@@ -514,18 +549,13 @@ mod tests {
         let place = Place { table: "t".into(), game: "g".into(), chat: "c".into(), owner: "ann".into(), watchable: true, keys: Some(Keys { open: true, seats: vec!["k".into(), "l".into()], watch: "w".into(), token: "t".into() }) };
         let mut d = Diary::begin(path.clone(), &place, &start);
         for (i, r) in [json!({"id": 4, "kind": "manaType", "value": "RED", "playerId": "x"}), json!({"kind": "string", "value": null}), json!({"kind": "action", "value": "UNDO"}), json!({"kind": "settings", "value": Manner::default().write()}), json!({"kind": "integer", "value": "3", "loop": ["ann", 2, 7]}), json!({"kind": "watch"})].iter().enumerate() {
-            d.note("ann", r, 1_800_000_000 + i as u64, (i > 0).then_some((i, u32::MAX)));
+            d.note("ann", r, 1_800_000_000 + i as u64, (i > 0).then_some(Mark { after: i, mark: u32::MAX, owed: vec![] }));
         }
         let size = std::fs::metadata(&path).unwrap().len();
         // The server went down in the middle of a line.
         std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"user\":\"an").unwrap();
         let l = left(&path).unwrap();
         assert_eq!((&l.place, l.size, l.start.write()), (&place, size, start.write()));
-        // What is given away of it plays the same game and lets nobody in.
-        let given = without_keys(&std::fs::read_to_string(&path).unwrap());
-        let again = Past::read(given.as_bytes()).unwrap();
-        assert_eq!((again.start.write(), again.moves.len()), (start.write(), d.past(size).unwrap().moves.len()));
-        assert_eq!(Place::read(&serde_json::from_str::<Value>(given.lines().next().unwrap()).unwrap()["place"]).unwrap().keys, None);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
         // What is noted of bringing it back does not make it a game that was played just now.
         let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(9000);
@@ -546,13 +576,13 @@ mod tests {
         assert_eq!((past.start.seed, past.start.secret, past.start.seats[1].skill), (u64::MAX, 1 << 60 | 1, Some(6)));
         let all: Vec<&Move> = past.moves.iter().map(|m| &m.m).collect();
         assert!(matches!(all[..], [Move::Mana(_, _), Move::Answer(Answer::Text(None)), Move::Act(_, None), Move::Settings(m), Move::Answer(Answer::Int(3)), Move::Watch] if *m == Manner::default()));
-        assert!(past.moves[1].at == Some(1_800_000_001) && past.moves[0].mark.is_none() && past.moves[4].mark == Some((4, u32::MAX)));
-        assert_eq!((past.ended(), d.past(size).unwrap().moves.len()), (5, 6));
+        assert!(past.moves[1].at == Some(1_800_000_001) && past.moves[0].mark.is_none() && past.moves[4].mark == Some(Mark { after: 4, mark: u32::MAX, owed: vec![] }));
+        assert_eq!((past.went(), d.past(size).unwrap().moves.len()), (Went { ended: 6, owed: vec![] }, 6));
         // It may have gone down at the start for all that the first move says, and not at the second.
         for (n, ended) in [(0, false), (1, false), (2, true)] {
             let mut first = d.past(size).unwrap();
             first.moves.truncate(n);
-            assert_eq!(first.start_ended(), ended);
+            assert_eq!(first.went().start(), if ended { Recall { pace: Some(Pace::InTime), told: ALL } } else { Recall::default() });
         }
         d.note("ann", &json!({"kind": "watch"}), 1, None);
         d.late(2);
@@ -576,26 +606,69 @@ mod tests {
         // One that stays was given up after those that go were written down. Those who watch still do.
         assert_eq!(late(read(&path).unwrap()), [false, false, true, false, false]);
         // No move that is left says so, but those before the one that is gone had ended, and so had the start.
-        let ended = || read(&path).map(|p| (p.moves.iter().rposition(|m| m.mark.is_some()), p.ended(), p.start_ended())).unwrap();
-        assert_eq!(ended(), (Some(2), 3, true));
+        let ended = || read(&path).map(|p| (p.moves.iter().rposition(|m| m.mark.is_some()), p.went().ended)).unwrap();
+        assert_eq!(ended(), (Some(2), 4));
         d.cut(1);
-        assert_eq!(ended(), (None, 1, true));
+        assert_eq!(ended(), (None, 2));
         d.note("ann", &json!({"kind": "string", "value": "x"}), 2, None);
         d.cut(1);
-        assert_eq!(ended(), (None, 1, true));
+        assert_eq!(ended(), (None, 2));
         // None had ended before the very first, but the start had.
         d.cut(0);
-        assert_eq!(ended(), (None, 0, true));
+        assert_eq!(ended(), (None, 1));
         std::fs::remove_file(&path).unwrap();
         // Here nothing says that it had.
         let mut d = Diary::begin(path.clone(), &place, &start);
         d.note("ann", &json!({"kind": "string", "value": "x"}), 2, None);
         d.cut(0);
-        assert_eq!(ended(), (None, 0, false));
+        assert_eq!(ended(), (None, 0));
         std::fs::remove_file(&path).unwrap();
         for (kind, value) in [("manaType", "PINK"), ("action", "PASS_PRIORITY_FOR_GOOD")] {
             assert!(Move::read(&json!({"kind": kind, "value": value, "playerId": "x"})).is_err() && !crate::java::sym::is_known(value));
         }
+    }
+
+    #[test]
+    fn a_diary_knows_of_which_moves_each_seat_is_still_owed_a_word() {
+        let path = std::env::temp_dir().join(format!("diary-owes-{}.jsonl", std::process::id()));
+        let start = Start { rules: Rules::commander(2), seats: vec![], seed: 1, secret: 1, room: 5, think: 6, at: 7 };
+        let place = Place { table: "t".into(), game: "g".into(), chat: "c".into(), owner: "ann".into(), watchable: true, keys: None };
+        let mut d = Diary::begin(path.clone(), &place, &start);
+        // For the start and each move, the seats that had been told what came of it, if it had ended.
+        let known = |d: &Diary| {
+            let past = d.past(d.size().unwrap()).unwrap();
+            let all = std::iter::once(past.went().start()).chain(past.moves.iter().enumerate().map(|(i, x)| x.recall(i, &past.went())));
+            all.map(|r| r.pace.map(|_| [1, 2].map(|seat| r.told & seat != 0))).collect::<Vec<_>>()
+        };
+        let (all, not_bob, none) = (Some([true, true]), Some([true, false]), Some([false, false]));
+        let note = |d: &mut Diary, after: usize, owed: [usize; 2]| d.note("ann", &json!({"kind": "string", "value": "x"}), 1, Some(Mark { after, mark: 7, owed: owed.into() }));
+        // Ann is owed what came of the start, and is then told. Then it is what came of the second move. Bob
+        // is away, and has not been told since the first.
+        for (after, owed) in [(0, [1, 0]), (1, [0, 0]), (2, [1, 1]), (3, [1, 2])] {
+            note(&mut d, after, owed);
+        }
+        assert_eq!(known(&d), [all, all, not_bob, none, None]);
+        // It takes no room in the lines of all other moves.
+        let marks: Vec<Value> = lines(&std::fs::read(&path).unwrap()).skip(1).map(|l| l["mark"].clone()).collect();
+        assert_eq!(marks, [json!([0, 7, [1, 0]]), json!([1, 7]), json!([2, 7, [1, 1]]), json!([3, 7, [1, 2]])]);
+        // What is known of the others stays when the last moves are taken out, and Bob being owed a word does
+        // not keep Ann from being told.
+        d.cut(3);
+        assert_eq!(known(&d), [all, all, not_bob, none]);
+        note(&mut d, 3, [0, 2]);
+        assert_eq!(known(&d), [all, all, not_bob, not_bob, None]);
+        d.cut(2);
+        assert_eq!(known(&d), [all, all, not_bob]);
+        d.cut(1);
+        assert_eq!(known(&d), [all, all]);
+        // One that was given up has told what there was to tell.
+        d.late(0);
+        assert_eq!(known(&d), [all, all]);
+        d.cut(0);
+        note(&mut d, 0, [1, 0]);
+        d.late(0);
+        assert_eq!(known(&d), [all, all]);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -610,7 +683,7 @@ mod tests {
             ("eve", json!({"kind": "watch"})), ("ann", act("UNDO")), ("bob", conceded), ("eve", json!({"kind": "leave"})), ("ann", act("UNDO")),
             ("ann", json!({"kind": "settings", "value": Manner::default().write()})), ("bob", json!({"kind": "leave"})), ("ann", act("MANA_AUTO_PAYMENT_OFF")),
         ];
-        all.iter().enumerate().for_each(|(i, (user, r))| d.note(user, r, i as u64, Some((i, 7))));
+        all.iter().enumerate().for_each(|(i, (user, r))| d.note(user, r, i as u64, Some(Mark { after: i, mark: 7, owed: vec![] })));
         let of = |p: &Past| p.moves.iter().map(|x| (x.at.unwrap(), x.mark.is_some())).collect::<Vec<_>>();
         let now = |d: &Diary| d.past(d.size().unwrap()).unwrap();
         assert_eq!((of(&now(&d)).len(), now(&d).answers()), (8, 5));
@@ -623,7 +696,7 @@ mod tests {
         d.cut(1);
         assert_eq!(of(&read(&path).unwrap()), [(0, true), (3, false), (5, false), (6, false), (7, false)]);
         // From there on it is counted anew.
-        d.note("ann", &act("UNDO"), 8, Some((5, 7)));
+        d.note("ann", &act("UNDO"), 8, Some(Mark { after: 5, mark: 7, owed: vec![] }));
         d.late(5);
         d.cut(4);
         assert_eq!(of(&read(&path).unwrap()), [(0, true), (3, false), (5, false), (6, false)]);
@@ -644,12 +717,12 @@ mod tests {
     fn a_move_tells_if_the_game_is_another_one() {
         let made = |mark| Made { user: "ann".into(), m: Move::Watch, at: None, mark, lap: None, late: false };
         let marks = [5, 6, 7, 8];
-        let same = |mark| made(mark).differs(&marks).is_none();
-        assert!(same(None) && same(Some((3, 8))) && !same(Some((3, 9))));
+        let same = |after, mark| made(Some(Mark { after, mark, owed: vec![] })).differs(&marks).is_none();
+        assert!(made(None).differs(&marks).is_none() && same(3, 8) && !same(3, 9));
         // It was sent before the last one was made.
-        assert!(same(Some((2, 7))) && !same(Some((2, 8))));
+        assert!(same(2, 7) && !same(2, 8));
         // Two lines are gone.
-        assert!(!same(Some((5, 8))));
+        assert!(!same(5, 8));
     }
 
     #[test]

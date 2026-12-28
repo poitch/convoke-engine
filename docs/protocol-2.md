@@ -37,8 +37,9 @@ And from writing players for it, which had to make up for what was missing:
 
 Protocol Buffers over TCP, on the same port. A connection begins with the four bytes `CVK2`, and
 then each message has its length in front, in four bytes, the highest first. That is not the varint
-which protobuf libraries put before a message in a stream. Anything else is the old protocol. The
-router reads which game a message is for and passes on the rest unread.
+which protobuf libraries put before a message in a stream. Anything else is the old protocol.
+Whatever stands in front of several engines can read which game a message is for, and pass on the
+rest unread.
 
 One file, `proto/convoke.proto`, says what there is, and the types on both ends are made from it.
 So a kind of question or a field that does not exist does not compile, and nobody compares strings.
@@ -59,8 +60,7 @@ Sizes of three ordinary messages, as JSON and as protobuf:
 | A question with three options | 347 | 109 |
 | An answer | 91 | 11 |
 
-Part of that is that names became numbers. What is lost is reading it off the wire, so
-`convoke-engine listen` follows a game and prints what is said in it, or with `--raw` every message.
+Part of that is that names became numbers. What is lost is reading it off the wire.
 
 What came of it, measured on 2026-12-26 on a Mac mini with the same four decks:
 
@@ -92,7 +92,8 @@ be played, the reply names everything that is wrong with it. `Check` does the sa
 
 If the connection is lost before the reply, nobody knows the game's keys. So a host gives the request a
 `token` of its own, and sends the same again: it gets the game that began, or else one begins now. The
-same goes for `CODE_AWAY`, which a router says also when the request may have got there.
+same goes for `CODE_AWAY`, which an engine never says itself. It is for a router in front of several,
+which comes in a later change and cannot always know whether the request got there.
 
 A game is over when somebody has won it, and also when the last person has left and only computers would go
 on playing. Then `over` names no winner. The same goes for one that the engine has to give up because of a
@@ -200,15 +201,6 @@ that are for one player only go to them alone.
 
 Still to come: a line that says which lines before it no longer hold, when a cast is taken back.
 
-### Behind a router
-
-A client speaks to a router as to an engine. The router reads as much of a request as it takes to
-find the game, and no more of an update than which game it is of. If an engine cannot be reached,
-requests for its games are refused with `CODE_AWAY`, and the client is cut off if it was following
-one; it dials again and goes on from what it had. An engine that stays away for longer than the
-router's `--wait` is given up, and then the answer is `CODE_NO_GAME`. While no engine at all can be
-reached, `Hello` itself is refused with `CODE_AWAY`.
-
 ## Still to come
 
 ### What cannot be paid for
@@ -218,8 +210,8 @@ mana it can be worked out beforehand; for stranger costs the engine would say no
 
 ## What stays
 
-One process, a diary for each game, a crash costing nothing, names in front of ids, the
-router, `status`, `drain`. The rules code does not change, and neither do XMage's tests.
+One process, a diary for each game, a crash costing nothing, names in front of ids,
+`status`, `drain`. The rules code does not change, and neither do XMage's tests.
 
 ## What leaves
 
@@ -237,17 +229,14 @@ card sources in a small package.
 
 ## How it is checked
 
-- `replay --doubt` plays a recorded game and compares, at each question, what the new protocol shows and
-  offers with what the old one does. The recorded games and dozens between random decks agree.
-- `bots --new` has players that only know the protocol, and check that what they put together from
-  the changes is what the engine has.
-- `crash --new`, also `--routed`, kills engines and routers under such games.
-- `tour --new` tries what each kind of client may and may not do, and sends noise.
+The unit tests are here. In a later change come commands that play a recorded game by both protocols and
+compare them at each question, have players that know nothing but this protocol, kill engines under
+such games, try what each kind of client may and may not do, and send noise.
 
 ## In which order
 
-1. Done: the schema, starting and following, the state and its changes, answers, the router, and the check
-   against the old protocol.
+1. Done: the schema, starting and following, the state and its changes, answers, and the check against the
+   old protocol.
 2. Done: settings, skipping ahead, only what can be answered, taking back, and loops. Left for later: what
    cannot be paid for, and which lines of the log no longer hold.
 3. Done: convoke has moved over, and has let go of XMage and its bridge.

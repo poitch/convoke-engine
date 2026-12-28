@@ -9,7 +9,7 @@ use crate::java::sym::{intern, Sym};
 use crate::json::{self, quoted};
 use crate::proto::{self, ask::Kind as Asks, event::Kind, Always, Code, Until};
 use crate::round::{Looked, Round, Trail};
-use crate::see::{Known, Moment, Reader, ALL};
+use crate::see::{Eyes, Known, Moment, Reader, ALL};
 use crate::vm::host::{self, make};
 use crate::vm::jdk::items;
 use crate::vm::ours;
@@ -68,13 +68,21 @@ pub trait Scribe: std::marker::Send + Sync {
     /// `late` if it took too long, or too much memory, and was given up.
     fn after(&self, mark: u32, over: bool, late: bool);
 }
-/// What is known of a move that is made again from a diary.
-#[derive(Clone, Copy, PartialEq)]
+/// How long something took that is made again from a diary.
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Pace {
     /// It came to an end, however long that takes this time.
     InTime,
     /// It took too long, or too much memory. How far it came by then is not known, so it is given up at once.
     Late,
+}
+
+/// What is known of the start or of a move, if it is made again from a diary.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Recall {
+    pub pace: Option<Pace>,
+    /// These seats have been told what came of it for them alone.
+    pub told: Eyes,
 }
 
 pub struct Live {
@@ -152,9 +160,6 @@ pub fn chat(user: &str, text: &str, color: &str, kind: &str, turn: Option<&str>,
     out + &format!(",\"message\":{},\"color\":\"{color}\",\"messageType\":\"{kind}\"}}", quoted(text))
 }
 
-/// Time spent making views and writing them out, in nanoseconds, and how many. For the benchmark.
-pub static VIEWS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
 /// What each of these people can see of the game now. Whoever is `asked` is told what they could play, or
 /// gets the table without that if it cannot be found out. A view that cannot be made is empty, and does
 /// not keep the others from having theirs: each has a share of the time there is, and is tried again
@@ -168,8 +173,7 @@ fn views(vm: &mut Vm, game: &V, name: &str, all: &[Viewer], asked: Option<u32>) 
     while !left.is_empty() {
         // Together, as they have much in common. The outcome is in `out`, and this comes to nothing.
         let _ = vm.look(|vm| {
-            // ALONE=1 makes every view by itself, to check that sharing changes nothing.
-            vm.moment = std::env::var_os("ALONE").is_none().then(Default::default);
+            vm.moment = Some(Default::default());
             let mut first = true;
             while let Some((i, playable)) = left.pop_front() {
                 // Whoever is asked may need another one for the table alone.
@@ -202,7 +206,6 @@ fn views(vm: &mut Vm, game: &V, name: &str, all: &[Viewer], asked: Option<u32>) 
 }
 fn view(vm: &mut Vm, game: &V, who: &Viewer, playable: bool) -> R<String> {
     const PLAYER: &str = "mage.server.game.GameSessionPlayer";
-    let start = Instant::now();
     let (user, seat) = (V::Id(who.id), who.player.map_or(V::Null, V::Id));
     let v = if playable {
         host::call_static(vm, PLAYER, "prepareGameView", &[game.clone(), seat, user])?
@@ -217,12 +220,7 @@ fn view(vm: &mut Vm, game: &V, who: &Viewer, playable: bool) -> R<String> {
         host::call_static(vm, PLAYER, "processWatchedHands", &[game.clone(), user, v.clone()])?;
         v
     };
-    let made = Instant::now();
-    let out = json::of(vm, &v);
-    for (at, n) in [(playable as usize, made - start), (2, made.elapsed()), (3, Duration::from_nanos(1))] {
-        VIEWS[at].fetch_add(n.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-    }
-    out
+    json::of(vm, &v)
 }
 
 /// A view as it stands in a message. Without one, whoever reads that goes on with the last.
@@ -366,7 +364,7 @@ fn deliver(room: &Mutex<Room>, send: &Send, user: &str, method: &'static str, da
     if !r.replay.quiet {
         drop(r);
         send(user, method, &data);
-    } else if !r.replay.was_told() {
+    } else if !r.replay.is_old() {
         r.held.push((user.into(), method, data));
     }
 }
@@ -451,7 +449,7 @@ fn show(vm: &mut Vm, game: &V, desk: &Mutex<Desk>, kind: Sym, a: &[V]) -> R<()> 
         ("ERROR", t) => {
             let t = t.map_or_else(|| "Something went wrong".to_string(), |t| t.to_string());
             // Where in XMage's source is nothing for players.
-            if !d.replay.was_told() {
+            if !d.replay.is_old() {
                 eprintln!("[engine] {}: {t}{}", d.name, cause(vm, a));
             }
             d.tell(Kind::KIND_ERROR, &t, None)
@@ -461,12 +459,6 @@ fn show(vm: &mut Vm, game: &V, desk: &Mutex<Desk>, kind: Sym, a: &[V]) -> R<()> 
     Ok(())
 }
 
-/// With TRIP=1 there are two answers that bring down the thread, or all of the server, as an error in the
-/// engine might, whatever the question. For the crash test.
-fn trips(answer: &str) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    answer.starts_with("trip ") && *ON.get_or_init(|| std::env::var_os("TRIP").is_some())
-}
 /// How a game ends that the engine cannot go on with.
 pub const BROKEN: &str = "Game stopped by an error";
 /// What the players hear of a move that comes to nothing. Then a colon and why, unless it brought down
@@ -543,9 +535,6 @@ impl Live {
         let longest = if users.contains(&None) { LONGEST * 15 } else { LONGEST };
         Live { game, room, send, longest, longest_look: LONGEST, pace: None, late: false, asked: None, failures: 0, ended: None, desk: None, scribe: None, goals: vec![], manners: vec![], skips: vec![], always: vec![], trails: vec![], looked: None, round: None, free: (0, Instant::now()), began: None, more: false, moves: 0 }
     }
-    pub fn vm(&mut self) -> &mut Vm {
-        &mut self.game.vm
-    }
     pub fn sleep(&mut self) {
         self.game.sleep();
         if let Some(d) = &self.desk {
@@ -573,11 +562,10 @@ impl Live {
     fn name(&self) -> String {
         lock(&self.room).name.clone()
     }
-    /// Shows nobody anything from here on, while the past is made again. `loud` is the way back. The start
-    /// of the game is `old_news` if it is known to have come to its end before. `recalls` says it of a move.
-    pub fn quiet(&mut self, old_news: bool) {
+    /// Shows nobody anything from here on, while the past is made again. `loud` is the way back.
+    pub fn quiet(&mut self) {
         self.game.vm.hurry = true;
-        self.replay(|r| (r.quiet, r.old_news) = (true, old_news));
+        self.replay(|r| r.quiet = true);
     }
     /// Says when what comes next happened.
     pub fn at(&mut self, when: Option<u64>) {
@@ -740,76 +728,6 @@ impl Live {
     pub fn named(&self, id: &str) -> Answer {
         Answer::Id(self.game.vm.id_parse(id).unwrap_or(0))
     }
-    /// An answer in words.
-    pub fn name_of(&mut self, a: Option<Answer>) -> String {
-        match a {
-            Some(Answer::Id(n)) => self.aside(|vm, g| {
-                let o = vm.call_str(g, "getObject", &[V::Id(n)])?;
-                let o = if o.is_null() { vm.call_str(g, "getPlayer", &[V::Id(n)])? } else { o };
-                if o.is_null() { Ok("nothing".into()) } else { vm.call_str(&o, "getName", &[]).and_then(|n| vm.str(&n)) }
-            }).unwrap_or_default(),
-            a => format!("{a:?}"),
-        }
-    }
-    /// What the new protocol gets wrong at this moment, going by the old one: in the state of these
-    /// seats, and in the question if this answer to it was given once and is not offered.
-    pub fn doubt(&mut self, seats: &[usize], answer: Option<(&str, &Answer)>) -> Vec<String> {
-        let Some(d) = self.desk.clone() else { return vec![] };
-        let mut out = vec![];
-        let asked = self.asked.as_ref().filter(|_| !self.is_over()).map(|a| a.0.clone());
-        for i in seats {
-            // A computer looks at nothing.
-            let Some(w) = self.everyone().into_iter().find(|w| w.player.is_some() && w.player == self.game.players.get(*i).copied()) else { continue };
-            let ask = asked.as_ref() == Some(&w.user);
-            let old = match self.aside(|vm, g| view(vm, g, &w, ask)) {
-                Ok(v) => v,
-                Err(e) => return vec![format!("no view: {e}")],
-            };
-            let (now, numbers) = lock(&d).seen(*i);
-            // A spell is known by its card, and half a card by the whole.
-            let me = std::cell::RefCell::new(&mut *self);
-            let number = |id: &str| {
-                let mut me = me.borrow_mut();
-                let Some(n) = me.game.vm.id_parse(id) else { return 0 };
-                numbers.get(&n).copied().unwrap_or_else(|| {
-                    let whole = me.aside(|vm, g| {
-                        let spell = vm.call_str(g, "getSpell", &[V::Id(n)])?;
-                        let n = if spell.is_null() { V::Id(n) } else { vm.call_str(&spell, "getSourceId", &[])? };
-                        let card = vm.call_str(g, "getCard", &[n])?;
-                        if card.is_null() { return Ok(V::Null) }
-                        let card = vm.call_str(&card, "getMainCard", &[])?;
-                        vm.call_str(&card, "getId", &[])
-                    });
-                    if let Ok(V::Id(n)) = whole { numbers.get(&n).copied().unwrap_or(0) } else { 0 }
-                })
-            };
-            let question = lock(&d).asked(*i).filter(|_| ask).map(|a| a.0);
-            let found = crate::doubt::compare(&old, &now, question.as_ref(), &number);
-            out.extend(found);
-        }
-        let Some((user, a)) = answer.filter(|a| asked.as_deref() == Some(a.0)) else { return out };
-        let Some(seat) = self.game.names.iter().position(|n| n == user) else { return out };
-        let what = match a {
-            Answer::Id(n) => Do::Id(*n),
-            Answer::Bool(true) => Do::Yes,
-            Answer::Bool(false) => Do::No,
-            Answer::Int(n) => Do::Int(*n),
-            Answer::Text(t) => Do::Text(t.clone()),
-            Answer::Mana(c, _) => Do::Mana(*c),
-            _ => return out,
-        };
-        let open = lock(&d).asked(seat);
-        let name = if let Answer::Id(n) = a { self.name_of(Some(Answer::Id(*n))) } else { String::new() };
-        match open {
-            None => out.push("nothing is asked".into()),
-            Some((ask, open)) if !open.offers(&what) => {
-                let offered: Vec<String> = ask.choices.iter().take(12).map(|c| c.text.chars().take(30).collect()).collect();
-                out.push(format!("not offered: {what:?} {name} at {:?} {} of {} [{}]", ask.kind.as_known().unwrap_or_default(), ask.text.chars().take(160).collect::<String>(), ask.choices.len(), offered.join("|")));
-            }
-            _ => {}
-        }
-        out
-    }
     /// Something a player may do whenever they like.
     pub fn act(&mut self, user: &str, what: Sym, about: Option<String>) {
         let Some(p) = self.seat(user) else { return };
@@ -836,11 +754,6 @@ impl Live {
         self.make(a);
     }
     fn make(&mut self, a: Answer) {
-        match &a {
-            Answer::Text(Some(t)) if trips(t) && t == "trip thread" => panic!("tripped"),
-            Answer::Text(Some(t)) if trips(t) => std::process::abort(),
-            _ => {}
-        }
         self.late = false;
         let late = self.pace == Some(Pace::Late);
         if let Some(d) = &self.desk {
@@ -849,12 +762,12 @@ impl Live {
         let s = self.timed(|g| if late { g.late(a) } else { g.answer(a) });
         self.settle(s);
     }
-    /// Says how the next move went the first time, if it is one from a diary.
-    pub fn recalls(&mut self, pace: Option<Pace>) {
-        self.pace = pace;
-        self.replay(|r| r.old_news = pace.is_some());
+    /// Says how the start or the next move went the first time, if a diary knows that.
+    pub fn recalls(&mut self, what: Recall) {
+        self.pace = what.pace;
+        self.replay(|r| (r.ended, r.told) = (what.pace.is_some(), what.told));
         // Also for looking at the game in between, which says who is asked next.
-        self.game.vm.sure = pace.is_some();
+        self.game.vm.sure = what.pace.is_some();
     }
     /// Whether the last move was given up because it took too long, or too much memory. Says so once, as
     /// what comes next may be no move that takes any.
@@ -959,10 +872,6 @@ impl Live {
         let Some(d) = self.desk.clone() else { return };
         lock(&d).tell(Kind::KIND_NOTICE, &format!("The loop ended in round {} of {}.", r.now, r.times), self.game.players.get(r.seat).copied());
     }
-    /// The open question in words, and whose it is.
-    pub fn about(&self) -> String {
-        format!("{:?}", self.game.status.as_ref().map(|q| (q.kind, &q.text, q.player)))
-    }
     /// The open question's number.
     pub fn number(&self) -> u32 {
         self.moves + 1
@@ -988,11 +897,7 @@ impl Live {
         if x.stream != 0 && x.stream != lock(&d).stream(seat) {
             return Err(late().into());
         }
-        let test = picks.first().filter(|p| trips(&p.text));
-        let (first, goal) = match test {
-            Some(p) => (Some(Do::Text(Some(p.text.clone()))), None),
-            None => open.take(&sent, picks).map_err(|text| Refused { code: Code::CODE_BAD_ANSWER, text, words: open.words_like(picks) })?,
-        };
+        let (first, goal) = open.take(&sent, picks).map_err(|text| Refused { code: Code::CODE_BAD_ANSWER, text, words: open.words_like(picks) })?;
         let (priority, until) = (sent.kind == Asks::KIND_PRIORITY, x.until.as_known().unwrap_or_default());
         let looked = self.looked.take().filter(|l| l.q == q && l.seat == seat);
         let others = self.round.as_ref().is_some_and(|r| r.seat != seat);
@@ -1383,7 +1288,7 @@ impl Live {
                     s = Status::Failed(e);
                 }
                 Status::Failed(e) => {
-                    if !lock(&self.room).replay.was_told() {
+                    if !lock(&self.room).replay.is_old() {
                         eprintln!("[engine] {}: {e}", self.name());
                     }
                     self.failures += 1;
@@ -1482,6 +1387,11 @@ impl Live {
 pub mod tests {
     use super::*;
     use crate::vm::program::Program;
+
+    /// Leaves this game no time for anything.
+    pub fn rush(l: &mut Live) {
+        l.longest = Duration::ZERO;
+    }
 
     /// A game with nothing of XMage in it. It tells its first player that it begins, and then asks them for
     /// a number, shows everyone the table and tells them which it was, over and over. At 0 it breaks, and
@@ -1648,7 +1558,7 @@ pub mod tests {
             assert!(l.views(&all, asked).iter().map(|v| serde_json::from_str::<serde_json::Value>(v).unwrap()["before"].clone()).eq(before));
         }
         // Nobody can say what Ann could play, or it takes all the memory or the time there is.
-        (l.vm().room, l.longest_look) = (50_000, Duration::from_millis(900));
+        (l.game.vm.room, l.longest_look) = (50_000, Duration::from_millis(900));
         for playable in ["", "too much", "too long"] {
             set(&mut l, "says", &[V::str(playable)]);
             assert_eq!(whats(&mut l, ann), ["the table", "the table"], "{playable}");
@@ -1668,7 +1578,7 @@ pub mod tests {
             assert!(whats(&mut l, asked).iter().all(|v| !v.is_empty()));
         }
         // What they have in common is only good as long as nothing happens.
-        assert!(l.vm().moment.is_none());
+        assert!(l.game.vm.moment.is_none());
     }
 
     #[test]
@@ -1743,15 +1653,31 @@ pub mod tests {
         }
     }
 
-    /// Has the past made again up to two moves that broke, and two that did not. The first of each is
-    /// known to have come to its end back then, and maybe the start is. Eve watches and has left by the end.
-    fn made_again(l: &mut Live, start: bool) {
-        l.quiet(start);
+    #[test]
+    fn a_start_that_is_known_to_have_ended_takes_as_long_as_it_takes() {
+        let little = Little::new("starts");
+        for pace in [None, Some(Pace::InTime)] {
+            let mut l = Live::new(little.game(), &TWO(), hearing().0);
+            rush(&mut l);
+            l.recalls(Recall { pace, told: ALL });
+            assert_eq!(l.game.vm.sure, pace.is_some());
+            l.start();
+            assert_eq!(l.is_over(), pace.is_none());
+        }
+    }
+
+    /// Has the past made again up to two moves that broke, and two that did not. The last of each, and maybe
+    /// the start, may not have come to its end back then, or if so Ann had not been told what came of it for
+    /// them alone. Eve watches and has left by the end.
+    fn made_again(l: &mut Live, start: bool, ended: bool) {
+        let recall = |told| if told || ended { Recall { pace: Some(Pace::InTime), told: if told { ALL } else { ALL & !1 } } } else { Recall::default() };
+        l.quiet();
+        l.recalls(recall(start));
         l.at(Some(1));
         l.start();
         l.watch("eve");
-        for (pace, n) in [(Some(Pace::InTime), 5), (None, 6)] {
-            l.recalls(pace);
+        for (told, n) in [(true, 5), (false, 6)] {
+            l.recalls(recall(told));
             l.answer("ann", Answer::Int(0));
             l.answer("ann", Answer::Int(n));
         }
@@ -1765,7 +1691,8 @@ pub mod tests {
         for start in [true, false] {
             let (send, heard) = hearing();
             let mut l = Live::new(little.game(), &TWO(), send);
-            made_again(&mut l, start);
+            // By this protocol they are told at once, so whatever has ended was told.
+            made_again(&mut l, start, false);
             // All that is ever sent meanwhile is the log.
             assert!(std::mem::take(&mut *lock(&heard)).iter().all(|x| x.1 == "CHATMESSAGE"));
             let mut news = vec![("ann", "GAME_INFORM_PERSONAL", "it begins"), ("ann", "GAME_ERROR", &broke), ("bob", "GAME_ERROR", &broke), ("ann", "GAME_INFORM_PERSONAL", "number 6")];
@@ -1785,17 +1712,17 @@ pub mod tests {
     fn whoever_comes_to_a_game_that_was_made_again_hears_what_they_may_not_have_been_told() {
         let little = Little::new("desk");
         let broke = format!("{FAILED}: IllegalStateException: it broke");
-        for start in [true, false] {
+        for (start, ended) in [(true, true), (true, false), (false, true), (false, false)] {
             let desk = Arc::new(Mutex::new(Desk::new(false)));
             let mut l = Live::at_desk(little.game(), &TWO(), desk.clone());
-            made_again(&mut l, start);
-            l.recalls(None);
+            made_again(&mut l, start, ended);
+            l.recalls(Recall::default());
             l.loud();
             assert!(lock(&desk).replay.time() > 1);
             // There is nothing in this game that could be shown, but what was said is.
             let heard = [0, 1].map(|eye| crate::desk::tests::join(&mut lock(&desk), eye));
             l.show();
-            let said = heard.map(|h| lock(&h).iter().flat_map(|u| &u.events).map(|e| e.words.iter().map(|w| w.text.as_str()).collect::<String>()).collect::<Vec<_>>());
+            let said = heard.map(|h| lock(&h).iter().flat_map(|u| &u.events).map(crate::client::said).collect::<Vec<_>>());
             // The log has every error, and what was for Ann alone comes after it.
             let all = [&broke, &broke, "it begins", "number 6"];
             assert_eq!(said, [all.into_iter().filter(|x| !start || *x != "it begins").collect(), all[..2].to_vec()]);

@@ -147,16 +147,6 @@ pub enum Base {
     Frozen(Arc<Frozen>),
 }
 impl Base {
-    pub fn bytes(&self) -> usize {
-        match self {
-            Base::List(l) => l.bytes(),
-            Base::Map(m, _) | Base::Set(m, _) => m.bytes(),
-            Base::Iter(b) => b.0.capacity() * size_of::<V>() + 64,
-            Base::Sb(s) => s.capacity() + 32,
-            Base::Frozen(z) => z.size(),
-            Base::None | Base::View(..) => 0,
-        }
-    }
     /// Every value in this.
     pub fn each(&self, see: &mut impl FnMut(&V)) {
         match self {
@@ -193,10 +183,6 @@ pub struct Obj {
 impl Obj {
     pub fn new(cls: Cls, f: impl Into<Fields>, base: Base) -> Obj {
         Obj { cls, seen: 0, f: f.into(), base }
-    }
-    /// Roughly how many bytes this takes, besides the text it holds.
-    pub fn size(&self) -> usize {
-        size_of::<Option<Obj>>() + self.f.bytes() + self.base.bytes()
     }
     pub fn refs(&self, see: &mut impl FnMut(H)) {
         self.f.refs(see);
@@ -319,6 +305,7 @@ fn own(p: &mut Arc<Page>) -> &mut Page {
 }
 
 impl Heap {
+    #[cfg(test)]
     pub fn pages(&self) -> usize {
         self.pages.len()
     }
@@ -357,9 +344,6 @@ impl Heap {
             o.seen = self.epoch;
         }
         o
-    }
-    pub fn objects(&self) -> impl Iterator<Item = &Obj> {
-        self.pages.iter().flat_map(|p| p.objs.iter().flatten())
     }
     pub fn all(&self) -> impl Iterator<Item = (H, &Obj)> {
         self.pages.iter().enumerate().flat_map(|(p, page)| page.objs.iter().enumerate().filter_map(move |(i, o)| Some((H((p * PAGE + i) as u32), o.as_ref()?))))
@@ -508,6 +492,7 @@ impl Heap {
         v.moved(&place)
     }
     /// A copy to run separately from here, with nothing to go back to.
+    #[cfg(test)]
     pub fn fork(&self) -> Heap {
         Heap {
             pages: self.pages.clone(), free: self.free.clone(), statics: self.statics.clone(), log: vec![], fresh: vec![], marks: vec![], asleep: None,

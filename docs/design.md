@@ -35,13 +35,9 @@ the same machine runs them, and each replacement has to keep them passing.
 
 - `vm/fast.rs` does small methods natively, only for speed. Each gives what its
   Java gives; `CHECK=1` runs both and stops where they differ, and XMage's tests
-  are run that way before a change to them is kept.
+  are run that way before a change to them is kept. What runs those comes in a later change.
 - `vm/ours.rs` changes lines of XMage's Java as they are read. Each change names
   the exact text it replaces and how often it is there.
-- `convoke-engine natives` prints a mark for every method that native code stands in
-  for, made from its Java without comments or spacing. When XMage changes one, the
-  mark differs, and a person compares the two before the version is moved. The file to
-  compare with comes with the tests, in a later change.
 
 ## Many games
 
@@ -57,7 +53,8 @@ the same machine runs them, and each replacement has to keep them passing.
 - The most objects a game may hold is fixed, so a loop that never ends stops that
   game and not the server. The move is taken back, and the diary says so, as for one
   that takes too long: made again, it might just fit. A move that did fit may take four
-  times as much when it is made again, as that depends on what was lying around.
+  times as much when it is made again, as that depends on what was lying around. If it is
+  the start that is given up, the game is over and has no diary any more.
 - Views for everyone at a table are made together and share the cards that look
   the same to all. Anything made for a view is taken back afterwards, with ids of
   its own, so looking at a game cannot change it. By the bridge's protocol whoever
@@ -75,9 +72,10 @@ the same machine runs them, and each replacement has to keep them passing.
   the game goes on, and what is missing is written once it can be.
 - To have the game again its moves are made with nobody watching. Views are most of
   the work of a move, so that takes about a third of the time. An error, or a word for
-  one player, is told after that if the diary does not say that the move it came of had
-  ended. So they may hear it twice. By the bridge's protocol only those hear it who are
-  connected by then.
+  one player, is told after that unless the diary says that it was told before. So they
+  may hear it twice. By the bridge's protocol only those hear it who are connected by
+  then. By the engine's own a word waits until its player is shown the game, which can be
+  some moves later, and until then every line of the diary says that they are owed it.
 - With each move goes a checksum of where the game stood: its random numbers, the ids
   it has given out, and what was asked of whom. One that does not match means another
   game, which is not passed off as the old one.
@@ -92,36 +90,16 @@ the same machine runs them, and each replacement has to keep them passing.
   questions that may never be asked now. What holds whatever is asked stays: that
   somebody watched, left or conceded, or said how much they want to be asked. That a move
   is left out is one more line in the diary, and nothing is taken out of the file.
-- `crash` checks from outside that games come back, with a server that is killed and
-  players that compare what they are shown before and after. What stays and goes with a
-  move that is left out, and what happens when the disk is full, only unit tests check.
+- Unit tests check what stays and goes with a move that is left out, and what happens when the disk is
+  full. What kills a server over and over, and compares what players are shown before and after, comes
+  in a later change.
 
 ## Many machines
 
 - An engine knows nothing of the others. What they would have to agree on is only where
   a table is, and that is in its id.
-- The router is a relay that keeps next to nothing. Which engine is least busy it asks
-  them every second, and which games a client has it hears in passing. Losing one costs a
-  client no more than dialling again. It remembers for an hour where it sent a request to
-  begin a game, as whoever never heard the answer asks again and must not get a second game.
-- A client has connections of its own, so an engine sees the same as without a router, and
-  what it sends is passed on as it is. By the bridge's protocol there is one to each engine,
-  and by the engine's own to each that the client has asked something of.
-- By the bridge's protocol the router reads which game a message is about, and from a few
-  replies and events who hears of a game from then on: that one began, is over or gone, or
-  that somebody watches or does not any more.
-- When an engine goes down, a client of the bridge's protocol stays connected. What it asks
-  about a game there is refused until the engine is back, with the advice to try again in a
-  moment. Only a snapshot waits some seconds for that. The router then asks what has become
-  of each game the client had there, and tells the players if one is lost or has ended. An
-  engine says that in a word of its own (`fate`), and remembers it of the last thousand
-  games of this protocol that are gone, also after a restart if it writes diaries.
-- A client of the engine's own protocol is cut off if it follows a game there, since going
-  on from what it has is what it can do anyway. One that follows none there stays, and what
-  it asks of that engine is refused with `CODE_AWAY`.
+- So whatever stands in front of several needs to keep next to nothing. A router that does comes in a
+  later change.
 - By the bridge's protocol an engine shows its open questions again to every connection
   that is new to a game, the first time that asks for it. A question is never lost with the
   connection it was sent on.
-- `crash --routed` kills, freezes, empties and removes engines under their games, and
-  the router too. With `--new` its players follow their games again when they are cut off, and
-  without it they are only refused what they ask meanwhile.

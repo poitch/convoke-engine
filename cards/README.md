@@ -8,7 +8,7 @@ They are built into the engine. Each says at the top what it was printed as:
 // UNF 107 COMMON _____ Goblin
 ```
 
-Once XMage has a card, its own is used, and `cards` says so. Then ours can go.
+Once XMage has a card, its own is used. Then ours can go.
 
 **The cards themselves are not here yet**, only the rules that they share:
 
