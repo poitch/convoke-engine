@@ -271,7 +271,7 @@ impl Diary {
             append(&self.path, &self.owed)?;
         } else {
             // A file with half a line in it would be taken for a game that is lost.
-            create(&self.path)?.write_all(&self.owed).inspect_err(|_| drop(std::fs::remove_file(&self.path)))?;
+            put(&mut create(&self.path)?, &self.owed).inspect_err(|_| drop(std::fs::remove_file(&self.path)))?;
             self.begun = true;
         }
         self.owed = vec![];
@@ -318,7 +318,7 @@ impl Diary {
     /// This move took too long, or too much memory, and was given up. How much that is depends on the
     /// machine and on what else was there, so it cannot be found out again.
     pub fn late(&mut self, i: usize) {
-        self.add(json!({"late": i}));
+        self.remark(json!({"late": i}));
     }
     /// The game is about to be made again. If the server goes down before `back`, that may be why.
     pub fn again(&mut self) {
@@ -333,9 +333,10 @@ impl Diary {
     }
     /// Adds what nobody at the table did, so the file stays as old as the last thing somebody did.
     fn remark(&mut self, line: Value) {
-        let last = std::fs::metadata(&self.path).and_then(|m| m.modified());
+        // What they did may still have to be written, and is then written with this.
+        let last = if self.owed.is_empty() { std::fs::metadata(&self.path).and_then(|m| m.modified()).ok() } else { None };
         self.add(line);
-        if let Ok(last) = last {
+        if let Some(last) = last {
             touched(&self.path, last);
         }
     }
@@ -350,7 +351,16 @@ impl Diary {
 fn append(path: &Path, what: &[u8]) -> std::io::Result<()> {
     let mut f = OpenOptions::new().append(true).open(path)?;
     let was = f.metadata()?.len();
-    f.write_all(what).inspect_err(|_| drop(f.set_len(was)))
+    put(&mut f, what).inspect_err(|_| drop(f.set_len(was)))
+}
+/// Writes all of this, or as much as there is room for on the disk.
+fn put(f: &mut std::fs::File, what: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(room) = tests::ROOM.get().filter(|n| *n < what.len()) {
+        f.write_all(&what[..room])?;
+        return Err(std::io::ErrorKind::StorageFull.into());
+    }
+    f.write_all(what)
 }
 
 /// A move as it was written down.
@@ -478,6 +488,11 @@ pub fn left(path: &Path) -> Result<Left, String> {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// How many bytes the disk takes at once in this test, before it is full.
+        pub static ROOM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
     #[test]
     fn a_diary_reads_back() {
         let line = |name: &str, set: Option<&str>| Line { count: 2, name: name.into(), set: set.map(String::from), number: set.map(|_| "7a".into()) };
@@ -502,10 +517,11 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
         // What is noted of bringing it back does not make it a game that was played just now.
         let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(9000);
-        touched(&path, long_ago);
-        d.again();
-        d.doing(3);
-        assert!(left(&path).unwrap().last.duration_since(long_ago).unwrap().as_secs() < 2);
+        for noted in [Diary::again, |d: &mut Diary| d.doing(3), |d: &mut Diary| d.late(99)] {
+            touched(&path, long_ago);
+            noted(&mut d);
+            assert!(left(&path).unwrap().last.duration_since(long_ago).unwrap().as_secs() < 2);
+        }
         assert_eq!((left(&path).unwrap().tries, left(&path).unwrap().doing), (1, None));
         // It was stopped at another move, and then it is the same one twice.
         d.again();
@@ -641,6 +657,32 @@ mod tests {
         d.cut(1);
         assert_eq!(said(read(&path).unwrap()), [1, -1]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn half_a_line_is_never_left_on_a_disk_that_is_full() {
+        let path = std::env::temp_dir().join(format!("diary-full-{}.jsonl", std::process::id()));
+        let start = Start { rules: Rules::commander(2), seats: vec![], seed: 1, secret: 1, room: 5, think: 6, at: 7 };
+        let place = Place { table: "t".into(), game: "g".into(), chat: "c".into(), owner: "ann".into(), watchable: true, keys: None };
+        ROOM.set(Some(9));
+        let mut d = Diary::begin(path.clone(), &place, &start);
+        assert!(!path.exists());
+        ROOM.set(None);
+        d.catch_up();
+        let whole = std::fs::read(&path).unwrap();
+        ROOM.set(Some(9));
+        d.note("ann", &json!({"kind": "integer", "value": 1}), 1, None);
+        assert_eq!(std::fs::read(&path).unwrap(), whole);
+        ROOM.set(None);
+        // What goes in with a remark was done by somebody.
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(9000);
+        touched(&path, long_ago);
+        d.late(0);
+        assert!(left(&path).unwrap().last.duration_since(long_ago).unwrap().as_secs() > 8000);
+        d.note("ann", &json!({"kind": "integer", "value": 2}), 1, None);
+        let said: Vec<_> = read(&path).unwrap().moves.into_iter().map(|m| m.m).collect();
+        assert!(matches!(said[..], [Move::Answer(Answer::Int(1)), Move::Answer(Answer::Int(2))]));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[cfg(unix)]

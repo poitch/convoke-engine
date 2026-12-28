@@ -3,7 +3,7 @@
 use crate::bots::{table_requests, Bot};
 use crate::game::Seat;
 use crate::vm::value::Heap;
-use crate::wire::dial_in;
+use crate::wire::{dial_in, refusal};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
@@ -196,8 +196,7 @@ pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> std::io::Result<Fou
         if let Some(n) = v["id"].as_u64() {
             let r = &v["result"];
             let what = waiting.remove(&n);
-            let why = v["error"].as_str().or(r["error"].as_str().filter(|e| !e.is_empty())).map(str::to_string).or_else(|| (!r["unresolved"].is_null()).then(|| r["unresolved"].to_string()));
-            if let Some(e) = why {
+            if let Some(e) = refusal(&v) {
                 *out.errors.entry(e.chars().take(200).collect()).or_default() += 1;
                 if let Some(t) = what {
                     at[t].over = true;

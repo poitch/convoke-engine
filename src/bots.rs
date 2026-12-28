@@ -3,7 +3,7 @@
 use crate::game::Seat;
 use crate::server::REMOVED;
 use crate::vm::value::Heap;
-use crate::wire::{dial_in, Wire};
+use crate::wire::{dial_in, refusal, Wire};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
@@ -239,9 +239,8 @@ pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> std:
         };
         if let Some(n) = v["id"].as_u64() {
             let r = &v["result"];
-            let why = v["error"].as_str().or(r["error"].as_str()).map(str::to_string).or_else(|| (!r["unresolved"].is_null()).then(|| r["unresolved"].to_string()));
             let what = waiting.remove(&n);
-            if let Some(e) = why {
+            if let Some(e) = refusal(&v) {
                 *out.errors.entry(e.chars().take(300).collect()).or_default() += 1;
                 // Each of its seats may be refused.
                 if what.is_some_and(|w| failed.insert(w.1)) {
@@ -428,7 +427,7 @@ mod tests {
                 let refused = r["op"] == "joinTable" && r["tableId"] == "1";
                 tables += (r["op"] == "createTable") as usize;
                 // It hangs up on nobody, but they may be gone.
-                let _ = say(if refused { json!({"id": r["id"], "ok": false, "error": "no such card"}) } else { json!({"id": r["id"], "result": {"tableId": tables.to_string()}, "ok": true}) });
+                let _ = say(if refused { json!({"id": r["id"], "result": {"joined": false, "unresolved": ["Sol Rink"]}, "ok": true}) } else { json!({"id": r["id"], "result": {"tableId": tables.to_string()}, "ok": true}) });
                 if r["op"] == "startMatch" {
                     let _ = say(json!({"user": r["user"], "method": "START_GAME", "data": {"gameId": "g", "playerId": "p"}}));
                     let _ = say(json!({"user": r["user"], "method": "GAME_OVER", "data": {"message": "won"}}));
@@ -437,7 +436,7 @@ mod tests {
         });
         let seat = Seat { name: "one".into(), deck: Default::default(), skill: None };
         let r = play(&at, &[vec![seat.clone(), seat.clone()], vec![seat.clone(), seat]], 1, Instant::now() + Duration::from_secs(10)).unwrap();
-        assert_eq!((r.finished, r.errors.get("table"), r.errors.get("no such card")), (1, Some(&1), Some(&2)));
+        assert_eq!((r.finished, r.errors.get("table"), r.errors.get("unknown cards: [\"Sol Rink\"]")), (1, Some(&1), Some(&2)));
         engine.join().unwrap();
     }
 }

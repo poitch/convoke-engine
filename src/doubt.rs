@@ -5,8 +5,8 @@ use crate::see::plain;
 use crate::state::card;
 use serde_json::Value;
 
-/// What differs, in words without names so that the same fault reads the same. `number` is what the
-/// state calls a thing of this id.
+/// What differs, in words that are the same each time it does, and name the card if it is about one.
+/// `number` is what the state calls a thing of this id.
 pub fn compare(text: &str, now: &State, ask: Option<&Ask>, number: &dyn Fn(&str) -> u32) -> Vec<String> {
     let Ok(old) = &serde_json::from_str::<Value>(text) else { return vec!["no view".into()] };
     let mut c = Doubts { text, now, number, out: vec![] };

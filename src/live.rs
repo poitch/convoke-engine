@@ -558,9 +558,6 @@ impl Live {
         }
     }
     fn views(&mut self, all: &[Viewer], asked: Option<u32>) -> Vec<String> {
-        if self.desk.is_some() || lock(&self.room).quiet {
-            return vec![String::new(); all.len()];
-        }
         self.aside(|vm, game| views(vm, game, all, asked)).unwrap_or_else(|e| {
             eprintln!("[engine] no view: {e}");
             vec![String::new(); all.len()]
@@ -621,21 +618,26 @@ impl Live {
         self.game.rest();
     }
 
-    /// Someone with no seat looks on. They see what is on the table and no hand.
+    /// Someone with no seat looks on. They see what is on the table and no hand. Whoever asks for that
+    /// again may have lost their connection, and what they were sent since with it.
     pub fn watch(&mut self, user: &str) {
-        if self.everyone().iter().any(|w| w.user == user) {
-            return;
-        }
-        let V::Id(id) = self.game.vm.uuid() else { unreachable!() };
-        let w = Viewer { user: user.into(), id, player: None };
-        lock(&self.room).viewers.push(w.clone());
+        let there = self.everyone().into_iter().find(|w| w.user == user);
+        let comes = there.is_none();
+        let w = there.unwrap_or_else(|| {
+            let V::Id(id) = self.game.vm.uuid() else { unreachable!() };
+            let w = Viewer { user: user.into(), id, player: None };
+            lock(&self.room).viewers.push(w.clone());
+            w
+        });
         if self.is_over() {
             // The last move may have been in line when they asked.
             self.tell_end(&[w]);
-        } else {
+        } else if w.player.is_none() {
             self.tell_these(&[w], "GAME_INIT", |v| v);
         }
-        self.say(user, " has started watching", "BLUE", "STATUS");
+        if comes {
+            self.say(user, " has started watching", "BLUE", "STATUS");
+        }
     }
     pub fn leave(&mut self, user: &str) {
         let mut r = lock(&self.room);
@@ -1356,27 +1358,28 @@ impl Live {
         let to = self.aside(|vm, g| {
             let p = vm.call_str(g, "getPlayer", &[V::Id(q.player)])?;
             // Someone else may be playing this turn for them.
-            let c = vm.call_str(&p, "getTurnControlledBy", &[])?;
-            let who = vm.call_str(g, "getPlayer", std::slice::from_ref(&c))?;
-            let name = vm.call_str(&who, "getLogName", &[])?;
-            let step = vm.call_str(g, "getTurnStepType", &[])?;
-            let step = if step.is_null() { String::new() } else { format!("{} - ", vm.str(&step)?) };
-            let V::Id(c) = c else { return Err(vm.npe("who is asked")) };
-            Ok((c, format!("{step}Waiting for {}", vm.str(&name)?)))
+            let V::Id(c) = vm.call_str(&p, "getTurnControlledBy", &[])? else { return Err(vm.npe("who is asked")) };
+            Ok(c)
+        }).unwrap_or_else(|e| {
+            eprintln!("[engine] {e}");
+            q.player
         });
-        let (to, waiting) = match to {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("[engine] {e}");
-                (q.player, "Waiting".into())
-            }
-        };
         let asked = all.iter().find(|w| w.player == Some(to)).map(|w| w.id);
         if self.desk.is_some() || lock(&self.room).quiet {
             // Who may answer is all there is to know.
             self.asked = all.iter().find(|w| Some(w.id) == asked).map(|w| (w.user.clone(), "", q.text.clone())).or(self.asked.take());
             return;
         }
+        let waiting = self.aside(|vm, g| {
+            let who = vm.call_str(g, "getPlayer", &[V::Id(to)])?;
+            let name = vm.call_str(&who, "getLogName", &[])?;
+            let step = vm.call_str(g, "getTurnStepType", &[])?;
+            let step = if step.is_null() { String::new() } else { format!("{} - ", vm.str(&step)?) };
+            Ok(format!("{step}Waiting for {}", vm.str(&name)?))
+        }).unwrap_or_else(|e| {
+            eprintln!("[engine] {e}");
+            "Waiting".into()
+        });
         let seen = self.views(&all, asked);
         for (w, seen) in all.iter().zip(&seen).filter(|w| Some(w.0.id) == asked) {
             let sent = self.aside(|vm, g| question(vm, g, q, to, seen));

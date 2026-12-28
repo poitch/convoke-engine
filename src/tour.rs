@@ -128,17 +128,26 @@ pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
     report("a player gets to act", Ok(String::new()));
 
     // Someone else, on a connection of their own.
-    let mut fan = Wire::open(addr).ok();
-    report("someone can watch, and sees no hand", (|| {
-        let fan = fan.as_mut().ok_or("no connection")?;
-        fan.ask(json!({"op": "login", "user": "fan"}))?;
-        fan.ask(json!({"op": "watch", "user": "fan", "gameId": t.game}))?;
-        let e = fan.event("a first view", 10, |e| of(e, "user") == "fan" && of(e, "method") == "GAME_INIT")?;
-        let v = &e["data"];
-        if v["players"].as_array().map_or(0, |p| p.len()) != seats.len() {
-            return Err("not every player is in the view".into());
+    let mut fan = None;
+    let watches = |game: &str| -> Res<Wire> {
+        let mut w = Wire::open(addr)?;
+        w.ask(json!({"op": "login", "user": "fan"}))?;
+        w.ask(json!({"op": "watch", "user": "fan", "gameId": game}))?;
+        Ok(w)
+    };
+    report("someone can watch, and sees no hand, also if they lose the connection and come again", (|| {
+        for _ in 0..2 {
+            let fan = fan.insert(watches(&t.game)?);
+            let e = fan.event("a first view", 10, |e| of(e, "user") == "fan" && of(e, "method") == "GAME_INIT")?;
+            let v = &e["data"];
+            if v["players"].as_array().map_or(0, |p| p.len()) != seats.len() {
+                return Err("not every player is in the view".into());
+            }
+            if hands(v) > 0 {
+                return Err("the view shows a hand".into());
+            }
         }
-        if hands(v) > 0 { Err("the view shows a hand".into()) } else { Ok(String::new()) }
+        Ok(String::new())
     })());
 
     report("a lost connection can be taken up again", (|| {
@@ -153,8 +162,13 @@ pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
         if hands(&s["view"]) != hands(&first["data"]["gameView"]) {
             return Err("the view came back without the hand".into());
         }
-        let log = s["log"].as_array().map_or(0, |l| l.len());
-        if log == 0 { Err("the log is empty".into()) } else { Ok(format!("{log} lines of the log")) }
+        let log = s["log"].as_array().map_or(&[][..], |l| l);
+        let came = log.iter().filter(|l| l["username"] == "fan" && of(l, "message").contains("has started watching")).count();
+        match (log.len(), came) {
+            (0, _) => Err("the log is empty".into()),
+            (n, 1) => Ok(format!("{n} lines of the log")),
+            _ => Err(format!("the log says {came} times that the same person has started watching")),
+        }
     })());
 
     report("everyone reads what one says", (|| {
@@ -247,15 +261,18 @@ pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
         if end.contains(&names[stays]) { Ok(end) } else { Err(end) }
     })());
     report("whoever comes to watch as it ends, or after that, is shown how it did, and no hand", (|| {
-        let fan = fan.as_mut().ok_or("no connection")?;
-        fan.ask(json!({"op": "login", "user": "late"}))?;
-        fan.ask(json!({"op": "watch", "user": "late", "gameId": t.game}))?;
-        for user in ["fan", "late"] {
+        let there = fan.as_mut().ok_or("no connection")?;
+        there.ask(json!({"op": "login", "user": "late"}))?;
+        there.ask(json!({"op": "watch", "user": "late", "gameId": t.game}))?;
+        let told = |fan: &mut Wire, user: &str| -> Res<()> {
             let e = fan.event("the end of the game, for a watcher", 10, |e| of(e, "user") == user && of(e, "method") == "GAME_OVER")?;
-            if of(&e["data"], "message").is_empty() || !e["data"]["gameView"].is_object() || hands(&e["data"]["gameView"]) > 0 {
-                return Err(format!("{user} is told {}", e["data"]));
-            }
-        }
+            let fine = !of(&e["data"], "message").is_empty() && e["data"]["gameView"].is_object() && hands(&e["data"]["gameView"]) == 0;
+            if fine { Ok(()) } else { Err(format!("{user} is told {}", e["data"])) }
+        };
+        told(there, "fan")?;
+        told(there, "late")?;
+        // Somebody whose connection was lost before that may ask again.
+        told(&mut watches(&t.game)?, "fan").map_err(|e| format!("asked again: {e}"))?;
         Ok(String::new())
     })());
     failed

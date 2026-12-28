@@ -644,8 +644,8 @@ impl Client {
                             self.remember(g, u, false);
                         }
                     }
-                    "GAME_OVER" => self.ends(about, text(&whole(), "user")),
-                    server::REMOVED => self.ends(about, None),
+                    "GAME_OVER" => self.ends(about, || text(&whole(), "user").map(String::from)),
+                    server::REMOVED => self.ends(about, || None),
                     _ => {}
                 }
             }
@@ -693,11 +693,13 @@ impl Client {
         }
     }
     /// A game is over or gone, and the engine tells this user. The others have been told or are about to
-    /// be, but for those it has yet to be asked about: they may have missed that.
-    fn ends(&self, game: &str, user: Option<&str>) {
+    /// be, but for those it has yet to be asked about: they may have missed that. Most games are none of
+    /// this client's, and then nobody reads who it was, in a line that has a whole view of the game.
+    fn ends(&self, game: &str, user: impl FnOnce() -> Option<String>) {
         let mut games = lock(&self.games);
         let Some(g) = games.get_mut(game) else { return };
-        g.retain(|u, at| at.is_some() && Some(u.as_str()) != user);
+        let user = user();
+        g.retain(|u, at| at.is_some() && Some(u) != user.as_ref());
         if g.is_empty() {
             games.remove(game);
         }
@@ -1097,6 +1099,8 @@ mod tests {
         answered(&c, "fate", 2, |c| c.tick(), &(event("ann") + &event("eve")), |_| "\"result\":{\"fate\":\"lost\"},\"ok\":true".into());
         assert!(known(&c).is_empty());
         assert_eq!(told(&heard), ["ann", "eve"].map(|u| (json!(u), json!("GAME_OVER"))));
+        // Who it is does not matter if this client knows nothing of the game.
+        c.ends(&game, || panic!("the line is read"));
         // Nor does the router wait for it because somebody looks at how it ended, unless it has not.
         for over in [true, false] {
             for (op, said) in [("snapshot", format!("{{\"over\":{over},\"view\":{{}},\"prompt\":null,\"log\":[]}}")), ("watch", format!("{{\"done\":true,\"over\":{over}}}"))] {

@@ -104,8 +104,7 @@ impl Wire {
         let until = Instant::now() + Duration::from_secs(secs);
         while let Some(r) = self.read(until)? {
             if r["id"].as_u64() == Some(self.sent) {
-                let why = r["error"].as_str().or(r["result"]["error"].as_str());
-                return why.map_or(Ok(r["result"].clone()), |e| Err(format!("{}: {e}", v["op"])));
+                return refusal(&r).map_or(Ok(r["result"].clone()), |e| Err(format!("{}: {e}", v["op"])));
             }
             self.events.push_back(r);
         }
@@ -123,7 +122,36 @@ impl Wire {
     }
 }
 
+/// Why this reply refuses what was asked, if it does. Some say so in a result, and a table names the cards
+/// of a deck that it does not know. When a deck is only looked up, those are what was asked for.
+pub fn refusal(reply: &Value) -> Option<String> {
+    let r = &reply["result"];
+    if let Some(why) = reply["error"].as_str().or(r["error"].as_str()) {
+        return Some(why.into());
+    }
+    let missing = &r["unresolved"];
+    (r["joined"] == false).then(|| if missing.is_null() { "not let in".into() } else { format!("unknown cards: {missing}") })
+}
+
 /// Asks a server one thing that needs no login.
 pub fn ask(addr: &str, op: Value) -> Res<Value> {
     Wire::with(addr, setting("ENGINE_KEY").as_deref(), false)?.ask(op)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_says_in_several_ways_that_it_refuses() {
+        let why = |reply: Value| refusal(&reply);
+        assert_eq!(why(json!({"ok": false, "error": "no such table"})), Some("no such table".into()));
+        assert_eq!(why(json!({"ok": true, "result": {"done": false, "error": "closed"}})), Some("closed".into()));
+        assert_eq!(why(json!({"ok": true, "result": {"joined": false, "unresolved": ["Sol Rink"]}})), Some("unknown cards: [\"Sol Rink\"]".into()));
+        assert_eq!(why(json!({"ok": true, "result": {"joined": false}})), Some("not let in".into()));
+        // A deck that is only looked up is read all the same.
+        for fine in [json!({"joined": true}), json!({"deck": {}, "unresolved": ["Sol Rink"]}), json!({"over": false}), Value::Null] {
+            assert_eq!(why(json!({"ok": true, "result": fine})), None);
+        }
+    }
 }

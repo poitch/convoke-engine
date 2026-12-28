@@ -794,15 +794,17 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     // One is to be upgraded.
     let (other, mut its) = two(&mut hub, &mut engines[1], "west")?;
     its.push(other);
-    let mut direct = engines[1].dial()?;
+    // East has none of its games any more, and the next ones would go there.
+    let mut direct = engines[0].dial()?;
     direct.ask(json!({"op": "drain"}))?;
     std::thread::sleep(Duration::from_millis(1300));
     let more = seat(&mut hub.wire, &[tables[0].clone(), tables[1 % tables.len()].clone(), tables[0].clone()], &format!("more_{seed}"), false)?;
-    let there = more.iter().filter(|g| ids::engine(&g.table) == Some("west")).count();
+    let there = more.iter().filter(|g| ids::engine(&g.table) == Some("east")).count();
     check(there == 0, format!("{there} of {} new tables go to an engine that takes no more", more.len()));
     for g in &more {
         hub.wire.ask(json!({"op": "removeTable", "user": g.names[0], "tableId": g.table}))?;
     }
+    direct.ask(json!({"op": "drain", "on": false}))?;
     drop(direct);
 
     // It never comes back.

@@ -1014,7 +1014,11 @@ impl Server {
     /// Sends one user a message, and keeps what a returning client will need.
     fn callback(&self, t: &Table, user: &str, method: &str, data: &str) {
         // Held until it is sent, so that nobody is sent something older after it.
-        self.put(&mut t.kept(), t, user, method, data);
+        let mut kept = t.kept();
+        // Once a game has been given up they have heard how it ended, and nothing comes after that.
+        if lock(&t.why).is_none() {
+            self.put(&mut kept, t, user, method, data);
+        }
     }
     fn put(&self, kept: &mut Kept, t: &Table, user: &str, method: &str, data: &str) {
         let line = self.message(t, user, method, data);
@@ -1183,7 +1187,8 @@ impl Server {
         }
         let sits = lock(&t.seats).iter().any(|s| s.0 == u);
         // Held until all is sent, so that nobody hears that the game is on after they heard how it ended,
-        // or hears that twice, see `stopped`.
+        // or hears that twice from `stopped`. Whoever asks again while the last move is made may hear it
+        // from that and once more, as nobody knows whether the first got through.
         let mut kept = t.kept();
         if t.away() {
             return reply(no(COMING));
@@ -2056,6 +2061,9 @@ mod tests {
         assert_eq!(told(), [how("max")]);
         // Whoever goes is not.
         looks_on(&s, "stopWatching", "max", &t);
+        assert_eq!(told(), []);
+        // Nor does anybody hear more of the game itself.
+        s.callback(&t, "ann", "GAME_INIT", "{}");
         assert_eq!(told(), []);
     }
 

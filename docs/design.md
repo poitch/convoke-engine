@@ -60,7 +60,8 @@ the same machine runs them, and each replacement has to keep them passing.
   times as much when it is made again, as that depends on what was lying around.
 - Views for everyone at a table are made together and share the cards that look
   the same to all. Anything made for a view is taken back afterwards, with ids of
-  its own, so watching a game cannot change it.
+  its own, so looking at a game cannot change it. By the bridge's protocol whoever
+  comes to watch gets an id of the game's, which is a move in its diary.
 
 ## A game outlives its server
 
