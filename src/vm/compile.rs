@@ -1841,6 +1841,15 @@ mod tests {
     }
 
     #[test]
+    fn a_constant_can_be_named_through_a_value() {
+        let body = "
+            enum Kind { One, Two { public String toString() { return \"second\"; } }; static final String ALL = \"all\"; }
+            static String one() { Kind k = Kind.One; return k.Two + \" \" + k.One + \" \" + k.ALL; }
+            static String two() { Kind k = Kind.Two; return k.Two + \" \" + k.One + \" \" + k.ALL; }";
+        assert_eq!(gives("Named", body, &["one", "two"]), ["second One all", "second One all"]);
+    }
+
+    #[test]
     fn a_text_is_taken_apart() {
         let body = "
             static String all(StringTokenizer t) { String s = \"\"; while (t.hasMoreTokens()) { s += \"[\" + t.nextToken() + \"]\"; } return s; }

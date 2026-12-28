@@ -17,6 +17,19 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 pub const MANA: &[&str] = &["WHITE", "BLUE", "BLACK", "RED", "GREEN", "COLORLESS"];
+/// What a player may do by the old protocol besides answering, about the game as it is just then.
+pub const MOMENTARY: &[&str] = &[
+    "PASS_PRIORITY_UNTIL_MY_NEXT_TURN", "PASS_PRIORITY_UNTIL_TURN_END_STEP", "PASS_PRIORITY_UNTIL_NEXT_MAIN_PHASE", "PASS_PRIORITY_UNTIL_NEXT_TURN",
+    "PASS_PRIORITY_UNTIL_NEXT_TURN_SKIP_STACK", "PASS_PRIORITY_UNTIL_STACK_RESOLVED", "PASS_PRIORITY_UNTIL_END_STEP_BEFORE_MY_NEXT_TURN", "PASS_PRIORITY_CANCEL_ALL_ACTIONS",
+    "UNDO", "HOLD_PRIORITY", "UNHOLD_PRIORITY",
+];
+/// The rest, which stand whatever is asked: that they give up, and how they want to be asked.
+pub const STANDING: &[&str] = &[
+    "CONCEDE", "TRIGGER_AUTO_ORDER_ABILITY_FIRST", "TRIGGER_AUTO_ORDER_NAME_FIRST", "TRIGGER_AUTO_ORDER_ABILITY_LAST", "TRIGGER_AUTO_ORDER_NAME_LAST", "TRIGGER_AUTO_ORDER_RESET_ALL",
+    "MANA_AUTO_PAYMENT_ON", "MANA_AUTO_PAYMENT_OFF", "MANA_AUTO_PAYMENT_RESTRICTED_ON", "MANA_AUTO_PAYMENT_RESTRICTED_OFF",
+    "USE_FIRST_MANA_ABILITY_ON", "USE_FIRST_MANA_ABILITY_OFF", "RESET_AUTO_SELECT_REPLACEMENT_EFFECTS", "REQUEST_AUTO_ANSWER_ID_YES", "REQUEST_AUTO_ANSWER_ID_NO",
+    "REQUEST_AUTO_ANSWER_TEXT_YES", "REQUEST_AUTO_ANSWER_TEXT_NO", "REQUEST_AUTO_ANSWER_RESET_ALL",
+];
 
 /// Something somebody did to a game.
 pub enum Move {
@@ -56,15 +69,12 @@ impl Move {
     /// Whether it holds whatever is asked just then: somebody comes or goes, or says how much they want to
     /// be asked. Any other is about the game as it was.
     fn holds(&self) -> bool {
-        matches!(self, Move::Watch | Move::Leave | Move::Settings(_)) || matches!(self, Move::Act(what, _) if what.str() == "CONCEDE")
+        matches!(self, Move::Watch | Move::Leave | Move::Settings(_)) || matches!(self, Move::Act(what, _) if STANDING.contains(&what.str()))
     }
     /// As the game takes it, if it answers a question.
     pub fn answer(&self, l: &Live) -> Option<Answer> {
         Some(match self {
-            Move::Answer(Answer::Id(n)) => Answer::Id(*n),
-            Move::Answer(Answer::Bool(b)) => Answer::Bool(*b),
-            Move::Answer(Answer::Int(n)) => Answer::Int(*n),
-            Move::Answer(Answer::Text(t)) => Answer::Text(t.clone()),
+            Move::Answer(a) => a.clone(),
             Move::Named(id) => l.named(id),
             Move::Mana(c, _) => Answer::Mana(*c, 0),
             _ => return None,
@@ -323,38 +333,10 @@ impl Diary {
         }
     }
     /// Takes out a move and what came after it, but for those that hold whatever is asked, as their
-    /// players have been told that they do. That a move before it was given up stays too, as this can be
-    /// found out only when later ones are written down already.
-    pub fn cut(&mut self, from: usize) -> std::io::Result<()> {
-        let mut all = self.written()?;
-        let written = all.len();
-        all.append(&mut self.owed);
-        let (mut at, mut n, mut stays) = (0, 0, Vec::<u8>::new());
-        for l in all.split_inclusive(|b| *b == b'\n') {
-            let mut v: Value = serde_json::from_slice(l).unwrap_or_default();
-            let made = v["user"].is_string();
-            n += made as usize;
-            if n <= from {
-                at += l.len();
-            } else if v["late"].as_u64().is_some_and(|i| i < from as u64) {
-                stays.extend(l);
-            } else if made && n > from + 1 && Move::read(&v).is_ok_and(|m| m.holds()) {
-                // The game it says it was made in is not there any more, nor is the loop.
-                ["mark", "loop"].iter().for_each(|k| drop(v.as_object_mut().unwrap().remove(*k)));
-                stays.extend(format!("{v}\n").bytes());
-            }
-        }
-        if at > written {
-            self.owed = all[written..at].to_vec();
-        } else {
-            OpenOptions::new().write(true).open(&self.path)?.set_len(at as u64)?;
-        }
-        self.owed.extend(stays);
-        // What cannot be written now goes in front of the next line.
-        if !self.owed.is_empty() {
-            let _ = self.write();
-        }
-        Ok(())
+    /// players have been told that they do. This is written down as well, and nothing is taken out of
+    /// the file, so that nothing can be lost on the way.
+    pub fn cut(&mut self, from: usize) {
+        self.remark(json!({"cut": from}));
     }
 }
 /// Writes all of this at the end of a file, or none of it.
@@ -409,6 +391,10 @@ impl Past {
                 moves.push(Made { user: user.into(), m: Move::read(&l)?, at: l["at"].as_u64(), mark, lap: Lap::read(&l["loop"]), late: false });
             } else if let Some(m) = l["late"].as_u64().and_then(|i| moves.get_mut(i as usize)) {
                 m.late = true;
+            } else if let Some(from) = l["cut"].as_u64() {
+                let after = moves.split_off(moves.len().min(from as usize));
+                // The game that these say they were made in is not there any more, nor is the loop.
+                moves.extend(after.into_iter().skip(1).filter(|x| x.m.holds()).map(|x| Made { mark: None, lap: None, late: false, ..x }));
             }
         }
         Ok(Past { start, moves })
@@ -470,10 +456,10 @@ pub fn left(path: &Path) -> Result<Left, String> {
     let (place, start) = (Place::read(&first["place"]), Start::read(&first));
     let (mut tries, mut before, mut doing) = (0, None, None);
     // Moves start with their time, so only the few other lines are read.
-    for l in all[..size].split(|b| *b == b'\n').skip(1).filter(|l| [&b"{\"again\""[..], b"{\"back\"", b"{\"doing\""].iter().any(|k| l.starts_with(k))) {
+    for l in all[..size].split(|b| *b == b'\n').skip(1).filter(|l| [&b"{\"again\""[..], b"{\"back\"", b"{\"cut\"", b"{\"doing\""].iter().any(|k| l.starts_with(k))) {
         match serde_json::from_slice::<Value>(l).unwrap_or_default() {
             l if l["again"] == true => (tries, before, doing) = (tries + 1, doing, None),
-            l if l["back"] == true => (tries, before, doing) = (0, None, None),
+            l if l["back"] == true || l["cut"].is_u64() => (tries, before, doing) = (0, None, None),
             l => doing = l["doing"].as_u64().map(|i| i as usize),
         }
     }
@@ -539,7 +525,7 @@ mod tests {
         assert_eq!((left(&path).unwrap().tries, left(&path).unwrap().doing), (0, None));
         d.again();
         d.late(3);
-        d.cut(3).unwrap();
+        d.cut(3);
         let l = left(&path).unwrap();
         assert_eq!((l.tries, l.doing), (0, None));
         // One that stays was given up after those that go were written down. Those who watch still do.
@@ -558,21 +544,36 @@ mod tests {
         let conceded = json!({"kind": "action", "value": "CONCEDE", "loop": ["ann", 2, 7]});
         let all = [
             ("eve", json!({"kind": "watch"})), ("ann", act("UNDO")), ("bob", conceded), ("eve", json!({"kind": "leave"})), ("ann", act("UNDO")),
-            ("ann", json!({"kind": "settings", "value": Manner::default().write()})), ("bob", json!({"kind": "leave"})),
+            ("ann", json!({"kind": "settings", "value": Manner::default().write()})), ("bob", json!({"kind": "leave"})), ("ann", act("MANA_AUTO_PAYMENT_OFF")),
         ];
         all.iter().enumerate().for_each(|(i, (user, r))| d.note(user, r, i as u64, Some((i, 7))));
         let of = |p: &Past| p.moves.iter().map(|x| (x.at.unwrap(), x.mark.is_some())).collect::<Vec<_>>();
         let now = |d: &Diary| d.past(d.size().unwrap()).unwrap();
-        assert_eq!((of(&now(&d)).len(), now(&d).answers()), (7, 5));
+        assert_eq!((of(&now(&d)).len(), now(&d).answers()), (8, 5));
         assert!(now(&d).moves[2].lap.is_some());
         // They keep their order, and do not say how the game was then.
-        d.cut(1).unwrap();
-        assert_eq!((of(&now(&d)), now(&d).answers()), (vec![(0, true), (2, false), (3, false), (5, false), (6, false)], 0));
+        d.cut(1);
+        assert_eq!((of(&now(&d)), now(&d).answers()), (vec![(0, true), (2, false), (3, false), (5, false), (6, false), (7, false)], 0));
         assert!(now(&d).moves[1].lap.is_none());
         // The one that brings the game down goes, whatever it is.
-        d.cut(1).unwrap();
+        d.cut(1);
+        assert_eq!(of(&read(&path).unwrap()), [(0, true), (3, false), (5, false), (6, false), (7, false)]);
+        // From there on it is counted anew.
+        d.note("ann", &act("UNDO"), 8, Some((5, 7)));
+        d.late(5);
+        d.cut(4);
         assert_eq!(of(&read(&path).unwrap()), [(0, true), (3, false), (5, false), (6, false)]);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn how_somebody_wants_to_be_asked_is_not_about_a_question() {
+        let of = |how: &[&'static str]| MOMENTARY.iter().chain(STANDING).copied().filter(|w| how.iter().any(|h| w.contains(h))).collect::<Vec<_>>();
+        let holds = |what: &&str| Move::read(&json!({"kind": "action", "value": what})).unwrap().holds();
+        let (standing, momentary) = (of(&["CONCEDE", "AUTO", "USE_FIRST"]), of(&["PASS", "UNDO", "PRIORITY"]));
+        assert!(standing.iter().all(holds) && !momentary.iter().any(holds));
+        // Each of them is one or the other.
+        assert_eq!((standing.len() + momentary.len(), standing.len()), (MOMENTARY.len() + STANDING.len(), 18));
     }
 
     #[test]
@@ -601,12 +602,12 @@ mod tests {
         let said = |p: Past| p.moves.iter().map(|m| if let Move::Answer(Answer::Int(n)) = m.m { n } else { -1 }).collect::<Vec<_>>();
         [7, 8].into_iter().for_each(|n| told(&mut d, n));
         assert!(!path.exists());
-        d.cut(1).unwrap();
+        d.cut(1);
         assert_eq!(said(d.past(d.size().unwrap()).unwrap()), [7]);
         enclose(&dir).unwrap();
         d.catch_up();
         assert_eq!(said(read(&path).unwrap()), [7]);
-        d.cut(0).unwrap();
+        d.cut(0);
         told(&mut d, 1);
         assert_eq!(said(read(&path).unwrap()), [1]);
         // Nothing can be written to it for a while.
@@ -615,13 +616,17 @@ mod tests {
         std::fs::rename(&away, &path).unwrap();
         assert_eq!(said(read(&path).unwrap()), [1]);
         assert_eq!(said(d.past(d.size().unwrap()).unwrap()), [1, 2, 3, 4, 5]);
-        // Taking some back works on both parts.
-        d.cut(4).unwrap();
-        assert_eq!(said(d.past(d.size().unwrap()).unwrap()), [1, 2, 3, 4]);
+        // Nor that some are taken back, and who watches is not lost over it.
+        d.note("eve", &json!({"kind": "watch"}), 1, None);
+        std::fs::rename(&path, &away).unwrap();
+        d.cut(4);
+        std::fs::rename(&away, &path).unwrap();
+        assert_eq!(said(read(&path).unwrap()), [1, 2, 3, 4, 5, -1]);
+        assert_eq!(said(d.past(d.size().unwrap()).unwrap()), [1, 2, 3, 4, -1]);
         told(&mut d, 6);
-        assert_eq!(said(read(&path).unwrap()), [1, 2, 3, 4, 6]);
-        d.cut(1).unwrap();
-        assert_eq!(said(read(&path).unwrap()), [1]);
+        assert_eq!(said(read(&path).unwrap()), [1, 2, 3, 4, -1, 6]);
+        d.cut(1);
+        assert_eq!(said(read(&path).unwrap()), [1, -1]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -88,7 +88,8 @@ computers as long as they had to think.
 - Every move notes how the game stood before it. A game that comes out differently,
   because the cards or the engine have changed since, is given up and not continued:
   let games end before upgrading. Its diary is moved to `lost`.
-- A move that brings the server down time and again is left out, so it cannot do so for ever.
+- A move that brings the server down time and again is left out. If that does not help, or it
+  is the very first one, the game is given up, so it cannot go on for ever.
 - Lines of chat are not kept. A power cut can also cost the last moves, and then the
   game is a little further back.
 

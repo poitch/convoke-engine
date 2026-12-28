@@ -656,15 +656,20 @@ impl Vm {
         match self.prog.class(o.cls).slot.get(&n) {
             Some(&i) => Ok(o.f.at(i as usize)),
             None => match self.constant_of(o.cls, n) {
-                Some((c, i)) => self.get_static(c, i),
+                Some((c, i, true)) => Ok(V::Enum(c, i)),
+                Some((c, i, false)) => self.get_static(c, i),
                 None => Err(self.fatal(format!("{} has no field {n}", self.prog.name(o.cls)))),
             },
         }
     }
-    /// `player.TARGET_SKIP`: a constant named through an object.
-    fn constant_of(&self, c: Cls, n: Sym) -> Option<(Cls, u16)> {
+    /// `player.TARGET_SKIP` or `outcome.Benefit`: a constant named through an object, and whether it is
+    /// one of an enum.
+    fn constant_of(&self, c: Cls, n: Sym) -> Option<(Cls, u16, bool)> {
         let k = self.prog.class(c);
-        k.statics.get(&n).map(|x| (c, x.0)).or_else(|| k.sup.iter().chain(&k.ifaces).find_map(|a| self.constant_of(*a, n)))
+        if let Some(i) = k.consts.iter().position(|x| *x == n) {
+            return Some((c, i as u16, true));
+        }
+        k.statics.get(&n).map(|x| (c, x.0, false)).or_else(|| k.sup.iter().chain(&k.ifaces).find_map(|a| self.constant_of(*a, n)))
     }
     pub fn field_str(&mut self, v: &V, n: &str) -> R<V> {
         self.field(v, intern(n))

@@ -415,9 +415,9 @@ fn asks(r: &Value) -> Result<(&str, &str), String> {
     }
     Ok((user, server::text(r, "gameId")?))
 }
-/// Whether this reply shows a game that has ended.
-fn shows_end(line: &[u8]) -> bool {
-    find(line, server::OVER.as_bytes()).is_some()
+/// Whether this reply to `snapshot` is about a game that has ended, which it says before anything else.
+fn is_over(line: &[u8]) -> bool {
+    find(&line[..line.len().min(512)], b",\"result\":{\"over\":true").is_some()
 }
 fn find(line: &[u8], what: &[u8]) -> Option<usize> {
     line.windows(what.len()).position(|w| w == what)
@@ -505,7 +505,7 @@ impl Client {
             "snapshot" => match asks(&r) {
                 Ok((user, game)) => {
                     self.remember(game, user, true);
-                    self.answer(&r, json!({"view": null, "prompt": null, "log": []}));
+                    self.answer(&r, serde_json::from_str(server::NOTHING).unwrap_or_default());
                 }
                 Err(e) => self.refuse(&r, &e),
             },
@@ -592,7 +592,7 @@ impl Client {
                         if !ok {
                             let said = serde_json::from_slice::<Value>(&line).unwrap_or_default();
                             self.denied(&game, &user, text(&said, "error").unwrap_or(""));
-                        } else if shows_end(&line) {
+                        } else if is_over(&line) {
                             lock(&self.games).remove(&game);
                         }
                         continue;
@@ -601,15 +601,14 @@ impl Client {
                         let op = text(&r, "op").unwrap_or("");
                         let (game, user) = (text(&r, "gameId").unwrap_or(""), text(&r, "user").unwrap_or(""));
                         // These can be refused with a reply that is fine otherwise.
-                        let said = if matches!(op, "watch" | "stopWatching" | "removeTable") { serde_json::from_slice::<Value>(&line).unwrap_or_default() } else { Value::Null };
+                        let said = if matches!(op, "watch" | "stopWatching") { serde_json::from_slice::<Value>(&line).unwrap_or_default() } else { Value::Null };
                         let said = &said["result"];
                         match op {
-                            // It wants to hear of this game from now on.
-                            "snapshot" if !shows_end(&line) => self.remember(game, user, false),
-                            "watch" if said["done"] == true => self.remember(game, user, false),
+                            // It wants to hear of this game from now on, unless there is no more to hear.
+                            "snapshot" if !is_over(&line) => self.remember(game, user, false),
+                            "watch" if said["done"] == true && said["over"] != true => self.remember(game, user, false),
                             // Not if they have a seat.
                             "stopWatching" if said["left"] == true => forget(&mut lock(&self.games), game, user),
-                            "removeTable" if said["done"] == true => drop(text(said, "gameId").map(|g| lock(&self.games).remove(g))),
                             _ => {}
                         }
                     }
@@ -624,7 +623,7 @@ impl Client {
                         }
                     }
                     // The engine tells everybody, and each line is passed on.
-                    "GAME_OVER" => drop(lock(&self.games).remove(about)),
+                    "GAME_OVER" | server::REMOVED => drop(lock(&self.games).remove(about)),
                     _ => {}
                 }
             }
@@ -656,7 +655,7 @@ impl Client {
     /// An engine that was down refuses to show this user this game.
     fn denied(&self, game: &str, user: &str, why: &str) {
         match why {
-            // It was taken away meanwhile. Nobody hears of that but whoever did it.
+            // It was taken away meanwhile, which is nothing its players are told.
             GONE => drop(lock(&self.games).remove(game)),
             // The game may well be there, for others.
             _ if why == CLOSED || why.starts_with(STRANGER) => forget(&mut lock(&self.games), game, user),
@@ -674,9 +673,9 @@ impl Client {
     }
     /// Sees to whatever waits for an engine.
     fn tick(&self) {
-        for (i, e) in self.router.engines.iter().enumerate() {
-            let (silent, since) = { let s = lock(&e.seen); (s.silent, s.since) };
-            if silent && lock(&self.lines[i]).began.is_some_and(|b| b < since) {
+        for i in 0..self.lines.len() {
+            let began = lock(&self.lines[i]).began;
+            if began.is_some_and(|b| self.router.is_silent(i, b)) {
                 self.cut(i);
             }
         }
@@ -691,7 +690,7 @@ impl Client {
                     // Before it is sent, as the engine may go down again at once.
                     mark(&id, &user, false);
                     // Asking for a game is also what makes an engine show it to a new connection.
-                    if !self.forward(i, &json!({"op": "snapshot", "user": user, "gameId": id}), Asked::Check(id.clone(), user.clone())) {
+                    if !self.forward(i, &json!({"op": "snapshot", "user": user, "gameId": id, "brief": true}), Asked::Check(id.clone(), user.clone())) {
                         mark(&id, &user, true);
                     }
                 }
@@ -829,8 +828,9 @@ mod tests {
         (c, heard)
     }
     /// Has its engine answer so many requests of this kind, and what the client makes of that. A reply is
-    /// what comes after its id, and the engine says something else before the first.
-    fn answered(c: &Client, op: &str, n: usize, make: impl FnOnce(&Client), first: &str, reply: impl Fn(&Value) -> String) {
+    /// what comes after its id, and the engine says something else before the first. Gives what else it was
+    /// asked meanwhile.
+    fn answered(c: &Client, op: &str, n: usize, make: impl FnOnce(&Client), first: &str, reply: impl Fn(&Value) -> String) -> Vec<Value> {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let to = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let mut engine = l.accept().unwrap().0;
@@ -838,14 +838,19 @@ mod tests {
         engine.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         lock(&c.lines[0]).out = Some(to.try_clone().unwrap());
         make(c);
-        let asked = BufReader::new(engine.try_clone().unwrap()).lines().map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap());
-        let asked: Vec<Value> = asked.filter(|r| r["op"] == op).take(n).collect();
+        let mut more = BufReader::new(engine.try_clone().unwrap()).lines().map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap());
+        let (mut asked, mut others) = (vec![], vec![]);
+        while asked.len() < n {
+            let r = more.next().unwrap();
+            if r["op"] == op { asked.push(r) } else { others.push(r) }
+        }
         engine.write_all(first.as_bytes()).unwrap();
         for r in asked {
             engine.write_all(format!("{{\"id\":{},{}}}\n", r["id"], reply(&r)).as_bytes()).unwrap();
         }
-        drop(engine);
+        drop((engine, more));
         c.read(0, to);
+        others
     }
     /// The games it knows, and for whom.
     fn known(c: &Client) -> Vec<(String, Vec<String>)> {
@@ -858,13 +863,12 @@ mod tests {
     fn a_game_is_forgotten_once_its_engine_has_removed_its_table() {
         let (c, heard) = client();
         ["hers", "his"].iter().for_each(|g| c.remember(g, "ann", false));
-        let make = |c: &Client| ["hers", "his"].iter().for_each(|t| c.handle(json!({"id": t, "op": "removeTable", "user": "ann", "tableId": ids::new("a")})));
-        answered(&c, "removeTable", 2, make, "", |r| {
-            let said = if r["id"] == "hers" { json!({"done": true, "gameId": "hers"}) } else { json!({"done": false, "error": "only the owner", "gameId": "his"}) };
-            format!("\"result\":{said},\"ok\":true")
-        });
+        // Whoever removed it, this client only hears that it is gone.
+        answered(&c, "removeTable", 0, |_| {}, &format!("{}\n", server::removed("hers")), |_| String::new());
         assert_eq!(known(&c), [("his".to_string(), vec!["ann".to_string()])]);
-        assert_eq!(lock(&heard).iter().map(|r| r["result"]["done"].as_bool()).collect::<Vec<_>>(), [Some(true), Some(false)]);
+        lock(&heard).clear();
+        ["hers", "his"].iter().for_each(|g| c.over(g));
+        assert!(lock(&heard).iter().map(|e| &e["objectId"]).eq(["his"]));
     }
 
     #[test]
@@ -873,7 +877,7 @@ mod tests {
         let game = ids::new("a");
         let make = |c: &Client| ["ann", "bob"].iter().for_each(|u| c.handle(json!({"id": u, "op": "watch", "user": u, "gameId": game})));
         answered(&c, "watch", 2, make, "", |r| {
-            let said = if r["user"] == "ann" { json!({"done": true}) } else { json!({"done": false, "error": CLOSED}) };
+            let said = if r["user"] == "ann" { json!({"done": true, "over": false}) } else { json!({"done": false, "error": CLOSED}) };
             format!("\"result\":{said},\"ok\":true")
         });
         assert_eq!(known(&c), [(game.clone(), vec!["ann".to_string()])]);
@@ -938,10 +942,21 @@ mod tests {
             (r["id"], r["op"]) = (json!(1), json!("snapshot"));
             c.pass(r, since);
         }
-        assert_eq!(known(&c), [(game, vec!["ann".to_string()])]);
-        let heard = lock(&heard);
-        assert!(heard[0]["ok"] == true && heard[0]["result"]["view"].is_null());
-        assert_eq!(heard[1..].iter().map(|e| e["error"].as_str().unwrap()).collect::<Vec<_>>(), [NAME, "missing user", "missing gameId"]);
+        let hers = [(game, vec!["ann".to_string()])];
+        assert_eq!(known(&c), hers);
+        {
+            let heard = lock(&heard);
+            assert!(heard[0]["ok"] == true && heard[0]["result"]["view"].is_null());
+            assert_eq!(heard[1..].iter().map(|e| e["error"].as_str().unwrap()).collect::<Vec<_>>(), [NAME, "missing user", "missing gameId"]);
+        }
+        // Once it is back, the engine is asked, and knows for whom.
+        lock(&c.router.engines[0].seen).up = true;
+        let first = answered(&c, "snapshot", 1, |c| c.tick(), "", |r| {
+            assert!(r["user"] == "ann" && r["gameId"] == hers[0].0 && r["brief"] == true);
+            "\"result\":{\"over\":false},\"ok\":true".into()
+        });
+        assert_eq!(first.iter().map(|r| (&r["op"], &r["user"])).collect::<Vec<_>>(), [(&json!("login"), &json!("ann"))]);
+        assert_eq!(known(&c), hers);
     }
 
     #[test]
@@ -957,12 +972,17 @@ mod tests {
         assert_eq!(told(&heard), ["ann", "eve"].map(|u| (json!(u), json!("GAME_OVER"))));
         // It is there, and has ended, which is all there is to know.
         c.remember(&game, "ann", true);
-        let shown = |_: &Value| format!("\"result\":{{\"view\":null,\"prompt\":{},\"log\":[]}},\"ok\":true", event("ann").trim());
-        answered(&c, "snapshot", 1, |c| c.tick(), "", shown);
+        answered(&c, "snapshot", 1, |c| c.tick(), "", |_| "\"result\":{\"over\":true},\"ok\":true".into());
         assert!(known(&c).is_empty() && told(&heard).is_empty());
-        // Nor does the router wait for it because somebody looks at how it ended.
-        answered(&c, "snapshot", 1, |c| c.handle(json!({"id": 1, "op": "snapshot", "user": "ann", "gameId": game})), "", shown);
-        assert!(known(&c).is_empty());
+        // Nor does the router wait for it because somebody looks at how it ended, unless it has not.
+        for over in [true, false] {
+            for (op, said) in [("snapshot", format!("{{\"over\":{over},\"view\":{{}},\"prompt\":null,\"log\":[]}}")), ("watch", format!("{{\"done\":true,\"over\":{over}}}"))] {
+                let ask = |c: &Client| c.handle(json!({"id": 1, "op": op, "user": "ann", "gameId": game}));
+                answered(&c, op, 1, ask, "", |_| format!("\"result\":{said},\"ok\":true"));
+                assert_eq!(known(&c).is_empty(), over, "{op}");
+                lock(&c.games).clear();
+            }
+        }
     }
 
     #[test]

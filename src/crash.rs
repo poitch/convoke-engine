@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
@@ -663,7 +664,25 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     // The owner of a table takes it away. This router has only been asked for its game.
     let mut its = on(&hub, "east");
     let removed = if its.len() > 1 { its.pop() } else { None };
+    // Another player of it has a connection of their own, and does not see what the owner does.
+    let mut other = router.dial()?;
+    let (stop, stopped) = channel::<()>();
+    let mut told = None;
     if let Some(g) = removed {
+        let (user, id) = (&hub.games[g].names[1], hub.games[g].id.clone());
+        other.ask(json!({"op": "login", "user": user}))?;
+        other.ask(json!({"op": "snapshot", "user": user, "gameId": id}))?;
+        // They read all the while, as whoever does not is hung up on.
+        told = Some(std::thread::spawn(move || -> Res<Option<String>> {
+            let mut end = None;
+            loop {
+                match other.next(Instant::now() + Duration::from_millis(300))? {
+                    Some(e) if of(&e, "method") == "GAME_OVER" && of(&e, "objectId") == id => end = Some(of(&e["data"], "message").to_string()),
+                    None if stopped.try_recv().is_ok() => return Ok(end),
+                    _ => {}
+                }
+            }
+        }));
         hub.wire.ask(json!({"op": "removeTable", "user": hub.games[g].names[0], "tableId": hub.games[g].table}))?;
     } else {
         println!("not tried, since east has only one game left: that nobody hears of one whose table was removed");
@@ -678,11 +697,12 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     while its.iter().any(|g| hub.games[*g].end.is_none()) && start.elapsed() < Duration::from_secs(10) {
         hub.play(Duration::from_millis(100))?;
     }
-    let told = its.iter().filter(|g| hub.games[**g].end.as_ref().is_some_and(|e| e.contains("lost"))).count();
-    check(!its.is_empty() && told == its.len(), format!("east comes back without its files, and {told} of {} games are said to be lost after {:.1?}", its.len(), start.elapsed()));
-    if let Some(g) = removed {
-        let end = &hub.games[g].end;
-        check(end.as_ref().is_none_or(|e| !e.contains("lost")), format!("and nothing of one that was taken away before: {end:?}"));
+    let lost = its.iter().filter(|g| hub.games[**g].end.as_ref().is_some_and(|e| e.contains("lost"))).count();
+    check(!its.is_empty() && lost == its.len(), format!("east comes back without its files, and {lost} of {} games are said to be lost after {:.1?}", its.len(), start.elapsed()));
+    if let (Some(g), Some(told)) = (removed, told) {
+        let _ = stop.send(());
+        let ends = [hub.games[g].end.clone(), told.join().map_err(|_| "the other player's connection is gone")??];
+        check(!ends.iter().flatten().any(|e| e.contains("lost")), format!("and nothing of one that was taken away before: {ends:?}"));
     }
 
     // It never comes back.

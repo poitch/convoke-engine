@@ -79,11 +79,16 @@ the same machine runs them, and each replacement has to keep them passing.
   the whole server does, the next one tries once in good faith. Games that were coming
   back when that failed too are tried last and one at a time, noting each of their
   last moves first. One at which that ends twice is left out by the start after that.
+- There are ends to this. A game is given up, and its diary moved to `lost`, when its
+  thread goes down for the third time, when more than twenty moves would have to go, or
+  when servers go down over its very first move, or six times at no move in particular.
 - Answers that came after a move that is left out go with it, since they were to
   questions that may never be asked now. What holds whatever is asked stays: that
-  somebody watched, left or conceded, or said how much they want to be asked.
-- `crash` checks all of this from outside, with a server that is killed and players
-  that compare what they are shown before and after.
+  somebody watched, left or conceded, or said how much they want to be asked. That a move
+  is left out is one more line in the diary, and nothing is taken out of the file.
+- `crash` checks from outside that games come back, with a server that is killed and
+  players that compare what they are shown before and after. What stays and goes with a
+  move that is left out, and what happens when the disk is full, only unit tests check.
 
 ## Many machines
 
@@ -94,8 +99,9 @@ the same machine runs them, and each replacement has to keep them passing.
   client no more than dialling again. It remembers for an hour where it sent a request to
   begin a game, as whoever never heard the answer asks again and must not get a second game.
 - A client has a connection of its own to each engine, so an engine sees the same as
-  without a router, and what it sends is passed on without reading more of it than what
-  game it is about.
+  without a router, and what it sends is passed on as it is. The router reads which game
+  that is about, and from a few replies and events who hears of a game from then on: that
+  one began, is over or gone, or that somebody watches or does not any more.
 - When an engine goes down, a client of the bridge's protocol is told nothing: the router
   asks for the games it had there once the engine is back. A client of the engine's own
   protocol is cut off if it follows a game there, since going on from what it has is what it

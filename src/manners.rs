@@ -890,8 +890,13 @@ fn shuffles(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
 
     let (mill, raise) = ("Stitcher's Supplier", "Ghastly Conscription");
     let mut d = Duel::begin(host, "piles", &[(35, "Swamp"), (50, mill), (14, raise)])?;
-    for lands in [1, 2] {
-        let a = d.main_with(1, Act::ACT_CAST, mill, lands)?;
+    // Until there is a creature that can lie face down.
+    let milled = |d: &Duel| lying(&d.views[&1].state, Zone::ZONE_GRAVEYARD).any(|o| d.views[&1].name(o.id) == mill);
+    for lands in 1.. {
+        if lands > 2 && milled(&d) {
+            break;
+        }
+        let a = d.main_with(1, Act::ACT_CAST, mill, lands.min(7))?;
         d.cast(1, &a, mill)?;
     }
     let a = d.main_with(1, Act::ACT_CAST, raise, 7)?;

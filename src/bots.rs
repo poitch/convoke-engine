@@ -1,6 +1,7 @@
 //! Players that sit at the other end of the wire and know only what they are sent. They answer
 //! without thinking; what they check is that whole games can be played through the protocol.
 use crate::game::Seat;
+use crate::server::REMOVED;
 use crate::vm::value::Heap;
 use crate::wire::{dial_in, Wire};
 use serde_json::{json, Map, Value};
@@ -268,6 +269,9 @@ pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> std:
             continue;
         }
         let (user, method, d) = (v["user"].as_str().unwrap_or(""), v["method"].as_str().unwrap_or(""), &v["data"]);
+        if method == REMOVED {
+            continue;
+        }
         *out.kinds.entry(method.into()).or_default() += 1;
         let bot = bots.entry(user.into()).or_default();
         out.latest = out.latest.max(d["gameView"]["turn"].as_i64().or(d["turn"].as_i64()).unwrap_or(0));
