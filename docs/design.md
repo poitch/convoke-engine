@@ -102,14 +102,18 @@ the same machine runs them, and each replacement has to keep them passing.
   without a router, and what it sends is passed on as it is. The router reads which game
   that is about, and from a few replies and events who hears of a game from then on: that
   one began, is over or gone, or that somebody watches or does not any more.
-- When an engine goes down, a client of the bridge's protocol is told nothing: the router
-  asks for the games it had there once the engine is back. A client of the engine's own
-  protocol is cut off if it follows a game there, since going on from what it has is what it
-  can do anyway. One that follows none there stays, and what it asks of that engine is
-  refused with `CODE_AWAY`.
+- When an engine goes down, a client of the bridge's protocol stays connected. What it asks
+  about a game there is refused until the engine is back, with the advice to try again in a
+  moment. Only a snapshot waits some seconds for that. The router then asks what has become
+  of each game the client had there, and tells the players if one is lost or has ended. An
+  engine says that in a word of its own (`fate`), and remembers it of the last thousand
+  games of this protocol that are gone, also after a restart if it writes diaries.
+- A client of the engine's own protocol is cut off if it follows a game there, since going
+  on from what it has is what it can do anyway. One that follows none there stays, and what
+  it asks of that engine is refused with `CODE_AWAY`.
 - By the bridge's protocol an engine shows its open questions again to every connection
   that is new to a game, the first time that asks for it. A question is never lost with the
   connection it was sent on.
 - `crash --routed` kills, freezes, empties and removes engines under their games, and
   the router too. With `--new` its players follow their games again when they are cut off, and
-  without it they are told nothing.
+  without it they are only refused what they ask meanwhile.

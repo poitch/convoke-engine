@@ -331,9 +331,13 @@ fn early(addr: &str, seats: &[Seat], seed: u64) -> Res<String> {
     }
     w.tell(json!({"op": "startMatch", "user": names[0], "tableId": table}))?;
     w.ask(json!({"op": "removeTable", "user": names[0], "tableId": table}))?;
-    let e = w.event("the start of the game", 20, |e| of(e, "method") == "START_GAME" && of(e, "user") == names[0])?;
-    let (until, game) = (Instant::now() + Duration::from_secs(10), &e["data"]["gameId"]);
-    w.event("that its game is gone", 10, |e| of(e, "method") == REMOVED && e["objectId"] == *game)?;
+    // That it has begun is heard before the reply, and so is that it is gone.
+    let began = w.events.iter().find(|e| of(e, "method") == "START_GAME" && of(e, "user") == names[0]);
+    let game = began.map(|e| e["data"]["gameId"].clone()).ok_or("it is gone before it has begun")?;
+    if !w.events.iter().any(|e| of(e, "method") == REMOVED && e["objectId"] == game) {
+        return Err("whoever removed the table does not hear that its game is gone".into());
+    }
+    let until = Instant::now() + Duration::from_secs(10);
     loop {
         match w.ask(json!({"op": "snapshot", "user": names[0], "gameId": game})) {
             Err(e) if e.contains("no game") => return Ok(String::new()),

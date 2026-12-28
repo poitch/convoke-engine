@@ -5,7 +5,7 @@ use crate::server::REMOVED;
 use crate::vm::value::Heap;
 use crate::wire::{dial_in, Wire};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -205,7 +205,7 @@ pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> std:
         let n = tell(&mut socket, create)?;
         waiting.insert(n, ("createTable", t));
     }
-    let mut over: HashMap<String, bool> = HashMap::new();
+    let mut over: HashSet<String> = HashSet::new();
     let mut line = String::new();
     while Instant::now() < until && out.finished + out.errors.get("table").copied().unwrap_or(0) as usize != tables.len() {
         match from.read_line(&mut line) {
@@ -282,7 +282,7 @@ pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> std:
             }
             "GAME_ERROR" => *out.errors.entry(d.as_str().unwrap_or("").lines().next().unwrap_or("").into()).or_default() += 1,
             "GAME_OVER" => {
-                if !over.insert(bot.game.clone(), true).unwrap_or(false) {
+                if over.insert(bot.game.clone()) {
                     out.finished += 1;
                     out.turns += d["gameView"]["turn"].as_i64().unwrap_or(0);
                     out.ends.push(d["message"].as_str().unwrap_or("").into());

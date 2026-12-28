@@ -59,7 +59,14 @@ impl Move {
                 let color = word.filter(|c| MANA.contains(&c.as_str())).ok_or("no such mana")?;
                 Move::Mana(intern(&color), of("playerId").ok_or("missing playerId")?)
             }
-            "action" => Move::Act(intern(&word.ok_or("missing value")?), of("data")),
+            "action" => {
+                let word = word.ok_or("missing value")?;
+                // Only what is known gets a name, as those are kept for ever.
+                if ![MOMENTARY, STANDING].iter().any(|all| all.contains(&word.as_str())) {
+                    return Err(format!("unsupported action {word}"));
+                }
+                Move::Act(intern(&word), of("data"))
+            }
             "settings" => Move::Settings(Manner::read(v).ok_or("missing value")?),
             "watch" => Move::Watch,
             "leave" => Move::Leave,
@@ -523,15 +530,21 @@ mod tests {
         d.again();
         d.back();
         assert_eq!((left(&path).unwrap().tries, left(&path).unwrap().doing), (0, None));
-        d.again();
+        // It goes down twice at one that takes long, and the next server leaves that out.
+        for _ in 0..2 {
+            d.again();
+            d.doing(3);
+        }
         d.late(3);
+        assert_eq!((left(&path).unwrap().tries, left(&path).unwrap().doing), (2, Some(3)));
         d.cut(3);
-        let l = left(&path).unwrap();
-        assert_eq!((l.tries, l.doing), (0, None));
+        assert_eq!((left(&path).unwrap().tries, left(&path).unwrap().doing), (0, None));
         // One that stays was given up after those that go were written down. Those who watch still do.
         assert_eq!(late(read(&path).unwrap()), [false, false, true, false, false]);
         std::fs::remove_file(&path).unwrap();
-        assert!(Move::read(&json!({"kind": "manaType", "value": "PINK", "playerId": "x"})).is_err());
+        for (kind, value) in [("manaType", "PINK"), ("action", "PASS_PRIORITY_FOR_GOOD")] {
+            assert!(Move::read(&json!({"kind": kind, "value": value, "playerId": "x"})).is_err() && !crate::java::sym::is_known(value));
+        }
     }
 
     #[test]

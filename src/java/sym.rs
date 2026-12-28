@@ -98,6 +98,11 @@ pub fn intern(s: &str) -> Sym {
     let t = table();
     Sym(t.look(s).unwrap_or_else(|_| t.make(s)))
 }
+/// Whether this has a name, which it then has for good.
+#[cfg(test)]
+pub fn is_known(s: &str) -> bool {
+    table().look(s).is_ok()
+}
 
 impl Sym {
     pub fn str(self) -> &'static str {

@@ -137,7 +137,7 @@ goes to the engine that is least busy, and stays there.
   router, dials again and follows their games again, as after any lost connection. Everybody
   else stays connected, and what they ask of that engine is refused until it is back. By the
   bridge's protocol nobody has to do anything. If the engine stays away for ten minutes
-  (`--wait secs`), or comes back without a game, players hear that the game is lost.
+  (`--wait secs`), or has lost a game when it comes back, players hear that the game is lost.
 - **The router goes down:** start it again. That is also how to add an engine. All it forgets
   is which engine it lately asked to begin a game, in case somebody asks for the same game again.
 - **Upgrading:** `convoke-engine drain --at east.lan:17200` has an engine take no new

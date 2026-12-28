@@ -12,7 +12,7 @@
 //! every game that was on again, and shows its players the table and the open question.
 use crate::squash::{self, squash, unsquash};
 use crate::desk::{lock, Desk, Out};
-use crate::diary::{self, Diary, Keys, Move, Place, Start, MOMENTARY, STANDING};
+use crate::diary::{self, Diary, Keys, Move, Place, Start};
 use crate::door;
 use crate::game::{self, Deck, Line, Rules, Seat};
 use crate::ids::{self, random};
@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufReader;
 use std::net::{TcpListener, TcpStream};
+use std::ops::RangeBounds;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -56,9 +57,26 @@ pub const COMING: &str = "this game is coming back; try again in a moment";
 /// What it says to an answer by a connection that has not been shown the question.
 pub const UNSEEN: &str = "this connection is new to the game; look at the question again";
 pub const CLOSED: &str = "this game is not open to spectators";
-pub const GONE: &str = "its table is gone";
-/// What it says to a user it has not been told of, whose name comes after that.
-pub const STRANGER: &str = "not logged in";
+const GONE: &str = "its table is gone";
+/// What an engine tells a router that asks what has become of a game. The router does so for whoever may
+/// have missed that, since the engine or the line to it was down.
+pub mod fate {
+    /// It is being played, or is coming back.
+    pub const ON: &str = "on";
+    /// It has ended, and whoever has not seen how is shown that next.
+    pub const OVER: &str = "over";
+    /// This user may not see it.
+    pub const CLOSED: &str = "closed";
+    /// The owner took its table away, and as far as the engine knew it had not ended. That is nothing its
+    /// players are told.
+    pub const REMOVED: &str = "removed";
+    /// It had ended, or nobody had played it for a long time, and its table is gone since.
+    pub const DROPPED: &str = "dropped";
+    /// It should be here, and is not.
+    pub const LOST: &str = "lost";
+}
+/// Of so many games that are gone it is known what became of them.
+const FATES: usize = 1000;
 pub const LOST: &str = "This game could not be brought back after the server went down";
 /// What is in every line that says how a game has ended. In a text, there would be a backslash before
 /// each quote.
@@ -193,11 +211,12 @@ struct Stand {
     falls: u32,
 }
 
-/// Someone who wants to see a game that is not back yet.
+/// Someone who asks for a game that is not back yet.
 struct Waiting {
     since: Instant,
     user: String,
-    brief: bool,
+    /// This is a router, which only wants to know what has become of it.
+    router: bool,
     reply: Reply,
 }
 
@@ -228,8 +247,11 @@ pub struct Table {
     /// Held while a move is written down and put in line, so that both have the same order.
     diary: Mutex<Option<Diary>>,
     stand: Mutex<Stand>,
-    /// The game is being made again, and nobody can do anything in it.
+    /// The game is being made again, and nobody can do anything in it until they are shown it.
     away: AtomicBool,
+    /// What a game that is back says first, while that is put together. Whatever it says before that, as it
+    /// is made again, goes to nobody.
+    first: Mutex<Option<Vec<[String; 3]>>>,
     left: Mutex<Option<Left>>,
     waiting: Mutex<Vec<Waiting>>,
     /// Connections with a higher number have not been shown the game, as they came after it began
@@ -264,6 +286,7 @@ impl Table {
             diary: Default::default(),
             stand: Default::default(),
             away: Default::default(),
+            first: Default::default(),
             left: Default::default(),
             waiting: Default::default(),
             told: Default::default(),
@@ -446,6 +469,8 @@ pub struct Server {
     tables: Mutex<HashMap<String, Arc<Table>>>,
     /// Which table a game is at.
     games: Mutex<HashMap<String, Arc<Table>>>,
+    /// What became of the last games that are gone, by the old protocol.
+    fates: Mutex<VecDeque<(String, String)>>,
     messages: AtomicU64,
     room: String,
 }
@@ -504,11 +529,14 @@ impl Server {
         }
         let s = Server {
             prog, config, work, line: Mutex::new(tx), diaries, returning: Default::default(), peers: Default::default(), peer: Default::default(), clients: Default::default(), users: Default::default(),
-            tables: Default::default(), games: Default::default(), room: ids::new(""),
+            tables: Default::default(), games: Default::default(), fates: Default::default(), room: ids::new(""),
             closing: AtomicBool::new(false),
             // Still going up after a restart, as clients tell questions apart by it.
             messages: AtomicU64::new(live::now() * 1_000_000),
         };
+        if let Some(d) = &s.diaries {
+            *lock(&s.fates) = d.fates();
+        }
         let s = Arc::new(s);
         s.find();
         let weak = Arc::downgrade(&s);
@@ -521,18 +549,18 @@ impl Server {
             if let Some(d) = s.diaries.as_ref().filter(|_| beat.elapsed() > BEAT) {
                 beat = Instant::now();
                 d.beat();
+                d.catch_up(&lock(&s.fates));
                 all.iter().for_each(|t| lock(&t.diary).iter_mut().for_each(Diary::catch_up));
             }
             for t in all {
                 let still = lock(&t.touched).elapsed();
                 if t.away() {
-                    let mut w = lock(&t.waiting);
-                    let late = w.iter().take_while(|w| w.since.elapsed() >= PATIENCE).count();
-                    w.drain(..late).for_each(|w| (w.reply)(Ok(NOTHING.into())));
+                    s.put_off(&t);
                 } else if still > s.config.idle || still > AFTER && t.over.load(Ordering::Relaxed) {
                     if lock(&t.game).is_some() && !t.over.load(Ordering::Relaxed) {
                         s.stopped(&t, "Nobody has played this game for a long time");
                     }
+                    s.note(&t, fate::DROPPED);
                     s.close(&t);
                 } else if still >= s.config.sleep {
                     s.doze(&t);
@@ -567,30 +595,32 @@ impl Server {
             let age = l.last.elapsed().unwrap_or_default().saturating_sub(diaries.down);
             if age > self.config.idle {
                 eprintln!("[engine] {}: nobody has played for {} hours, so it is not brought back", path.display(), age.as_secs() / 3600);
+                if l.place.keys.is_none() {
+                    self.became(&l.place.game, fate::DROPPED);
+                }
                 self.done_with(&path);
                 continue;
             }
             // Twice at the same move is no accident.
-            let cut = l.doing;
-            if cut == Some(0) || cut.is_none() && l.tries > STOPS {
+            if l.doing == Some(0) || l.doing.is_none() && l.tries > STOPS {
                 lost("the server went down whenever it was made again");
                 continue;
             }
             let mut d = Diary::at(path.clone());
-            cut.iter().for_each(|i| d.cut(*i));
+            l.doing.iter().for_each(|i| d.cut(*i));
             // The next server cannot know how long there was none before this one.
             diary::touched(&path, std::time::SystemTime::now().checked_sub(age).unwrap_or(l.last));
-            found.push((d, l, age, cut.is_some()));
+            found.push((d, l, age));
         }
         // Not before all of them are told, or the rest would be as old as they look to the next one.
         diaries.beat();
         // What was touched last is most likely waited for.
         found.sort_by_key(|f| f.2);
-        for (d, l, age, cut) in found {
+        for (d, l, age) in found {
             let computers = l.start.seats.iter().filter(|s| s.skill.is_some()).count();
             let mut t = Table::new(l.place.clone(), l.start.rules, l.start.seats.len(), computers, String::new());
             let size = d.size().unwrap_or(l.size);
-            let careful = l.tries > 0 && !cut;
+            let careful = l.tries > 0 && l.doing.is_none();
             t.started = AtomicBool::new(true);
             t.game = Mutex::new(Some(l.place.game.clone()));
             t.diary = Mutex::new(Some(d));
@@ -658,17 +688,45 @@ impl Server {
     }
     /// Shows everyone a game that is back.
     fn returned(&self, t: &Table, l: &mut Live) {
-        t.told.store(self.newest(), Ordering::SeqCst);
-        // From here on, what the game sends goes out.
-        t.away.store(false, Ordering::SeqCst);
         if l.is_over() {
             // There is still time to hear how it ended.
             *lock(&t.touched) = Instant::now();
         }
-        l.loud();
-        for w in std::mem::take(&mut *lock(&t.waiting)) {
-            (w.reply)(self.shown(t, &w.user, w.brief));
+        self.reveal(t, || l.loud());
+    }
+    /// Opens a game that is back, and has it shown to everyone who is there. As `send` looks at the same
+    /// lock, an answer either comes before all of that and is refused, or is to what they see now.
+    fn reveal(&self, t: &Table, show: impl FnOnce()) {
+        *lock(&t.first) = Some(vec![]);
+        show();
+        let first = lock(&t.first).take().unwrap_or_default();
+        let mut kept = t.kept();
+        t.told.store(self.newest(), Ordering::SeqCst);
+        t.away.store(false, Ordering::SeqCst);
+        first.iter().for_each(|[user, method, data]| self.put(&mut kept, t, user, method, data));
+        drop(kept);
+        self.arrived(t);
+    }
+    /// Answers whoever waited for a game that was away and is not any more.
+    fn arrived(&self, t: &Table) {
+        let waiting = std::mem::take(&mut *lock(&t.waiting));
+        waiting.into_iter().for_each(|w| self.tell(t, &w.user, w.router, w.reply));
+    }
+    /// Tells whoever has waited long enough for a game that there is nothing to be seen yet.
+    fn put_off(&self, t: &Table) {
+        let mut waiting = lock(&t.waiting);
+        // If it is open by now, this would come after the question, and they are about to be answered.
+        let _kept = t.kept();
+        if t.away() {
+            let late = waiting.iter().take_while(|w| w.since.elapsed() >= PATIENCE).count();
+            waiting.drain(..late).for_each(|w| (w.reply)(Ok(if w.router { of_fate(fate::ON) } else { NOTHING.into() })));
         }
+    }
+    /// Answers whoever waited for a game that is gone.
+    fn turn_away(&self, t: &Table, why: &str) {
+        let game = lock(&t.game).clone().unwrap_or_default();
+        let waiting = std::mem::take(&mut *lock(&t.waiting));
+        waiting.into_iter().for_each(|w| (w.reply)(if w.router { Ok(of_fate(&self.fate_of(&game))) } else { Err(why.into()) }));
     }
     fn lost(&self, t: &Arc<Table>, why: &str) {
         // Whoever removed its table took the diary as well, and then nothing is lost.
@@ -676,12 +734,10 @@ impl Server {
             eprintln!("[engine] game {} is lost: {why}", lock(&t.game).as_deref().unwrap_or(""));
             aside(&d.path, "lost");
         }
-        t.away.store(false, Ordering::SeqCst);
         // Before anybody is answered. A router that hears of it from an answer tells everybody itself.
         self.stopped(t, LOST);
-        for w in std::mem::take(&mut *lock(&t.waiting)) {
-            (w.reply)(Err("this game could not be brought back".into()));
-        }
+        t.away.store(false, Ordering::SeqCst);
+        self.turn_away(t, "this game could not be brought back");
         self.drop_table(t);
     }
     /// Tells everyone that a game ends here, and why. That is because its table was removed if it was,
@@ -707,6 +763,7 @@ impl Server {
     /// cannot do. What comes after those is still in line, and made after this.
     fn again(self: &Arc<Server>, t: &Arc<Table>, mut size: u64, careful: bool) -> Result<Live, String> {
         t.away.store(true, Ordering::SeqCst);
+        *lock(&t.first) = None;
         loop {
             let of = AtomicUsize::new(0);
             if let Ok(r) = catch_unwind(AssertUnwindSafe(|| self.remake(t, size, careful, &of))) {
@@ -788,8 +845,10 @@ impl Server {
             (std::mem::take(&mut s.making).then_some(s.made), s.falls)
         };
         if lock(&t.diary).is_some() && falls < FALLS {
-            // From here on nobody can send anything, until it is back.
+            // From here on nobody can send anything, until it is back. What `send` has taken is in line.
+            let kept = t.kept();
             t.away.store(true, Ordering::SeqCst);
+            drop(kept);
             match self.take_back(t, at).and_then(|size| self.again(t, size, false)) {
                 Ok(l) => {
                     let data = quoted(live::FAILED);
@@ -811,11 +870,9 @@ impl Server {
         if let Some(d) = lock(&t.diary).take() {
             aside(&d.path, "lost");
         }
-        t.away.store(false, Ordering::SeqCst);
         self.stopped(t, &format!("{} in the rules engine", live::BROKEN));
-        for w in std::mem::take(&mut *lock(&t.waiting)) {
-            (w.reply)(self.shown(t, &w.user, w.brief));
-        }
+        t.away.store(false, Ordering::SeqCst);
+        self.arrived(t);
         if lock(&t.game).is_none() {
             // It never began, and never will.
             self.drop_table(t);
@@ -845,13 +902,7 @@ impl Server {
         };
         for r in first.into_iter().chain(requests(from)) {
             let (id, out) = (r.get("id").cloned().unwrap_or(Value::Null), out.clone());
-            let reply = move |res: Result<String, String>| {
-                let line = match res {
-                    Ok(v) => format!("{{\"id\":{id},\"result\":{v},\"ok\":true}}"),
-                    Err(e) => format!("{{\"id\":{id},\"ok\":false,\"error\":{}}}", quoted(&e)),
-                };
-                out(line.into_bytes().into());
-            };
+            let reply = move |r: Result<String, String>| out(replied(&id, r).into_bytes().into());
             if r["op"] == "hello" {
                 if r["events"] == false {
                     lock(&self.peers).retain(|p| p.0 != n);
@@ -936,12 +987,13 @@ impl Server {
         }
     }
 
-    fn broadcast(&self, line: Arc<str>) {
+    /// Sends a line to every connection with one of these numbers.
+    fn broadcast(&self, to: impl RangeBounds<u64>, line: Arc<str>) {
         let line: Arc<[u8]> = line.into();
-        lock(&self.peers).iter().for_each(|p| (p.1)(line.clone()));
+        lock(&self.peers).iter().filter(|p| to.contains(&p.0)).for_each(|p| (p.1)(line.clone()));
     }
-    /// Sends one user a message of XMage's, and keeps what a returning client will need.
-    fn callback(&self, t: &Table, user: &str, method: &str, data: &str) {
+    /// A message of XMage's for one user.
+    fn message(&self, t: &Table, user: &str, method: &str, data: &str) -> Arc<str> {
         let n = self.messages.fetch_add(1, Ordering::Relaxed);
         let game = lock(&t.game).clone().unwrap_or_default();
         let (object, more) = match method {
@@ -949,8 +1001,15 @@ impl Server {
             "START_GAME" | "JOINED_TABLE" => (t.id.as_str(), String::new()),
             _ => (game.as_str(), String::new()),
         };
-        let line: Arc<str> = format!("{{\"event\":\"callback\",\"user\":{},\"method\":\"{method}\",\"objectId\":\"{object}\",\"messageId\":{n},\"data\":{data}{more}}}", quoted(user)).into();
-        let mut kept = t.kept();
+        format!("{{\"event\":\"callback\",\"user\":{},\"method\":\"{method}\",\"objectId\":\"{object}\",\"messageId\":{n},\"data\":{data}{more}}}", quoted(user)).into()
+    }
+    /// Sends one user a message, and keeps what a returning client will need.
+    fn callback(&self, t: &Table, user: &str, method: &str, data: &str) {
+        // Held until it is sent, so that nobody is sent something older after it.
+        self.put(&mut t.kept(), t, user, method, data);
+    }
+    fn put(&self, kept: &mut Kept, t: &Table, user: &str, method: &str, data: &str) {
+        let line = self.message(t, user, method, data);
         let mine = kept.open().shown.entry(user.to_string()).or_default();
         if matches!(method, "GAME_INIT" | "GAME_UPDATE") {
             mine.view = Some(data.into());
@@ -964,13 +1023,16 @@ impl Server {
             // Before anybody hears it, so that whoever then asks is told the same.
             t.over.store(true, Ordering::Relaxed);
         }
-        drop(kept);
-        self.broadcast(line);
+        self.broadcast(.., line);
     }
 
+    /// The engine this is on, if it is not this one.
+    fn elsewhere<'a>(&self, id: &'a str) -> Option<&'a str> {
+        ids::engine(id).filter(|n| *n != self.config.name)
+    }
     /// Says that there is no such table or game, and where it would be.
     pub fn none(&self, what: &str, id: &str) -> String {
-        match ids::engine(id).filter(|n| *n != self.config.name) {
+        match self.elsewhere(id) {
             Some(n) => format!("{what} {id} is on {}, and this is {}", ids::called(n), ids::called(&self.config.name)),
             None => format!("no {what} {id}"),
         }
@@ -985,29 +1047,55 @@ impl Server {
     }
     fn user(&self, r: &Value) -> Result<String, String> {
         let u = text(r, "user")?;
-        if lock(&self.users).contains(u) { Ok(u.into()) } else { Err(format!("{STRANGER}: {u}")) }
+        if lock(&self.users).contains(u) { Ok(u.into()) } else { Err(format!("not logged in: {u}")) }
+    }
+    /// Notes what becomes of the game at a table that is about to go, unless that is known already.
+    fn note(&self, t: &Table, fate: &str) {
+        let game = lock(&t.game).clone().filter(|_| t.keys.is_none());
+        // Somebody may have missed how it ended, whatever becomes of its table after that.
+        let fate = if t.over.load(Ordering::Relaxed) { fate::DROPPED } else { fate };
+        game.iter().for_each(|g| self.became(g, fate));
+    }
+    /// The next server is asked as well, so it is written down where the diaries are.
+    fn became(&self, game: &str, fate: &str) {
+        let mut all = lock(&self.fates);
+        if all.iter().any(|f| f.0 == game) {
+            return;
+        }
+        all.push_back((game.into(), fate.into()));
+        if all.len() > FATES {
+            all.pop_front();
+        }
+        if let Some(d) = &self.diaries {
+            d.note(&all);
+        }
+    }
+    /// What has become of a game that is not here.
+    fn fate_of(&self, game: &str) -> String {
+        lock(&self.fates).iter().find(|f| f.0 == game).map_or(fate::LOST, |f| &f.1).into()
     }
     pub fn drop_table(&self, t: &Arc<Table>) {
         lock(&self.tables).remove(&t.id);
         let game = lock(&t.game).clone();
         if let Some(g) = game.filter(|g| lock(&self.games).remove(g).is_some() && t.keys.is_none()) {
             // For routers, which have many clients that know of the game. It is not for its players.
-            self.broadcast(removed(&g).into());
+            self.broadcast(.., removed(&g).into());
         }
         if let Some(d) = lock(&t.diary).take() {
             self.done_with(&d.path);
         }
         // Its game was coming back, and need not any more.
-        let waiting = std::mem::take(&mut *lock(&t.waiting));
-        waiting.into_iter().for_each(|w| (w.reply)(Err(GONE.into())));
+        self.turn_away(t, GONE);
     }
     /// Takes a table away with whatever is at it. If its game is still in line to begin, it does, and
     /// what comes of that is taken away as well.
     pub fn close(self: &Arc<Server>, t: &Arc<Table>) {
+        self.note(t, fate::REMOVED);
         self.drop_table(t);
         let (s, it) = (self.clone(), t.clone());
         self.at(t, move |live| {
             *live = None;
+            s.note(&it, fate::REMOVED);
             s.drop_table(&it);
         });
     }
@@ -1056,17 +1144,19 @@ impl Server {
             "removeTable" => match self.user(&r).and_then(|u| Ok((u, self.table(&r)?))) {
                 Ok((u, t)) if t.owner != u => reply(Ok(json!({"done": false, "error": "only the owner of a table can remove it"}).to_string())),
                 Ok((_, t)) => {
+                    // It may be about to begin, and nobody is to hear of that after they hear that it is gone.
+                    let begun = lock(&t.game).is_some();
                     self.close(&t);
                     let done = || Ok("{\"done\":true}".into());
-                    if lock(&t.game).is_some() {
+                    if begun {
                         return reply(done());
                     }
-                    // It may be about to begin, and nobody is to hear of that after they hear that it is gone.
                     self.at(&t, move |_| reply(done()));
                 }
                 Err(e) => reply(Err(e)),
             },
             "snapshot" => self.snapshot(peer, &r, reply),
+            "fate" => self.fate(peer, &r, reply),
             "send" => reply(self.send(peer, &r).map(|v| v.to_string())),
             _ => reply(self.dispatch(&op, &r).map(|v| v.to_string())),
         }
@@ -1103,6 +1193,7 @@ impl Server {
             gone.insert(u);
             if live.as_ref().is_none_or(|l| l.is_over()) && lock(&it.seats).iter().all(|x| x.2.is_some() || gone.contains(&x.0)) {
                 *live = None;
+                s.note(&it, fate::DROPPED);
                 s.drop_table(&it);
             }
         });
@@ -1422,6 +1513,8 @@ impl Server {
             // was in line. That is in the log that comes with a snapshot.
             if !t.away() {
                 s.callback(&t, user, method, data);
+            } else if let Some(first) = &mut *lock(&t.first) {
+                first.push([user, method, data].map(String::from));
             }
         })
     }
@@ -1459,77 +1552,109 @@ impl Server {
         let (u, t) = (self.user(r)?, self.game(r)?);
         t.sits(&u)?;
         let m = Move::read(r)?;
+        if matches!(m, Move::Watch | Move::Leave | Move::Settings(_)) {
+            return Err("unknown send kind".into());
+        }
+        // Held until the move is in line. Meanwhile nothing is shown to anybody, and the game does not go
+        // away, see `reveal` and `fell`.
+        let mut kept = t.kept();
         if t.away() {
             return Err(COMING.into());
         }
         if peer > t.told.load(Ordering::SeqCst) {
             // It may be the answer to a question that has been answered since.
+            drop(kept);
             self.show_again(&t);
             return Err(UNSEEN.into());
         }
-        match &m {
-            Move::Act(what, _) if !MOMENTARY.contains(&what.str()) && !STANDING.contains(&what.str()) => return Err(format!("unsupported action {}", what.str())),
-            Move::Watch | Move::Leave | Move::Settings(_) => return Err("unknown send kind".into()),
-            Move::Act(..) => {
-                self.make(&t, u, m, r);
-                return Ok(json!({"done": true}));
-            }
-            _ => {}
-        }
         // Answered, so there is nothing to show again until the next question. If this came too late, how
         // the game has ended still is.
-        if let Some(mine) = t.kept().open().shown.get_mut(&u) {
-            mine.answered = !mine.prompt.as_ref().is_some_and(|p| p.contains(OVER));
-        }
-        self.make(&t, u, m, r);
-        Ok(json!({"done": true}))
-    }
-    /// Sends everyone what they were last sent, for connections that came after it.
-    fn show_again(&self, t: &Table) {
-        t.told.store(self.newest(), Ordering::SeqCst);
-        // Reading it opens it, so it is to be closed again.
-        lock(&t.inbox).asleep = false;
-        let shown = t.kept().open().shown.clone();
-        for (u, x) in shown {
-            match x.asked() {
-                Some(line) => self.broadcast(line.clone()),
-                None => if let Some(v) = x.seen() { self.callback(t, &u, "GAME_UPDATE", &v) },
+        if !matches!(m, Move::Act(..)) {
+            if let Some(mine) = kept.open().shown.get_mut(&u) {
+                mine.answered = !mine.prompt.as_ref().is_some_and(|p| p.contains(OVER));
             }
         }
+        self.make(&t, u, m, r);
+        drop(kept);
+        Ok(json!({"done": true}))
+    }
+    /// Sends the connections that came after it what everyone was last sent.
+    fn show_again(&self, t: &Table) {
+        // Reading it opens it, so it is to be closed again.
+        lock(&t.inbox).asleep = false;
+        // Held to the end, so that nothing newer is sent before this.
+        let mut kept = t.kept();
+        let (from, to) = (t.told.load(Ordering::SeqCst), self.newest());
+        for (u, x) in &kept.open().shown {
+            let line = x.asked().cloned().or_else(|| Some(self.message(t, u, "GAME_UPDATE", &x.seen()?)));
+            line.into_iter().for_each(|l| self.broadcast(from + 1..=to, l));
+        }
+        // They can answer once they have the question.
+        t.told.store(to, Ordering::SeqCst);
     }
 
-    /// Shows a user their game. `brief` leaves out all but whether it is over, for a router that wants to
-    /// know if it is still there.
+    /// Shows a user their game.
     fn snapshot(&self, peer: u64, r: &Value, reply: Reply) {
-        let (u, t) = match self.user(r).and_then(|u| Ok((u, self.game(r)?))).and_then(|x| x.1.is_for(&x.0).map(|()| x)) {
+        match self.user(r).and_then(|u| Ok((u, self.game(r)?))).and_then(|x| x.1.is_for(&x.0).map(|()| x)) {
+            Ok((u, t)) => self.look(peer, &t, u, false, reply),
+            Err(e) => reply(Err(e)),
+        }
+    }
+    /// Tells a router what has become of a game.
+    fn fate(&self, peer: u64, r: &Value, reply: Reply) {
+        let (u, id) = match self.user(r).and_then(|u| Ok((u, text(r, "gameId")?))) {
             Ok(x) => x,
             Err(e) => return reply(Err(e)),
         };
-        let (mut waiting, brief) = (lock(&t.waiting), r["brief"] == true);
-        if t.away() {
-            waiting.push(Waiting { since: Instant::now(), user: u, brief, reply });
-            return self.wanted(&t);
-        }
-        drop(waiting);
-        reply(self.shown(&t, &u, brief));
-        // A client that only wanted to know whether the game is still there has not read that.
-        if peer > t.told.load(Ordering::SeqCst) {
-            self.show_again(&t);
+        let t = lock(&self.games).get(id).cloned();
+        match t {
+            Some(t) if t.keys.is_some() || t.is_for(&u).is_err() => reply(Ok(of_fate(fate::CLOSED))),
+            Some(t) => self.look(peer, &t, u, true, reply),
+            // Only the engine it was on knows that.
+            None if self.elsewhere(id).is_some() => reply(Err(self.none("game", id))),
+            None => reply(Ok(of_fate(&self.fate_of(id)))),
         }
     }
-    /// What this user was last shown.
-    fn shown(&self, t: &Table, u: &str, brief: bool) -> Result<String, String> {
-        let over = t.over.load(Ordering::Relaxed);
-        if brief {
-            return Ok(format!("{{\"over\":{over}}}"));
+    fn look(&self, peer: u64, t: &Arc<Table>, user: String, router: bool, reply: Reply) {
+        let mut waiting = lock(&t.waiting);
+        if t.away() {
+            waiting.push(Waiting { since: Instant::now(), user, router, reply });
+            return self.wanted(t);
         }
-        // Reading it opens it, so it is to be closed again.
-        lock(&t.inbox).asleep = false;
+        drop(waiting);
+        self.tell(t, &user, router, reply);
+        // A router is shown the game this way too, for its client.
+        if peer > t.told.load(Ordering::SeqCst) {
+            self.show_again(t);
+        }
+    }
+    /// Answers with what this user was last shown, and a router with what has become of the game.
+    fn tell(&self, t: &Table, user: &str, router: bool, reply: Reply) {
+        if !router {
+            // Reading it opens it, so it is to be closed again.
+            lock(&t.inbox).asleep = false;
+        }
+        // Held until it is sent, as in `callback`.
         let mut kept = t.kept();
-        let kept = kept.open();
-        let mine = kept.shown.get(u).cloned().unwrap_or_default();
-        let log = kept.log.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(",");
-        Ok(format!("{{\"over\":{over},\"view\":{},\"prompt\":{},\"log\":[{log}]}}", mine.seen().as_deref().unwrap_or("null"), mine.asked().map_or("null", |p| p)))
+        let over = t.over.load(Ordering::Relaxed);
+        reply(Ok(if router { of_fate(if over { fate::OVER } else { fate::ON }) } else { shown(kept.open(), user, over) }));
+    }
+}
+
+/// What a user was last shown. A router looks for `over` at the start of this.
+fn shown(kept: &Kept, user: &str, over: bool) -> String {
+    let mine = kept.shown.get(user).cloned().unwrap_or_default();
+    let log = kept.log.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(",");
+    format!("{{\"over\":{over},\"view\":{},\"prompt\":{},\"log\":[{log}]}}", mine.seen().as_deref().unwrap_or("null"), mine.asked().map_or("null", |p| p))
+}
+fn of_fate(what: &str) -> String {
+    format!("{{\"fate\":\"{what}\"}}")
+}
+/// The reply to the request with this id.
+fn replied(id: &Value, r: Result<String, String>) -> String {
+    match r {
+        Ok(v) => format!("{{\"id\":{id},\"result\":{v},\"ok\":true}}"),
+        Err(e) => format!("{{\"id\":{id},\"ok\":false,\"error\":{}}}", quoted(&e)),
     }
 }
 
@@ -1541,6 +1666,8 @@ struct Diaries {
     held: std::fs::File,
     /// How long there was no server.
     down: Duration,
+    /// What became of the last games could not be written down.
+    owed: AtomicBool,
 }
 impl Diaries {
     fn hold(dir: &std::path::Path) -> Result<Diaries, String> {
@@ -1558,11 +1685,31 @@ impl Diaries {
         if let Some(last) = last {
             held.set_modified(last).map_err(e)?;
         }
-        Ok(Diaries { dir: dir.into(), held, down: last.and_then(|t| t.elapsed().ok()).unwrap_or_default() })
+        Ok(Diaries { dir: dir.into(), held, down: last.and_then(|t| t.elapsed().ok()).unwrap_or_default(), owed: Default::default() })
     }
     /// The server runs.
     fn beat(&self) {
         let _ = self.held.set_modified(std::time::SystemTime::now());
+    }
+    /// Writes down what became of the games that are gone, each on a line.
+    fn note(&self, fates: &VecDeque<(String, String)>) {
+        let (path, new) = (self.dir.join("fates"), self.dir.join("fates.new"));
+        let all: String = fates.iter().map(|(game, fate)| format!("{game} {fate}\n")).collect();
+        // What was there stays if this cannot be written to its end.
+        let r = std::fs::write(&new, all).and_then(|_| std::fs::rename(&new, &path));
+        self.owed.store(r.is_err(), Ordering::Relaxed);
+        if let Err(e) = r {
+            eprintln!("[engine] {}: {e}", path.display());
+        }
+    }
+    fn catch_up(&self, fates: &VecDeque<(String, String)>) {
+        if self.owed.load(Ordering::Relaxed) {
+            self.note(fates);
+        }
+    }
+    fn fates(&self) -> VecDeque<(String, String)> {
+        let all = std::fs::read_to_string(self.dir.join("fates")).unwrap_or_default();
+        all.lines().filter_map(|l| l.split_once(' ')).map(|(g, f)| (g.into(), f.into())).collect()
     }
 }
 
@@ -1672,6 +1819,24 @@ mod tests {
         (s, t, game)
     }
 
+    /// Another connection, and what it is sent.
+    fn overheard(s: &Server) -> Arc<Mutex<Vec<Value>>> {
+        let said: Arc<Mutex<Vec<Value>>> = Default::default();
+        let out = said.clone();
+        lock(&s.peers).push((s.peer(), Arc::new(move |b: Arc<[u8]>| lock(&out).push(serde_json::from_slice(&b).unwrap()))));
+        said
+    }
+    /// What a user is shown of a game.
+    fn seen(t: &Table, user: &str) -> Value {
+        serde_json::from_str(&shown(t.kept().open(), user, false)).unwrap()
+    }
+    /// What a router is told of a game.
+    fn fate_for(s: &Server, user: &str, game: &str) -> String {
+        let (said, done) = channel();
+        s.fate(0, &json!({"user": user, "gameId": game}), Box::new(move |r| said.send(r).unwrap()));
+        let said: Value = serde_json::from_str(&done.recv().unwrap().unwrap()).unwrap();
+        said["fate"].as_str().unwrap().into()
+    }
     /// Waits until what is in line at a table is done.
     fn settled(s: &Arc<Server>, t: &Arc<Table>) {
         let (go, on) = channel();
@@ -1685,24 +1850,21 @@ mod tests {
         for (method, stays) in [("GAME_ASK", false), ("GAME_OVER", true)] {
             s.callback(&t, "ann", method, "{}");
             s.send(0, &json!({"user": "ann", "gameId": game, "kind": "boolean", "value": true})).unwrap();
-            let shown: Value = serde_json::from_str(&s.shown(&t, "ann", false).unwrap()).unwrap();
-            assert_eq!(shown["prompt"]["method"] == method, stays);
+            assert_eq!(seen(&t, "ann")["prompt"]["method"] == method, stays);
         }
     }
 
     #[test]
     fn a_question_without_a_view_leaves_the_last_one() {
         let (s, t, game) = seated();
-        let said: Arc<Mutex<Vec<Value>>> = Default::default();
-        let out = said.clone();
-        lock(&s.peers).push((1, Arc::new(move |b: Arc<[u8]>| lock(&out).push(serde_json::from_slice(&b).unwrap()))));
-        let seen = || serde_json::from_str::<Value>(&s.shown(&t, "ann", false).unwrap()).unwrap();
+        let (said, seen) = (overheard(&s), || seen(&t, "ann"));
         // There has been none yet.
         s.callback(&t, "ann", "GAME_ASK", r#"{"gameView":null,"message":"a"}"#);
         assert!(seen()["view"].is_null() && seen()["prompt"]["data"]["message"] == "a");
         let answered = || {
             s.send(0, &json!({"user": "ann", "gameId": game, "kind": "boolean", "value": true})).unwrap();
             lock(&said).clear();
+            t.told.store(0, Ordering::SeqCst);
             s.show_again(&t);
             lock(&said).iter().map(|e| (e["method"].as_str().unwrap().to_string(), e["data"]["turn"].as_i64())).collect::<Vec<_>>()
         };
@@ -1721,13 +1883,12 @@ mod tests {
     #[test]
     fn whoever_stops_watching_is_not_shown_the_game_again() {
         let (s, t, game) = seated();
-        let said: Arc<Mutex<Vec<Value>>> = Default::default();
-        let out = said.clone();
-        lock(&s.peers).push((1, Arc::new(move |b: Arc<[u8]>| lock(&out).push(serde_json::from_slice(&b).unwrap()))));
+        let said = overheard(&s);
         ["ann", "bob", "eve", "max"].iter().for_each(|u| s.callback(&t, u, "GAME_UPDATE", "{}"));
         let again = || {
             settled(&s, &t);
             lock(&said).clear();
+            t.told.store(0, Ordering::SeqCst);
             s.show_again(&t);
             let mut to: Vec<String> = lock(&said).iter().map(|e| e["user"].as_str().unwrap().into()).collect();
             to.sort();
@@ -1782,38 +1943,200 @@ mod tests {
     #[test]
     fn a_router_hears_whether_a_game_is_over_or_gone() {
         let (s, t, game) = seated();
-        let said: Arc<Mutex<Vec<Value>>> = Default::default();
-        let out = said.clone();
-        lock(&s.peers).push((1, Arc::new(move |b: Arc<[u8]>| lock(&out).push(serde_json::from_slice(&b).unwrap()))));
+        let said = overheard(&s);
         s.callback(&t, "ann", "GAME_UPDATE", "{\"turn\":3}");
-        let show = |more: Value| {
-            let (mut r, (said, done)) = (json!({"user": "ann", "gameId": game}), channel());
-            r["brief"] = more;
-            s.snapshot(0, &r, Box::new(move |r| said.send(r).unwrap()));
-            done.recv().unwrap().map(|r| serde_json::from_str::<Value>(&r).unwrap())
-        };
         for over in [false, true] {
             if over {
                 s.callback(&t, "ann", "GAME_OVER", "{\"gameView\":{\"turn\":3}}");
             }
-            assert_eq!(show(json!(true)), Ok(json!({"over": over})));
-            let whole = show(Value::Null).unwrap();
-            assert!(whole["over"] == over && whole["view"]["turn"] == 3);
+            let (say, done) = channel();
+            s.snapshot(0, &json!({"user": "ann", "gameId": game}), Box::new(move |r| say.send(replied(&json!(1), r)).unwrap()));
+            let whole = done.recv().unwrap();
+            assert!(crate::router::is_over(whole.as_bytes()) == over && whole.contains("\"view\":{\"turn\":3}"), "{whole}");
             assert_eq!(s.dispatch("watch", &json!({"user": "eve", "gameId": game})).unwrap(), json!({"done": true, "over": over}));
+            assert_eq!(fate_for(&s, "ann", &game), if over { fate::OVER } else { fate::ON });
         }
         lock(&said).clear();
         s.close(&t);
         s.drop_table(&t);
         assert_eq!(*lock(&said), [serde_json::from_str::<Value>(&removed(&game)).unwrap()]);
-        assert!(show(json!(true)).unwrap_err().starts_with("no game"));
+        // It had ended before that, which one of its players may have missed.
+        assert_eq!(fate_for(&s, "ann", &game), fate::DROPPED);
+        // This engine cannot speak for another one, nor to somebody it does not know.
+        for (user, id) in [("ann", ids::new("west")), ("zoe", game)] {
+            s.fate(0, &json!({"user": user, "gameId": id}), Box::new(|r| assert!(r.is_err())));
+        }
+    }
+
+    #[test]
+    fn whoever_waits_for_a_game_hears_nothing_older_than_the_question() {
+        let (s, t, game) = seated();
+        // What is said, and whether a question could come up at the same moment.
+        let said: Arc<Mutex<Vec<(String, bool)>>> = Default::default();
+        // Ann waits for her game, and a router asks what has become of it. Both have waited long enough.
+        let ask = || {
+            let say = || -> Reply { let (out, t) = (said.clone(), t.clone()); Box::new(move |r| lock(&out).push((r.unwrap_or_else(|e| e), t.kept.try_lock().is_ok()))) };
+            s.snapshot(0, &json!({"user": "ann", "gameId": game}), say());
+            s.fate(0, &json!({"user": "ann", "gameId": game}), say());
+            lock(&t.waiting).iter_mut().for_each(|w| w.since = Instant::now().checked_sub(PATIENCE).unwrap());
+        };
+        let heard = || std::mem::take(&mut *lock(&said));
+        let on = of_fate(fate::ON);
+        t.away.store(true, Ordering::SeqCst);
+        ask();
+        s.put_off(&t);
+        assert_eq!(heard(), [(NOTHING.into(), false), (on.clone(), false)]);
+        // Once the game is open it is too late for that, and they hear all there is.
+        ask();
+        t.away.store(false, Ordering::SeqCst);
+        s.put_off(&t);
+        assert!(heard().is_empty());
+        s.arrived(&t);
+        let all = shown(t.kept().open(), "ann", false);
+        assert_eq!(heard(), [(all, false), (on, false)]);
+        // And if there is none any more, what became of it.
+        t.away.store(true, Ordering::SeqCst);
+        ask();
+        s.close(&t);
+        assert_eq!(heard().into_iter().map(|x| x.0).collect::<Vec<_>>(), [GONE, &of_fate(fate::REMOVED)]);
+    }
+
+    #[test]
+    fn what_became_of_a_game_is_known_to_the_next_server_too() {
+        let dir = std::env::temp_dir().join(format!("fates-{}", std::process::id()));
+        let config = Config { threads: 1, diary: Some(dir.clone()), idle: Duration::from_secs(3600), ..Default::default() };
+        // The last one may take a moment to let go of the diaries.
+        let start = || {
+            let s = (0..1000).find_map(|_| Server::new(Program::new(&[]), config.clone()).inspect_err(|_| std::thread::sleep(Duration::from_millis(5))).ok()).unwrap();
+            // A router tells it first who asks.
+            lock(&s.users).extend(["ann", "eve"].map(String::from));
+            s
+        };
+        let place = |watchable| Place { table: ids::new(""), game: ids::new(""), chat: String::new(), owner: "ann".into(), watchable, keys: None };
+        let fates = |s: &Server, of: &[&String]| of.iter().map(|g| fate_for(s, "ann", g)).collect::<Vec<_>>();
+        let s = start();
+        let sit = |watchable| {
+            let place = place(watchable);
+            let game = place.game.clone();
+            let mut t = Table::new(place, Rules::commander(2), 1, 0, String::new());
+            t.seats = Mutex::new(vec![("ann".into(), Deck::default(), None)]);
+            (t.game, t.started) = (Mutex::new(Some(game.clone())), AtomicBool::new(true));
+            let t = Arc::new(t);
+            lock(&s.tables).insert(t.id.clone(), t.clone());
+            lock(&s.games).insert(game.clone(), t.clone());
+            (t, game)
+        };
+        // One is not for everyone, the owner of the next takes it away, and the only player of the last leaves.
+        let ((_, on), (t, removed), (its, left)) = (sit(false), sit(true), sit(true));
+        assert_eq!(["ann", "eve"].map(|u| fate_for(&s, u, &on)), [fate::ON, fate::CLOSED]);
+        s.close(&t);
+        s.leave("ann".into(), its.clone(), false, Box::new(|r| assert!(r.is_ok())));
+        settled(&s, &its);
+        assert_eq!(fates(&s, &[&removed, &left]), [fate::REMOVED, fate::DROPPED]);
+        // Nobody sits at the games in these diaries, so they cannot be made again. The second one has not been
+        // played for days.
+        let [lost, old] = [0, 48].map(|hours| {
+            let place = place(true);
+            let path = dir.join("engine").join(format!("{}.jsonl", place.game));
+            Diary::begin(path.clone(), &place, &Start { rules: Rules::commander(2), seats: vec![], seed: 1, secret: 1, room: 5, think: 0, at: 7 });
+            diary::touched(&path, std::time::SystemTime::now() - Duration::from_secs(hours * 3600));
+            place.game
+        });
+        // One more goes while nothing can be written, which is made up for.
+        let (more, new) = (ids::new(""), dir.join("engine/fates.new"));
+        std::fs::create_dir(&new).unwrap();
+        s.became(&more, fate::REMOVED);
+        std::fs::remove_dir(&new).unwrap();
+        s.diaries.as_ref().unwrap().catch_up(&lock(&s.fates));
+        drop(s);
+        // It went down while it was writing.
+        std::fs::write(&new, "").unwrap();
+        let s = start();
+        for _ in (0..1000).take_while(|_| !lock(&s.games).is_empty()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(fates(&s, &[&removed, &left, &more, &old, &lost, &on]), [fate::REMOVED, fate::DROPPED, fate::REMOVED, fate::DROPPED, fate::LOST, fate::LOST]);
+        // It does not remember them for ever.
+        (0..FATES).for_each(|i| s.became(&format!("g{i}"), fate::REMOVED));
+        assert_eq!(fates(&s, &[&removed, &"g0".to_string()]), [fate::LOST, fate::REMOVED]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_question_can_be_answered_once_it_is_shown_and_not_before() {
+        let (s, t, game) = seated();
+        let (say, peer) = (s.sender(&t), s.peer());
+        let answer = |peer: u64| s.send(peer, &json!({"user": "ann", "gameId": game, "kind": "boolean", "value": true}));
+        // Whoever answers the moment they have the question finds the game open, and only has to wait until
+        // the others are sent what they see.
+        let (it, heard) = (t.clone(), Arc::new(AtomicUsize::new(0)));
+        let count = heard.clone();
+        lock(&s.peers).push((peer, Arc::new(move |_| {
+            assert!(!it.away() && it.told.load(Ordering::SeqCst) >= peer && it.kept.try_lock().is_err());
+            count.fetch_add(1, Ordering::SeqCst);
+        })));
+        // They have seen the game before it was made again.
+        t.told.store(peer, Ordering::SeqCst);
+        t.away.store(true, Ordering::SeqCst);
+        // What it says while it is made again is for nobody.
+        say("ann", "GAME_UPDATE", "{}");
+        let (tell, told) = channel();
+        s.snapshot(peer, &json!({"user": "ann", "gameId": game}), Box::new(move |r| tell.send(r).unwrap()));
+        s.reveal(&t, || {
+            say("ann", "GAME_ASK", "{}");
+            say("bob", "GAME_UPDATE", "{}");
+            // Another one comes, and is sent all of it as well.
+            overheard(&s);
+            assert_eq!([peer, s.newest()].map(|p| answer(p).unwrap_err()), [COMING, COMING]);
+        });
+        assert_eq!(heard.load(Ordering::SeqCst), 2);
+        // Ann has waited for it, and is answered as well.
+        assert!(told.try_recv().unwrap().unwrap().contains("GAME_ASK"));
+        assert!(answer(peer).is_ok() && answer(s.newest()).is_ok());
+        // The next one has missed it.
+        overheard(&s);
+        assert_eq!(answer(s.newest()).unwrap_err(), UNSEEN);
+        assert!(answer(s.newest()).is_ok());
+    }
+
+    #[test]
+    fn a_game_is_shown_again_to_those_who_are_new_and_before_what_comes_next() {
+        let (s, t, _) = seated();
+        let first = overheard(&s);
+        s.callback(&t, "ann", "GAME_ASK", r#"{"gameView":{"turn":1}}"#);
+        s.callback(&t, "bob", "GAME_ASK", r#"{"gameView":{"turn":1}}"#);
+        // Bob has answered, so it is only the table that he is shown.
+        t.kept().open().shown.get_mut("bob").unwrap().answered = true;
+        t.told.store(1, Ordering::SeqCst);
+        lock(&first).clear();
+        // Nothing can come up while anything is sent, or it might be sent first.
+        let said: Arc<Mutex<Vec<String>>> = Default::default();
+        let (out, at) = (said.clone(), t.clone());
+        let held = move || assert!(at.kept.try_lock().is_err());
+        let sending = held.clone();
+        lock(&s.peers).push((s.peer(), Arc::new(move |b: Arc<[u8]>| {
+            sending();
+            let e: Value = serde_json::from_slice(&b).unwrap();
+            lock(&out).push(format!("{} {}", e["user"].as_str().unwrap(), e["method"].as_str().unwrap()));
+        })));
+        s.show_again(&t);
+        lock(&said).sort();
+        assert_eq!(*lock(&said), ["ann GAME_ASK", "bob GAME_UPDATE"]);
+        // The first has seen it all, and nobody has to see it twice.
+        s.show_again(&t);
+        assert_eq!((lock(&first).len(), lock(&said).len()), (0, 2));
+        s.callback(&t, "bob", "GAME_ASK", r#"{"gameView":{"turn":2}}"#);
+        assert_eq!((lock(&first).len(), lock(&said).len()), (1, 3));
+        s.tell(&t, "bob", false, Box::new(move |r| {
+            held();
+            assert!(r.unwrap().contains(r#""view":{"turn":2}"#));
+        }));
     }
 
     #[test]
     fn a_game_is_not_lost_if_its_table_was_removed_before_it_came_back() {
         let s = Server::new(Program::new(&[]), Config { threads: 1, ..Default::default() }).unwrap();
-        let said: Arc<Mutex<Vec<Value>>> = Default::default();
-        let out = said.clone();
-        lock(&s.peers).push((1, Arc::new(move |b: Arc<[u8]>| lock(&out).push(serde_json::from_slice(&b).unwrap()))));
+        let said = overheard(&s);
         let dir = std::env::temp_dir().join(format!("diaries-lost-{}", std::process::id()));
         for (removed, keys) in [(false, false), (true, false), (false, true), (true, true)] {
             let keys = keys.then(|| Keys { open: false, seats: vec!["ann's".into()], watch: "watch".into(), token: String::new() });
@@ -1837,7 +2160,7 @@ mod tests {
             // players have heard it, if they are to.
             let told: Arc<Mutex<Vec<(String, usize)>>> = Default::default();
             let (out, heard_by_then) = (told.clone(), said.clone());
-            lock(&t.waiting).push(Waiting { since: Instant::now(), user: "ann".into(), brief: false, reply: Box::new(move |r| {
+            lock(&t.waiting).push(Waiting { since: Instant::now(), user: "ann".into(), router: false, reply: Box::new(move |r| {
                 let n = lock(&heard_by_then).len();
                 lock(&out).push((r.unwrap_err(), n));
             }) });
