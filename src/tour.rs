@@ -240,9 +240,23 @@ pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
         for who in names.iter().filter(|n| **n != names[stays]) {
             t.send(who, "action", json!("CONCEDE"), Value::Null)?;
         }
+        // The game may not have got to the last of these yet.
+        fan.as_mut().ok_or("no connection")?.ask(json!({"op": "watch", "user": "fan", "gameId": t.game}))?;
         let e = t.wire.event("the end of the game", 20, |e| of(e, "method") == "GAME_OVER")?;
         let end = of(&e["data"], "message").to_string();
         if end.contains(&names[stays]) { Ok(end) } else { Err(end) }
+    })());
+    report("whoever comes to watch as it ends, or after that, is shown how it did, and no hand", (|| {
+        let fan = fan.as_mut().ok_or("no connection")?;
+        fan.ask(json!({"op": "login", "user": "late"}))?;
+        fan.ask(json!({"op": "watch", "user": "late", "gameId": t.game}))?;
+        for user in ["fan", "late"] {
+            let e = fan.event("the end of the game, for a watcher", 10, |e| of(e, "user") == user && of(e, "method") == "GAME_OVER")?;
+            if of(&e["data"], "message").is_empty() || !e["data"]["gameView"].is_object() || hands(&e["data"]["gameView"]) > 0 {
+                return Err(format!("{user} is told {}", e["data"]));
+            }
+        }
+        Ok(String::new())
     })());
     failed
 }

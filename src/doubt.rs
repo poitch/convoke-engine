@@ -1,6 +1,6 @@
 //! Checks the new protocol against the old one: that a state shows what XMage's own view of the same
 //! moment does. Only for `replay --doubt`.
-use crate::proto::{ask::Kind, choice::Act, Ask, Card, Counters, Object, State, Zone};
+use crate::proto::{ask::Kind, choice::Act, Ask, Card, Choice, Counters, Object, State, Zone};
 use crate::see::plain;
 use crate::state::card;
 use serde_json::Value;
@@ -67,7 +67,9 @@ impl Doubts<'_> {
             }
             there.push(n);
         }
-        for c in ask.choices.iter().filter(|c| c.act != Act::ACT_SPECIAL && !there.contains(&c.object)) {
+        // Of these the old view says nothing.
+        let unsaid = |c: &Choice| c.act == Act::ACT_SPECIAL || c.act == Act::ACT_TAKE_BACK;
+        for c in ask.choices.iter().filter(|c| !unsaid(c) && !there.contains(&c.object)) {
             self.out.push(format!("plays: {} {:?} {} is not in the old view", name(self.now, c.object), c.act.as_known(), c.text));
         }
     }

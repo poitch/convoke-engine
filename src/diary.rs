@@ -315,8 +315,8 @@ impl Diary {
         }
         self.add(line);
     }
-    /// This move took too long and was given up. How long that is depends on the machine and on what
-    /// else it was doing, so it cannot be found out again.
+    /// This move took too long, or too much memory, and was given up. How much that is depends on the
+    /// machine and on what else was there, so it cannot be found out again.
     pub fn late(&mut self, i: usize) {
         self.add(json!({"late": i}));
     }
@@ -361,7 +361,7 @@ pub struct Made {
     pub mark: Option<Mark>,
     /// The loop it was a part of.
     pub lap: Option<Lap>,
-    /// It took too long, and the game went on as if it had not been made.
+    /// It was given up, and the game went on as if it had not been made.
     pub late: bool,
 }
 impl Made {

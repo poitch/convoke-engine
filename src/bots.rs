@@ -205,9 +205,9 @@ pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> std:
         let n = tell(&mut socket, create)?;
         waiting.insert(n, ("createTable", t));
     }
-    let mut over: HashSet<String> = HashSet::new();
+    let (mut over, mut failed): (HashSet<String>, HashSet<usize>) = Default::default();
     let mut line = String::new();
-    while Instant::now() < until && out.finished + out.errors.get("table").copied().unwrap_or(0) as usize != tables.len() {
+    while Instant::now() < until && out.finished + failed.len() != tables.len() {
         match from.read_line(&mut line) {
             Ok(0) => break,
             Ok(_) if line.ends_with('\n') => {}
@@ -243,7 +243,8 @@ pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> std:
             let what = waiting.remove(&n);
             if let Some(e) = why {
                 *out.errors.entry(e.chars().take(300).collect()).or_default() += 1;
-                if what.is_some() {
+                // Each of its seats may be refused.
+                if what.is_some_and(|w| failed.insert(w.1)) {
                     *out.errors.entry("table".into()).or_default() += 1;
                 }
                 continue;
@@ -407,4 +408,36 @@ pub fn bench(live: impl FnOnce(crate::live::Send) -> crate::live::Live, users: u
     }
     out.print = print.finish();
     (out, live)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_that_every_seat_is_refused_at_does_not_end_the_others() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap().to_string();
+        // An engine that takes nobody at the first table, and ends the game at the second at once.
+        let engine = std::thread::spawn(move || {
+            let mut out = l.accept().unwrap().0;
+            let mut tables = 0;
+            for r in BufReader::new(out.try_clone().unwrap()).lines() {
+                let r: Value = serde_json::from_str(&r.unwrap()).unwrap();
+                let mut say = |v: Value| out.write_all(format!("{v}\n").as_bytes());
+                let refused = r["op"] == "joinTable" && r["tableId"] == "1";
+                tables += (r["op"] == "createTable") as usize;
+                // It hangs up on nobody, but they may be gone.
+                let _ = say(if refused { json!({"id": r["id"], "ok": false, "error": "no such card"}) } else { json!({"id": r["id"], "result": {"tableId": tables.to_string()}, "ok": true}) });
+                if r["op"] == "startMatch" {
+                    let _ = say(json!({"user": r["user"], "method": "START_GAME", "data": {"gameId": "g", "playerId": "p"}}));
+                    let _ = say(json!({"user": r["user"], "method": "GAME_OVER", "data": {"message": "won"}}));
+                }
+            }
+        });
+        let seat = Seat { name: "one".into(), deck: Default::default(), skill: None };
+        let r = play(&at, &[vec![seat.clone(), seat.clone()], vec![seat.clone(), seat]], 1, Instant::now() + Duration::from_secs(10)).unwrap();
+        assert_eq!((r.finished, r.errors.get("table"), r.errors.get("no such card")), (1, Some(&1), Some(&2)));
+        engine.join().unwrap();
+    }
 }

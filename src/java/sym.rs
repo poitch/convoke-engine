@@ -191,7 +191,7 @@ syms! {
     getMainCard = "getMainCard", getState = "getState", getCardState = "getCardState", selectedModes = "selectedModes",
     selectedDuplicateToOriginalModeRefs = "selectedDuplicateToOriginalModeRefs",
     gameStatesRollBack = "gameStatesRollBack",
-    gameStates = "gameStates",
+    bookmarkStates = "bookmarkStates",
     states = "states",
 }
 

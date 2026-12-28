@@ -102,6 +102,7 @@ pub fn requests(mut from: impl BufRead) -> impl Iterator<Item = Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::ErrorKind;
     use std::time::Instant;
 
     fn pair() -> (TcpStream, TcpStream) {
@@ -151,7 +152,9 @@ mod tests {
         server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         (0..80).for_each(|_| out(much.clone()));
         let start = Instant::now();
-        assert_eq!((&server).read(&mut heard).unwrap(), 0);
+        // Some systems say it that way, now and then.
+        let end = (&server).read(&mut heard).or_else(|e| if e.kind() == ErrorKind::ConnectionReset { Ok(0) } else { Err(e) });
+        assert_eq!(end.unwrap(), 0);
         while Arc::strong_count(&much) > 1 && start.elapsed() < Duration::from_secs(4) {
             std::thread::sleep(Duration::from_millis(5));
         }

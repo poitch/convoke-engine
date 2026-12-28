@@ -18,7 +18,7 @@ pub enum Exc {
     Ask,
     /// The machine itself cannot continue.
     Fatal(String),
-    /// It took longer than `deadline`. Another time it might not.
+    /// It took longer than `deadline`, or there was no `room` for it. Another time that might not be so.
     Late(String),
     /// Nobody is left in the game who could answer anything.
     Deserted,
@@ -77,12 +77,15 @@ pub struct Vm {
     /// Values the host holds on to between calls.
     pub roots: Vec<V>,
     pub ops: u64,
-    /// Stops a runaway script. Counts operations since the last answer.
     /// Methods to print the calls and results of, for finding mistakes: WATCH=canPlay,pay.
     watch: Vec<Sym>,
+    /// Stops a runaway script. Counts operations since the last answer.
     pub budget: u64,
     /// The most objects one game may hold. A game is some 100,000.
     pub room: usize,
+    /// What is being done came to an end before. What it leaves behind on the way depends on what was there
+    /// already, so it may take four times the room. Not all there is: it could go another way this time.
+    pub sure: bool,
     /// When to stop, whatever has been done.
     pub deadline: Option<std::time::Instant>,
     /// Set every millisecond while profiling, so that the next call is counted.
@@ -169,7 +172,7 @@ impl Vm {
     pub fn new(prog: Arc<Program>) -> Vm {
         Vm {
             prog, heap: Heap::default(), stack: vec![], frames: vec![], nest: 0, safe: 0, trying: false, inside: false, clean: None, answers: vec![], used: 0, was_clean: true,
-            events: vec![], delivered: 0, tap: None, asker: None, hurry: false, secret: 0, looking: false, looks: 0, moment: None, roots: vec![], ops: 0, watch: vec![], budget: u64::MAX, room: 6_000_000, deadline: None, tick: Default::default(), profile: Default::default(), think: 0, hour: 0, thought: None, profiling: false, found: Default::default(), checking: std::env::var_os("CHECK").is_some(), stress: std::env::var("STRESS").ok().and_then(|n| n.parse().ok()).unwrap_or(0), #[cfg(feature = "count")] counts: Default::default(), look_up: 0,
+            events: vec![], delivered: 0, tap: None, asker: None, hurry: false, secret: 0, looking: false, looks: 0, moment: None, roots: vec![], ops: 0, watch: vec![], budget: u64::MAX, room: 6_000_000, sure: false, deadline: None, tick: Default::default(), profile: Default::default(), think: 0, hour: 0, thought: None, profiling: false, found: Default::default(), checking: std::env::var_os("CHECK").is_some(), stress: std::env::var("STRESS").ok().and_then(|n| n.parse().ok()).unwrap_or(0), #[cfg(feature = "count")] counts: Default::default(), look_up: 0,
         }
     }
 
@@ -197,10 +200,10 @@ impl Vm {
         self.take(a);
         self.go()
     }
-    /// As if this answer had come and led to nothing in the time there was.
+    /// As if this answer had come and what it led to had been given up.
     pub fn late(&mut self, a: Answer) -> Out {
         self.take(a);
-        Out::Fail(Exc::Late("out of time".into()))
+        Out::Fail(Exc::Late("it was given up before".into()))
     }
     fn take(&mut self, a: Answer) {
         self.events.clear();
@@ -278,7 +281,7 @@ impl Vm {
         if let Some(Base::Map(m, _)) = base(held(game, s::gameStatesRollBack)) {
             out.extend(m.values().map(|x| x.1.clone()));
         }
-        if let Some(Base::List(l)) = base(held(game, s::gameStates).and_then(|g| held(&g, s::states))) {
+        if let Some(Base::List(l)) = base(held(game, s::bookmarkStates).and_then(|g| held(&g, s::states))) {
             // The newest are the ones that get used, when somebody cannot pay after all.
             out.extend(l.iter().take(l.len().saturating_sub(2)).cloned());
         }
@@ -758,6 +761,8 @@ impl Vm {
         }
         match r {
             Err(Exc::Throw(_)) if late => (Ok(V::Null), true),
+            // The whole move ends here, and nothing may go on as if they had just thought enough.
+            Err(e) if !matches!(e, Exc::Throw(_)) => (Err(e), false),
             r => (r, late),
         }
     }
@@ -1331,9 +1336,10 @@ impl Vm {
             }
         }
         if self.ops & 0xFFFF < 1024 {
-            if self.heap.len() > self.room || self.heap.logged() > self.room * 4 {
+            let room = self.room * if self.sure { 4 } else { 1 };
+            if self.heap.len() > room || self.heap.logged() > room * 4 {
                 let (now, kept, undo) = (self.heap.len(), self.heap.live_after_gc, self.heap.logged());
-                return Err(self.fatal(&format!("out of memory: {now} objects, {kept} of them after the last clean-up, and {undo} changes to undo")));
+                return Err(Exc::Late(format!("out of memory: {now} objects, {kept} of them after the last clean-up, and {undo} changes to undo\n{}", self.trace(14))));
             }
             if self.deadline.is_some_and(|d| std::time::Instant::now() > d) {
                 return Err(Exc::Late(format!("out of time\n{}", self.trace(14))));
@@ -2407,6 +2413,48 @@ mod tests {
             assert_eq!((matches!(out, Out::Done(V::Int(7))), &news(&mut vm)[..]), (late, &then.iter().map(|x| x.to_string()).collect::<Vec<_>>()[..]));
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_came_to_an_end_before_may_take_more_room() {
+        let dir = std::env::temp_dir().join(format!("java-Piles-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("t")).unwrap();
+        let java = "package t;
+            import java.util.*;
+            public class Piles {
+                int go() {
+                    List<Object> all = new ArrayList<>();
+                    for (int i = 0; i < 200000; i++) all.add(new Object());
+                    return all.size();
+                }
+                int onAndOn() {
+                    List<Object> all = new ArrayList<>();
+                    while (true) all.add(new Object());
+                }
+            }";
+        std::fs::write(dir.join("t/Piles.java"), java).unwrap();
+        let mut vm = Vm::new(Program::new(&[dir.clone()]));
+        let c = vm.prog.find_str("t.Piles").unwrap();
+        let it = vm.construct(c, &[]).unwrap_or_else(|e| panic!("{}", vm.describe(&e)));
+        vm.roots.push(it.clone());
+        for (what, room, sure, ends) in [("go", 100_000, false, false), ("go", 100_000, true, true), ("go", 500_000, false, true), ("onAndOn", 100_000, false, false), ("onAndOn", 100_000, true, false)] {
+            (vm.room, vm.sure) = (room, sure);
+            // So that a limit that is not kept fails the test, and does not fill the machine.
+            vm.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+            let out = vm.start(&it, intern(what), &[]);
+            assert!(match &out { Out::Done(V::Int(200_000)) => ends, Out::Fail(Exc::Late(e)) => !ends && e.starts_with("out of memory"), _ => false }, "{what} {room} {sure}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn running_out_is_not_taken_for_having_thought_enough() {
+        let mut vm = Vm::new(Program::new(&[]));
+        vm.think = 1000;
+        let thinks = |vm: &mut Vm, e: Exc| vm.thinking(|vm| { vm.ops += 2000; Err(e) });
+        assert!(matches!(thinks(&mut vm, Exc::Throw(V::Null)), (Ok(V::Null), true)));
+        assert!(matches!(thinks(&mut vm, Exc::Late("out of memory".into())), (Err(Exc::Late(_)), false)));
+        assert!(matches!(thinks(&mut vm, Exc::Fatal("broken".into())), (Err(Exc::Fatal(_)), false)));
     }
 
     #[test]

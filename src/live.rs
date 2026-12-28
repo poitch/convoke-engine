@@ -58,7 +58,7 @@ struct Room {
 pub trait Scribe: std::marker::Send + Sync {
     /// The move as a diary has it.
     fn before(&self, user: &str, m: &serde_json::Value, at: u64);
-    /// `late` if it took too long and was given up.
+    /// `late` if it took too long, or too much memory, and was given up.
     fn after(&self, mark: u32, over: bool, late: bool);
 }
 /// What is known of a move that is made again from a diary.
@@ -66,7 +66,7 @@ pub trait Scribe: std::marker::Send + Sync {
 pub enum Pace {
     /// It came to an end, however long that takes this time.
     InTime,
-    /// It took too long. How far it came by then is not known, so it is given up at once.
+    /// It took too long, or too much memory. How far it came by then is not known, so it is given up at once.
     Late,
 }
 
@@ -81,7 +81,7 @@ pub struct Live {
     failures: u32,
     longest: Duration,
     pace: Option<Pace>,
-    /// The last move took too long.
+    /// The last move was given up.
     late: bool,
     /// How it ended, once it is over.
     ended: Option<String>,
@@ -524,10 +524,11 @@ impl Live {
             drop(d);
             return self.show();
         }
-        match self.ended.clone() {
-            Some(how) => self.tell("GAME_OVER", |v| message(&v, Some(&how), "")),
-            None => self.ask_again(),
+        if self.is_over() {
+            let all = self.everyone();
+            return self.tell_end(&all);
         }
+        self.ask_again();
     }
     pub fn is_over(&self) -> bool {
         self.ended.is_some()
@@ -568,11 +569,20 @@ impl Live {
     /// Sends everyone the same kind of message, each with their own view in it. One that would be
     /// nothing but a view that could not be made is not sent.
     fn tell(&mut self, method: &str, data: impl Fn(String) -> String) {
+        let all = self.everyone();
+        self.tell_these(&all, method, data);
+    }
+    /// Says how the game has ended.
+    fn tell_end(&mut self, all: &[Viewer]) {
+        if let Some(how) = self.ended.clone() {
+            self.tell_these(all, "GAME_OVER", |v| message(&v, Some(&how), ""));
+        }
+    }
+    fn tell_these(&mut self, all: &[Viewer], method: &str, data: impl Fn(String) -> String) {
         if self.desk.is_some() || lock(&self.room).quiet {
             return;
         }
-        let all = self.everyone();
-        for (w, v) in all.iter().zip(self.views(&all, None)) {
+        for (w, v) in all.iter().zip(self.views(all, None)) {
             let data = data(v);
             if !data.is_empty() {
                 (self.send)(&w.user, method, &data);
@@ -613,15 +623,17 @@ impl Live {
 
     /// Someone with no seat looks on. They see what is on the table and no hand.
     pub fn watch(&mut self, user: &str) {
-        if self.is_over() || self.everyone().iter().any(|w| w.user == user) {
+        if self.everyone().iter().any(|w| w.user == user) {
             return;
         }
         let V::Id(id) = self.game.vm.uuid() else { unreachable!() };
         let w = Viewer { user: user.into(), id, player: None };
         lock(&self.room).viewers.push(w.clone());
-        let v = self.views(&[w], None).remove(0);
-        if !v.is_empty() {
-            (self.send)(user, "GAME_INIT", &v);
+        if self.is_over() {
+            // The last move may have been in line when they asked.
+            self.tell_end(&[w]);
+        } else {
+            self.tell_these(&[w], "GAME_INIT", |v| v);
         }
         self.say(user, " has started watching", "BLUE", "STATUS");
     }
@@ -758,10 +770,13 @@ impl Live {
     /// Says how the next move went the first time, if it is one from a diary.
     pub fn recalls(&mut self, pace: Option<Pace>) {
         self.pace = pace;
+        // Also for looking at the game in between, which says who is asked next.
+        self.game.vm.sure = pace.is_some();
     }
-    /// Whether the last move was given up because it took too long.
-    pub fn was_late(&self) -> bool {
-        self.late
+    /// Whether the last move was given up because it took too long, or too much memory. Says so once, as
+    /// what comes next may be no move that takes any.
+    pub fn was_late(&mut self) -> bool {
+        std::mem::take(&mut self.late)
     }
     /// Gives the game as long as a move may take, unless it is known how that went.
     fn timed(&mut self, f: impl FnOnce(&mut Game) -> Status) -> Status {
@@ -1331,7 +1346,8 @@ impl Live {
             });
             lock(&d).end(won.unwrap_or_default(), &crate::see::plain(how));
         }
-        self.tell("GAME_OVER", |v| message(&v, Some(how), ""));
+        let all = self.everyone();
+        self.tell_end(&all);
     }
 
     /// Puts a question to whoever has to answer it, and tells the others who is being waited for.

@@ -211,7 +211,7 @@ struct Stand {
     falls: u32,
 }
 
-/// Someone who asks for a game that is not back yet.
+/// Someone who asks for a game, and waits if it is not back yet.
 struct Waiting {
     since: Instant,
     user: String,
@@ -262,6 +262,8 @@ pub struct Table {
     kept: Mutex<Kept>,
     /// Who watches by the old protocol, also while there is no game to ask for that.
     watching: Mutex<HashSet<String>>,
+    /// Why a game was given up, which it cannot say itself any more.
+    why: Mutex<Option<String>>,
     gone: Mutex<HashSet<String>>,
     touched: Mutex<Instant>,
 }
@@ -294,6 +296,7 @@ impl Table {
             inbox: Default::default(),
             kept: Default::default(),
             watching: Default::default(),
+            why: Default::default(),
             gone: Default::default(),
             touched: Mutex::new(Instant::now()),
         }
@@ -313,7 +316,7 @@ impl Table {
         (s.made, s.mark, s.making) = (0, Some(l.mark()), false);
         self.over.store(l.is_over(), Ordering::Relaxed);
     }
-    /// Notes where the game is after one more move, and in its diary if that took too long.
+    /// Notes where the game is after one more move, and in its diary if that was given up.
     fn made(&self, mark: u32, over: bool, late: bool) {
         let mut diary = lock(&self.diary);
         let mut s = lock(&self.stand);
@@ -718,8 +721,10 @@ impl Server {
         // If it is open by now, this would come after the question, and they are about to be answered.
         let _kept = t.kept();
         if t.away() {
-            let late = waiting.iter().take_while(|w| w.since.elapsed() >= PATIENCE).count();
-            waiting.drain(..late).for_each(|w| (w.reply)(Ok(if w.router { of_fate(fate::ON) } else { NOTHING.into() })));
+            // Not in the order in which they have begun to wait: some did so at a router.
+            let (late, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *waiting).into_iter().partition(|w| w.since.elapsed() >= PATIENCE);
+            *waiting = rest;
+            late.into_iter().for_each(|w| (w.reply)(Ok(if w.router { of_fate(fate::ON) } else { NOTHING.into() })));
         }
     }
     /// Answers whoever waited for a game that is gone.
@@ -751,10 +756,13 @@ impl Server {
         if removed {
             return;
         }
+        let people: Vec<String> = lock(&t.seats).iter().filter(|x| x.2.is_none()).map(|x| x.0.clone()).collect();
+        // Whoever comes to watch does so before all of this, and is told now, or after it, and finds why.
+        let mut kept = t.kept();
+        *lock(&t.why) = Some(why.into());
         let mut all = lock(&t.watching).clone();
-        all.extend(lock(&t.seats).iter().filter(|x| x.2.is_none()).map(|x| x.0.clone()));
-        let data = json!({"message": why}).to_string();
-        all.iter().for_each(|u| self.callback(t, u, "GAME_OVER", &data));
+        all.extend(people);
+        all.iter().for_each(|u| self.put(&mut kept, t, u, "GAME_OVER", &ended(why)));
     }
     fn is_removed(&self, t: &Table) -> bool {
         !lock(&self.tables).contains_key(&t.id)
@@ -1157,8 +1165,40 @@ impl Server {
             },
             "snapshot" => self.snapshot(peer, &r, reply),
             "fate" => self.fate(peer, &r, reply),
+            "watch" | "stopWatching" => self.look_on(op == "watch", &r, reply),
             "send" => reply(self.send(peer, &r).map(|v| v.to_string())),
             _ => reply(self.dispatch(&op, &r).map(|v| v.to_string())),
+        }
+    }
+
+    /// Somebody without a seat comes to watch a game, or goes.
+    fn look_on(self: &Arc<Server>, comes: bool, r: &Value, reply: Reply) {
+        let no = |why: &str| Ok(json!({"done": false, "error": why}).to_string());
+        let (u, t) = match self.user(r).and_then(|u| Ok((u, self.game(r)?))) {
+            Ok(x) => x,
+            Err(e) => return reply(Err(e)),
+        };
+        if !t.watchable {
+            return reply(no(CLOSED));
+        }
+        let sits = lock(&t.seats).iter().any(|s| s.0 == u);
+        // Held until all is sent, so that nobody hears that the game is on after they heard how it ended,
+        // or hears that twice, see `stopped`.
+        let mut kept = t.kept();
+        if t.away() {
+            return reply(no(COMING));
+        }
+        // A player has a seat to leave, which is something else.
+        if !comes && sits {
+            return reply(Ok("{\"done\":true}".into()));
+        }
+        let (m, kind) = if comes { (Move::Watch, "watch") } else { (Move::Leave, "leave") };
+        self.make(&t, u.clone(), m, &json!({"kind": kind}));
+        // A router has to know who hears nothing more of the game.
+        reply(Ok(if comes { json!({"done": true, "over": t.over.load(Ordering::Relaxed)}) } else { json!({"done": true, "left": true}) }.to_string()));
+        let why = lock(&t.why).clone().filter(|_| comes);
+        if let Some(why) = why {
+            self.put(&mut kept, &t, &u, "GAME_OVER", &ended(&why));
         }
     }
 
@@ -1227,23 +1267,6 @@ impl Server {
                 Ok(json!({"gameTypes": games, "deckTypes": game::DECKS.iter().map(|d| d.0).collect::<Vec<_>>()}))
             }
             "createTable" => self.create(r),
-            "watch" | "stopWatching" => {
-                let (u, t) = (self.user(r)?, self.game(r)?);
-                if !t.watchable {
-                    return Ok(json!({"done": false, "error": CLOSED}));
-                }
-                if t.away() {
-                    return Ok(json!({"done": false, "error": COMING}));
-                }
-                // A player has a seat to leave, which is something else.
-                if op == "stopWatching" && lock(&t.seats).iter().any(|s| s.0 == u) {
-                    return done();
-                }
-                let (m, kind) = if op == "watch" { (Move::Watch, "watch") } else { (Move::Leave, "leave") };
-                self.make(&t, u, m, &json!({"kind": kind}));
-                // A router has to know who hears nothing more of the game.
-                Ok(if op == "watch" { json!({"done": true, "over": t.over.load(Ordering::Relaxed)}) } else { json!({"done": true, "left": true}) })
-            }
             "chat" => {
                 let (u, t, m) = (self.user(r)?, self.game(r)?, text(r, "message")?.to_string());
                 t.is_for(&u)?;
@@ -1595,8 +1618,11 @@ impl Server {
 
     /// Shows a user their game.
     fn snapshot(&self, peer: u64, r: &Value, reply: Reply) {
+        // It may have been with a router already, while this engine was away.
+        let waited = Duration::from_millis(r["waited"].as_u64().unwrap_or(0)).min(PATIENCE);
+        let since = Instant::now().checked_sub(waited).unwrap_or_else(Instant::now);
         match self.user(r).and_then(|u| Ok((u, self.game(r)?))).and_then(|x| x.1.is_for(&x.0).map(|()| x)) {
-            Ok((u, t)) => self.look(peer, &t, u, false, reply),
+            Ok((u, t)) => self.look(peer, &t, Waiting { since, user: u, router: false, reply }),
             Err(e) => reply(Err(e)),
         }
     }
@@ -1609,20 +1635,20 @@ impl Server {
         let t = lock(&self.games).get(id).cloned();
         match t {
             Some(t) if t.keys.is_some() || t.is_for(&u).is_err() => reply(Ok(of_fate(fate::CLOSED))),
-            Some(t) => self.look(peer, &t, u, true, reply),
+            Some(t) => self.look(peer, &t, Waiting { since: Instant::now(), user: u, router: true, reply }),
             // Only the engine it was on knows that.
             None if self.elsewhere(id).is_some() => reply(Err(self.none("game", id))),
             None => reply(Ok(of_fate(&self.fate_of(id)))),
         }
     }
-    fn look(&self, peer: u64, t: &Arc<Table>, user: String, router: bool, reply: Reply) {
+    fn look(&self, peer: u64, t: &Arc<Table>, w: Waiting) {
         let mut waiting = lock(&t.waiting);
         if t.away() {
-            waiting.push(Waiting { since: Instant::now(), user, router, reply });
+            waiting.push(w);
             return self.wanted(t);
         }
         drop(waiting);
-        self.tell(t, &user, router, reply);
+        self.tell(t, &w.user, w.router, w.reply);
         // A router is shown the game this way too, for its client.
         if peer > t.told.load(Ordering::SeqCst) {
             self.show_again(t);
@@ -1646,6 +1672,10 @@ fn shown(kept: &Kept, user: &str, over: bool) -> String {
     let mine = kept.shown.get(user).cloned().unwrap_or_default();
     let log = kept.log.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(",");
     format!("{{\"over\":{over},\"view\":{},\"prompt\":{},\"log\":[{log}]}}", mine.seen().as_deref().unwrap_or("null"), mine.asked().map_or("null", |p| p))
+}
+/// What is told of the end of a game that has nothing more to show.
+fn ended(why: &str) -> String {
+    json!({"message": why}).to_string()
 }
 fn of_fate(what: &str) -> String {
     format!("{{\"fate\":\"{what}\"}}")
@@ -1837,6 +1867,15 @@ mod tests {
         let said: Value = serde_json::from_str(&done.recv().unwrap().unwrap()).unwrap();
         said["fate"].as_str().unwrap().into()
     }
+    /// What somebody is told who comes to watch a game, or goes, and whether a move could be shown at
+    /// that moment.
+    fn looks_on(s: &Arc<Server>, op: &str, user: &str, t: &Arc<Table>) -> (Value, bool) {
+        let ((said, done), it) = (channel(), t.clone());
+        let reply = move |r: Result<String, String>| said.send((r.unwrap(), it.kept.try_lock().is_ok())).unwrap();
+        s.handle(0, json!({"op": op, "user": user, "gameId": *lock(&t.game)}), Box::new(reply));
+        let (r, open) = done.recv().unwrap();
+        (serde_json::from_str(&r).unwrap(), open)
+    }
     /// Waits until what is in line at a table is done.
     fn settled(s: &Arc<Server>, t: &Arc<Table>) {
         let (go, on) = channel();
@@ -1882,7 +1921,7 @@ mod tests {
 
     #[test]
     fn whoever_stops_watching_is_not_shown_the_game_again() {
-        let (s, t, game) = seated();
+        let (s, t, _) = seated();
         let said = overheard(&s);
         ["ann", "bob", "eve", "max"].iter().for_each(|u| s.callback(&t, u, "GAME_UPDATE", "{}"));
         let again = || {
@@ -1897,7 +1936,7 @@ mod tests {
         assert_eq!(again(), ["ann", "bob", "eve", "max"]);
         // Ann and Bob play, and are shown the game for as long as there is one, though Bob gives it up.
         for u in ["ann", "eve"] {
-            s.dispatch("stopWatching", &json!({"user": u, "gameId": game})).unwrap();
+            looks_on(&s, "stopWatching", u, &t);
         }
         s.leave("bob".into(), t.clone(), false, Box::new(|r| assert!(r.is_ok())));
         assert_eq!(again(), ["ann", "bob", "max"]);
@@ -1922,7 +1961,7 @@ mod tests {
         });
         let answers = |u: &str| s.send(0, &json!({"user": u, "gameId": game, "kind": "boolean", "value": true})).unwrap();
         ["bob", "bob"].iter().for_each(|u| drop(answers(u)));
-        s.dispatch("watch", &json!({"user": "eve", "gameId": game})).unwrap();
+        looks_on(&s, "watch", "eve", &t);
         let (said, done) = channel();
         s.leave("ann".into(), t.clone(), false, Box::new(move |r| said.send(r).unwrap()));
         assert!(done.recv().unwrap().is_ok());
@@ -1953,7 +1992,7 @@ mod tests {
             s.snapshot(0, &json!({"user": "ann", "gameId": game}), Box::new(move |r| say.send(replied(&json!(1), r)).unwrap()));
             let whole = done.recv().unwrap();
             assert!(crate::router::is_over(whole.as_bytes()) == over && whole.contains("\"view\":{\"turn\":3}"), "{whole}");
-            assert_eq!(s.dispatch("watch", &json!({"user": "eve", "gameId": game})).unwrap(), json!({"done": true, "over": over}));
+            assert_eq!(looks_on(&s, "watch", "eve", &t).0, json!({"done": true, "over": over}));
             assert_eq!(fate_for(&s, "ann", &game), if over { fate::OVER } else { fate::ON });
         }
         lock(&said).clear();
@@ -1965,6 +2004,74 @@ mod tests {
         // This engine cannot speak for another one, nor to somebody it does not know.
         for (user, id) in [("ann", ids::new("west")), ("zoe", game)] {
             s.fate(0, &json!({"user": user, "gameId": id}), Box::new(|r| assert!(r.is_err())));
+        }
+    }
+
+    #[test]
+    fn nobody_hears_that_a_game_is_on_after_they_heard_how_it_ended() {
+        let (s, t, _) = seated();
+        // Nothing else is sent while they are answered.
+        assert_eq!(looks_on(&s, "watch", "eve", &t), (json!({"done": true, "over": false}), false));
+    }
+
+    #[test]
+    fn whoever_comes_to_watch_as_a_game_is_given_up_is_told_once() {
+        let (s, t, game) = seated();
+        let said = overheard(&s);
+        // They are known to watch, and their move is not written down yet.
+        let diary = lock(&t.diary);
+        let (me, it) = (s.clone(), t.clone());
+        let comes = std::thread::spawn(move || looks_on(&me, "watch", "eve", &it));
+        while !lock(&t.watching).contains("eve") {
+            std::thread::yield_now();
+        }
+        let ((me, it), (tell, told)) = ((s.clone(), t.clone()), channel());
+        let stops = std::thread::spawn(move || (me.stopped(&it, "a fault"), tell.send(()).unwrap()));
+        // Long enough to tell everybody, if that did not wait.
+        assert!(told.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(diary);
+        assert_eq!(comes.join().unwrap().0["done"], true);
+        stops.join().unwrap();
+        let ends = lock(&said).iter().filter(|e| e["user"] == "eve" && e["method"] == "GAME_OVER" && e["objectId"] == game).count();
+        assert_eq!(ends, 1);
+    }
+
+    #[test]
+    fn whoever_comes_to_watch_a_game_that_was_given_up_is_told_why() {
+        let (s, t, _) = seated();
+        let said = overheard(&s);
+        let told = || {
+            settled(&s, &t);
+            std::mem::take(&mut *lock(&said)).iter().map(|e| (e["user"].clone(), e["method"].clone(), e["data"]["message"].clone())).collect::<Vec<_>>()
+        };
+        looks_on(&s, "watch", "eve", &t);
+        assert_eq!(told(), []);
+        s.stopped(&t, "a fault");
+        let mut all = told();
+        all.sort_by_key(|x| x.0.to_string());
+        let how = |u: &str| (json!(u), json!("GAME_OVER"), json!("a fault"));
+        assert_eq!(all, ["ann", "bob", "eve"].map(how));
+        lock(&s.users).insert("max".into());
+        assert_eq!(looks_on(&s, "watch", "max", &t).0, json!({"done": true, "over": true}));
+        assert_eq!(told(), [how("max")]);
+        // Whoever goes is not.
+        looks_on(&s, "stopWatching", "max", &t);
+        assert_eq!(told(), []);
+    }
+
+    #[test]
+    fn whoever_has_waited_at_a_router_does_not_wait_as_long_again() {
+        let (s, t, game) = seated();
+        t.away.store(true, Ordering::SeqCst);
+        // Most of five seconds, all of them, and what nobody means.
+        for (waited, answered) in [(json!(4000), 0), (json!(5000), 1), (json!(u64::MAX), 1), (json!("x"), 0)] {
+            let (say, said) = channel();
+            // A router has asked before that, and waits here only.
+            s.fate(0, &json!({"user": "ann", "gameId": game}), Box::new(|_| {}));
+            s.snapshot(0, &json!({"user": "ann", "gameId": game, "waited": waited}), Box::new(move |r| say.send(r).unwrap()));
+            s.put_off(&t);
+            assert_eq!(said.try_iter().filter(|r| r.as_deref() == Ok(NOTHING)).count(), answered, "{waited}");
+            assert_eq!(std::mem::take(&mut *lock(&t.waiting)).len(), 2 - answered);
         }
     }
 

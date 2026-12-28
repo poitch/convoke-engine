@@ -202,7 +202,7 @@ pub enum Status {
     /// Nobody is left who could be asked anything, and the others would go on for a long time.
     Deserted,
     Failed(String),
-    /// It took too long, which says nothing about another time.
+    /// It took too long, or too much memory, which says nothing about another time.
     Late(String),
 }
 
@@ -240,7 +240,7 @@ impl Game {
         let out = self.vm.answer(a);
         self.settle(out)
     }
-    /// As if this answer had taken too long.
+    /// As if this answer had been given up.
     pub fn late(&mut self, a: Answer) -> Status {
         let out = self.vm.late(a);
         self.settle(out)

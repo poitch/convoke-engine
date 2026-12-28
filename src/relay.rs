@@ -1,6 +1,6 @@
-//! The router's side of the new protocol. A client has one connection to the router, and the router
-//! has one for it to each engine that has a game of the client's. Of an update it reads which game it
-//! is of, and no more.
+//! The router's side of the engine's own protocol. A client has one connection to the router, and the router
+//! has one for it to each engine that the client has asked something of. Of an update it reads which
+//! game it is of, and no more.
 //!
 //! When an engine goes down, so does the connection of each client that follows a game there. It
 //! dials again as it would for any other reason and says what it still has of each game. That way

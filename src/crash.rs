@@ -167,6 +167,17 @@ impl Hub {
         }
         Err(format!("the games are not all back after {RETURNS:?}"))
     }
+    /// Plays on until every game has begun.
+    fn begun(&mut self) -> Res<()> {
+        let until = Instant::now() + RETURNS;
+        while self.games.iter().any(|g| g.id.is_empty()) {
+            if Instant::now() > until {
+                return Err("a new game does not begin".into());
+            }
+            self.play(Duration::from_millis(50))?;
+        }
+        Ok(())
+    }
     /// Goes on by another connection. What was asked by the last one has no reply any more.
     fn dialled(&mut self, wire: Wire) {
         self.wire = wire;
@@ -329,12 +340,12 @@ fn trip(hub: &mut Hub, server: &mut Server, what: &str, i: usize) -> Res<String>
 }
 
 /// Seats these players at tables of their own and starts the games.
-fn seat(wire: &mut Wire, tables: &[Vec<Seat>], what: &str) -> Res<Vec<Game>> {
+fn seat(wire: &mut Wire, tables: &[Vec<Seat>], what: &str, watchable: bool) -> Res<Vec<Game>> {
     let mut games = vec![];
     for (t, seats) in tables.iter().enumerate() {
         let names: Vec<String> = (0..seats.len()).map(|i| format!("{what}_{t}_{i}")).collect();
         let people: Vec<String> = seats.iter().zip(&names).filter(|x| x.0.skill.is_none()).map(|x| x.1.clone()).collect();
-        let (table, joins) = open_table(wire, seats, &names, "a crash", false)?;
+        let (table, joins) = open_table(wire, seats, &names, "a crash", watchable)?;
         for j in joins {
             wire.ask(j)?;
         }
@@ -344,7 +355,7 @@ fn seat(wire: &mut Wire, tables: &[Vec<Seat>], what: &str) -> Res<Vec<Game>> {
     Ok(games)
 }
 fn hub(mut wire: Wire, tables: &[Vec<Seat>], seed: u64) -> Res<Hub> {
-    let games = seat(&mut wire, tables, &format!("crash_{seed}"))?;
+    let games = seat(&mut wire, tables, &format!("crash_{seed}"), false)?;
     let mut rng = Heap::default();
     rng.seed(seed);
     Ok(Hub { wire, games, bots: HashMap::new(), rng, refused: vec![], sent: HashMap::new() })
@@ -597,6 +608,12 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     let its = on(&hub, "west");
     let stopped = engines[1].signal("-STOP");
     let (start, mut seen) = (Instant::now(), false);
+    // Somebody asks for one of its games before anybody knows that, and gives up after ten seconds.
+    if let Some(g) = its.first() {
+        let s = hub.wire.ask(json!({"op": "snapshot", "user": hub.games[*g].names[0], "gameId": hub.games[*g].id}))?;
+        let waited = start.elapsed();
+        check(s["view"].is_null() && waited.as_secs() < 10, format!("whoever asks for a game of an engine that hangs is told to wait after {waited:.1?}"));
+    }
     while !seen && start.elapsed() < Duration::from_secs(14) {
         hub.play(Duration::from_millis(200))?;
         seen = hub.wire.ask(json!({"op": "status"}))?["up"] == json!(2);
@@ -615,8 +632,35 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     hub.play(play)?;
     check(stopped && seen && went == its.len(), format!("west hangs, which is noticed after {noticed:.1?}, and {went} of its {} games go on when it does", its.len()));
 
-    // At rest, so that what is shown can be compared.
+    // The players of one more game concede. Somebody comes to watch as it ends, and somebody else after
+    // that. They are shown the same as before from then on, like its players.
     hub.whole()?;
+    let open = hub.games.len();
+    let new = seat(&mut hub.wire, &tables[..1], &format!("open_{seed}"), true)?;
+    hub.games.extend(new);
+    hub.begun()?;
+    let id = hub.games[open].id.clone();
+    for user in hub.games[open].names.clone() {
+        hub.wire.ask(json!({"op": "send", "user": user, "gameId": id, "kind": "action", "value": "CONCEDE"}))?;
+    }
+    let mut told = vec![];
+    for fan in ["a_fan", "a_late_fan"] {
+        hub.games[open].names.push(fan.into());
+        hub.wire.ask(json!({"op": "login", "user": fan}))?;
+        hub.wire.ask(json!({"op": "watch", "user": fan, "gameId": id}))?;
+        let until = Instant::now() + Duration::from_secs(20);
+        while let Some(e) = hub.wire.next(until)? {
+            let end = of(&e, "user") == fan && of(&e, "method") == "GAME_OVER";
+            hub.hear(e);
+            if end {
+                told.push(fan);
+                break;
+            }
+        }
+    }
+    check(told.len() == 2, format!("whoever comes to watch a game as it ends, or after that, is told how it did: {told:?}"));
+
+    // At rest, so that what is shown can be compared.
     hub.settle()?;
     let before = hub.look()?;
     let asked: HashSet<usize> = (0..hub.games.len()).filter(|i| hub.games[*i].asked.is_some()).collect();
@@ -635,7 +679,10 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
         engines[i].kill();
         engines[i].again()?;
         let until = Instant::now() + RETURNS;
-        while its.iter().any(|g| asked.contains(g) && hub.games[*g].asked.is_none()) && Instant::now() < until {
+        // Nobody is asked anything in those that are over, and they have to be back as well. The router
+        // may not have noticed yet that they were away.
+        let mut direct = engines[i].dial()?;
+        while (its.iter().any(|g| asked.contains(g) && hub.games[*g].asked.is_none()) || direct.ask(json!({"op": "status"}))?["returning"] != json!(0)) && Instant::now() < until {
             if let Some(e) = hub.wire.next(Instant::now() + Duration::from_millis(100))? {
                 hub.hear(e);
             }
@@ -654,6 +701,14 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     let d = changed(&before, &hub.look()?);
     check(d.is_empty(), format!("the router is killed, and the next one knows every game {}", d.first().map_or("", |d| d)));
 
+    // Plays until each of these games has ended, or for so long at most. Gives how many are said to be lost.
+    let lost = |hub: &mut Hub, of: &[usize], start: Instant, long: u64| -> Res<usize> {
+        while of.iter().any(|g| hub.games[*g].end.is_none()) && start.elapsed() < Duration::from_secs(long) {
+            hub.play(Duration::from_millis(100))?;
+        }
+        Ok(of.iter().filter(|g| hub.games[**g].end.as_deref() == Some(router::LOST)).count())
+    };
+
     // One game of an engine that is on, and the others. Most may be over by now, so new ones begin there
     // until it has two.
     let mut late = 0;
@@ -667,19 +722,13 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
                 return Err(format!("no two games of {name} are on, though {late} more have begun"));
             }
             // The router would choose where.
-            let new = seat(&mut engine.dial()?, &tables[..1], &format!("late_{late}_{seed}"))?;
+            let new = seat(&mut engine.dial()?, &tables[..1], &format!("late_{late}_{seed}"), false)?;
             late += 1;
             for user in new.iter().flat_map(|g| &g.names) {
                 hub.wire.ask(json!({"op": "login", "user": user}))?;
             }
             hub.games.extend(new);
-            let until = Instant::now() + RETURNS;
-            while hub.games.iter().any(|g| g.id.is_empty()) && Instant::now() < until {
-                hub.play(Duration::from_millis(50))?;
-            }
-            if hub.games.iter().any(|g| g.id.is_empty()) {
-                return Err(format!("a new game does not begin on {name}"));
-            }
+            hub.begun().map_err(|e| format!("{e} on {name}"))?;
         }
     };
 
@@ -688,6 +737,7 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     // Another player of it has a connection of their own, and does not see what the owner does. There is
     // none if the others are computers.
     let (stop, stopped) = channel::<()>();
+    let (gone_there, is_gone) = channel();
     let mut told = None;
     if let Some(user) = hub.games[gone].names.get(1) {
         let (mut other, id) = (router.dial()?, hub.games[gone].id.clone());
@@ -699,6 +749,7 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
             loop {
                 match other.next(Instant::now() + Duration::from_millis(300))? {
                     Some(e) if of(&e, "method") == "GAME_OVER" && of(&e, "objectId") == id => end = Some(of(&e["data"], "message").to_string()),
+                    Some(e) if of(&e, "method") == server::REMOVED && of(&e, "objectId") == id => drop(gone_there.send(())),
                     None if stopped.try_recv().is_ok() => return Ok(end),
                     _ => {}
                 }
@@ -708,18 +759,18 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     hub.wire.ask(json!({"op": "removeTable", "user": hub.games[gone].names[0], "tableId": hub.games[gone].table}))?;
     // Nobody answers there any more. If they are told how it ended, that takes the place of this.
     hub.games[gone].end = Some(TAKEN.into());
-    // Its files are lost.
+    if told.is_some() {
+        is_gone.recv_timeout(Duration::from_secs(10)).map_err(|_| "the other player's connection does not hear that the table is gone")?;
+    }
+    // Its files are lost, also the one that says what became of that table. The router has to know it.
     engines[0].kill();
-    for f in diaries(&dir, "east") {
+    for f in diaries(&dir, "east").into_iter().chain([dir.join("engine-east/fates")]) {
         std::fs::remove_file(f).map_err(|e| e.to_string())?;
     }
     engines[0].again()?;
     let start = Instant::now();
-    while its.iter().any(|g| hub.games[*g].end.is_none()) && start.elapsed() < Duration::from_secs(10) {
-        hub.play(Duration::from_millis(100))?;
-    }
-    let lost = its.iter().filter(|g| hub.games[**g].end.as_ref().is_some_and(|e| e.contains("lost"))).count();
-    check(lost == its.len(), format!("east comes back without its files, and {lost} of {} games are said to be lost after {:.1?}", its.len(), start.elapsed()));
+    let n = lost(&mut hub, &its, start, 10)?;
+    check(n == its.len(), format!("east comes back without its files, and {n} of {} games are said to be lost after {:.1?}", its.len(), start.elapsed()));
     let _ = stop.send(());
     let other = told.map(|t| t.join().map_err(|_| "the other player's connection is gone")?).transpose()?;
     let ends = [hub.games[gone].end.clone(), other.flatten()];
@@ -746,7 +797,7 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     let mut direct = engines[1].dial()?;
     direct.ask(json!({"op": "drain"}))?;
     std::thread::sleep(Duration::from_millis(1300));
-    let more = seat(&mut hub.wire, &[tables[0].clone(), tables[1 % tables.len()].clone(), tables[0].clone()], &format!("more_{seed}"))?;
+    let more = seat(&mut hub.wire, &[tables[0].clone(), tables[1 % tables.len()].clone(), tables[0].clone()], &format!("more_{seed}"), false)?;
     let there = more.iter().filter(|g| ids::engine(&g.table) == Some("west")).count();
     check(there == 0, format!("{there} of {} new tables go to an engine that takes no more", more.len()));
     for g in &more {
@@ -761,11 +812,8 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     hub.play(Duration::from_millis(500))?;
     let s = hub.wire.ask(json!({"op": "snapshot", "user": hub.games[other].names[0], "gameId": hub.games[other].id}))?;
     check(s["view"].is_null() && start.elapsed().as_secs() < 9, format!("asked for a game of an engine that is down, the router says to wait, after {:.1?}", start.elapsed()));
-    while its.iter().any(|g| hub.games[*g].end.is_none()) && start.elapsed() < Duration::from_secs(WAIT + 6) {
-        hub.play(Duration::from_millis(200))?;
-    }
-    let told = its.iter().filter(|g| hub.games[**g].end.as_ref().is_some_and(|e| e.contains("lost"))).count();
-    check(told == its.len() && start.elapsed().as_secs() >= WAIT, format!("west stays away, and {told} of {} games are said to be lost after {:.1?}", its.len(), start.elapsed()));
+    let n = lost(&mut hub, &its, start, WAIT + 6)?;
+    check(n == its.len() && start.elapsed().as_secs() >= WAIT, format!("west stays away, and {n} of {} games are said to be lost after {:.1?}", its.len(), start.elapsed()));
 
     // Its games may all be over by now, or end meanwhile, which the router hears of within a second.
     let total = |hub: &Hub| answers(hub, &last).iter().sum::<usize>();

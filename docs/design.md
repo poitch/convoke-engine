@@ -55,7 +55,9 @@ the same machine runs them, and each replacement has to keep them passing.
   if they cannot pay, and a long turn keeps hundreds of those. All but the last two are
   written down as bytes too, some 60 KB each.
 - The most objects a game may hold is fixed, so a loop that never ends stops that
-  game and not the server.
+  game and not the server. The move is taken back, and the diary says so, as for one
+  that takes too long: made again, it might just fit. A move that did fit may take four
+  times as much when it is made again, as that depends on what was lying around.
 - Views for everyone at a table are made together and share the cards that look
   the same to all. Anything made for a view is taken back afterwards, with ids of
   its own, so watching a game cannot change it.
@@ -98,10 +100,12 @@ the same machine runs them, and each replacement has to keep them passing.
   them every second, and which games a client has it hears in passing. Losing one costs a
   client no more than dialling again. It remembers for an hour where it sent a request to
   begin a game, as whoever never heard the answer asks again and must not get a second game.
-- A client has a connection of its own to each engine, so an engine sees the same as
-  without a router, and what it sends is passed on as it is. The router reads which game
-  that is about, and from a few replies and events who hears of a game from then on: that
-  one began, is over or gone, or that somebody watches or does not any more.
+- A client has connections of its own, so an engine sees the same as without a router, and
+  what it sends is passed on as it is. By the bridge's protocol there is one to each engine,
+  and by the engine's own to each that the client has asked something of.
+- By the bridge's protocol the router reads which game a message is about, and from a few
+  replies and events who hears of a game from then on: that one began, is over or gone, or
+  that somebody watches or does not any more.
 - When an engine goes down, a client of the bridge's protocol stays connected. What it asks
   about a game there is refused until the engine is back, with the advice to try again in a
   moment. Only a snapshot waits some seconds for that. The router then asks what has become
