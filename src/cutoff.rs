@@ -108,6 +108,9 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
         }
     }
     c.play_on(play)?;
+    // How often somebody was told that a thread fell, and how often because it was made to here.
+    let falls = |c: &Crowd| c.report.errors.get(FAILED).copied().unwrap_or(0);
+    let mut tripped = 0;
     // Moves that the engine cannot survive. The game is to go on as if they had not been made.
     for (what, t) in [("thread", 0), ("server", tables.len() - 1)] {
         c.settle()?;
@@ -121,7 +124,7 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
             faults.push(format!("game {t} is not over, and nobody at it has a question"));
             continue;
         };
-        let (before, errors) = (look(&c), c.tables[t].errors);
+        let (before, errors, fallen) = (look(&c), c.tables[t].errors, falls(&c));
         let (a, stream) = (c.views[&n].ask.clone().unwrap(), c.views[&n].stream);
         let late = proto::Answer { game: 1, q: a.q, stream, ..Default::default() };
         c.send(n, a, vec![Pick { text: format!("trip {what}"), ..Default::default() }])?;
@@ -140,12 +143,16 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
             c.again()?;
         }
         c.settle()?;
-        let told = what == "server" || c.tables[t].errors > errors;
+        let told = c.tables[t].errors - errors;
+        if what == "thread" {
+            tripped += falls(&c) - fallen;
+        }
         let d = changed(&before, &look(&c));
         println!("a move that brings down the {what}: {} seats of {} are shown something else{}", d.len(), c.views.len(), if starts > 0 { format!(", after {starts} starts") } else { String::new() });
         faults.extend(d);
-        if !told {
-            faults.push(format!("a move that brings down the {what}: nobody was told"));
+        // Of a server that starts again they are told nothing.
+        if told != (what == "thread") as usize {
+            faults.push(format!("a move that brings down the {what}: its players were told of {told} falls"));
         }
         let before = c.tables[t].answers;
         // The question is the same, and everything in it may have another number.
@@ -167,7 +174,8 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
         }
     }
     // What the players are told of the two moves above, and of nothing else.
-    faults.extend(c.report.errors.iter().filter(|e| e.0 != FAILED).map(|(e, n)| format!("{n} times: {e}")));
+    let others = c.report.errors.iter().map(|(e, n)| (e, n - if e == FAILED { tripped } else { 0 }));
+    faults.extend(others.filter(|e| e.1 > 0).map(|(e, n)| format!("{n} times: {e}")));
     faults.extend(c.tables.iter().enumerate().filter_map(|(t, p)| Some(format!("game {t} was not played to its end: {}", p.over.as_deref().filter(|o| !is_played(o))?))));
     println!("{} games ended, {} answers, connected {} more times", c.report.finished, c.report.answers, c.report.redialled);
 

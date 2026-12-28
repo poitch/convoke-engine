@@ -83,7 +83,7 @@ pub struct Live {
     pace: Option<Pace>,
     /// The last move took too long.
     late: bool,
-    pub over: bool,
+    /// How it ended, once it is over.
     ended: Option<String>,
     /// Shows the game to those who play by the new protocol. The messages of the old one, which
     /// `send` is for, are not made then.
@@ -181,12 +181,21 @@ fn view(vm: &mut Vm, game: &V, who: &Viewer, asked: bool) -> R<String> {
     out
 }
 
+/// A view as it stands in a message. Without one, whoever reads that goes on with the last.
+fn or_null(view: &str) -> &str {
+    if view.is_empty() { "null" } else { view }
+}
+/// Puts a view into what is an object already.
+fn with_view(mut data: String, view: &str) -> String {
+    data.pop();
+    data += &format!("{}\"gameView\":{}}}", if data.len() > 1 { "," } else { "" }, or_null(view));
+    data
+}
 /// XMage's `GameClientMessage`, which carries most of what is sent.
 fn message(view: &str, text: Option<&str>, more: &str) -> String {
     let mut out = String::with_capacity(view.len() + more.len() + 200);
-    // Without a view, whoever reads this goes on with the last one.
     out += "{\"gameView\":";
-    out += if view.is_empty() { "null" } else { view };
+    out += or_null(view);
     if let Some(t) = text {
         out += ",\"message\":";
         json::text(t, &mut out);
@@ -259,10 +268,7 @@ fn question(vm: &mut Vm, game: &V, q: &Question, seat: u32, view: &str) -> R<(&'
         "chooseAbility" | "chooseMode" => {
             let args = if a.len() == 4 { vec![V::Null, a[2].clone(), a[3].clone(), a[1].clone()] } else { vec![V::Null, a[2].clone(), a[1].clone()] };
             let picker = make(vm, "mage.view.AbilityPickerView", &args)?;
-            let mut data = json::of(vm, &picker)?;
-            data.pop();
-            data += &format!("{}\"gameView\":{view}}}", if data.len() > 1 { "," } else { "" });
-            ("GAME_CHOOSE_ABILITY", data)
+            ("GAME_CHOOSE_ABILITY", with_view(json::of(vm, &picker)?, view))
         }
         "target" => {
             let from = &a[2];
@@ -462,7 +468,7 @@ impl Live {
             unless_deserted(vm, &it, a, &seats, &people)
         }));
         let longest = if users.contains(&None) { LONGEST * 15 } else { LONGEST };
-        Live { name: String::new(), game, room, send, longest, pace: None, late: false, asked: None, failures: 0, over: false, ended: None, desk: None, scribe: None, goals: vec![], manners: vec![], skips: vec![], always: vec![], trails: vec![], looked: None, round: None, free: (0, Instant::now()), began: None, more: false, moves: 0 }
+        Live { name: String::new(), game, room, send, longest, pace: None, late: false, asked: None, failures: 0, ended: None, desk: None, scribe: None, goals: vec![], manners: vec![], skips: vec![], always: vec![], trails: vec![], looked: None, round: None, free: (0, Instant::now()), began: None, more: false, moves: 0 }
     }
     pub fn vm(&mut self) -> &mut Vm {
         &mut self.game.vm
@@ -523,12 +529,15 @@ impl Live {
             None => self.ask_again(),
         }
     }
+    pub fn is_over(&self) -> bool {
+        self.ended.is_some()
+    }
     /// Stands for all that has happened in the game: after something else, it would be another.
     pub fn mark(&self) -> u32 {
         let h = &self.game.vm.heap;
         let (who, what) = self.asked.as_ref().map_or(("", ""), |q| (&q.0, &q.2));
         let mut out = 0xcbf2_9ce4_8422_2325u64;
-        for b in h.rng.to_le_bytes().iter().chain(&h.next_id.to_le_bytes()).chain(who.as_bytes()).chain(what.as_bytes()).chain(&[self.over as u8]) {
+        for b in h.rng.to_le_bytes().iter().chain(&h.next_id.to_le_bytes()).chain(who.as_bytes()).chain(what.as_bytes()).chain(&[self.is_over() as u8]) {
             out = (out ^ *b as u64).wrapping_mul(0x100_0000_01b3);
         }
         (out ^ out >> 32) as u32
@@ -604,7 +613,7 @@ impl Live {
 
     /// Someone with no seat looks on. They see what is on the table and no hand.
     pub fn watch(&mut self, user: &str) {
-        if self.over || self.everyone().iter().any(|w| w.user == user) {
+        if self.is_over() || self.everyone().iter().any(|w| w.user == user) {
             return;
         }
         let V::Id(id) = self.game.vm.uuid() else { unreachable!() };
@@ -632,7 +641,7 @@ impl Live {
 
     /// An answer to the open question. Anyone else's says nothing, as in XMage.
     pub fn answer(&mut self, user: &str, a: Answer) {
-        if !self.over && self.asked.as_ref().is_some_and(|q| q.0 == user) {
+        if !self.is_over() && self.asked.as_ref().is_some_and(|q| q.0 == user) {
             self.go(a);
         }
     }
@@ -656,7 +665,7 @@ impl Live {
     pub fn doubt(&mut self, seats: &[usize], answer: Option<(&str, &Answer)>) -> Vec<String> {
         let Some(d) = self.desk.clone() else { return vec![] };
         let mut out = vec![];
-        let asked = self.asked.as_ref().filter(|_| !self.over).map(|a| a.0.clone());
+        let asked = self.asked.as_ref().filter(|_| !self.is_over()).map(|a| a.0.clone());
         for i in seats {
             // A computer looks at nothing.
             let Some(w) = self.everyone().into_iter().find(|w| w.player.is_some() && w.player == self.game.players.get(*i).copied()) else { continue };
@@ -713,14 +722,14 @@ impl Live {
     /// Something a player may do whenever they like.
     pub fn act(&mut self, user: &str, what: Sym, about: Option<String>) {
         let Some(p) = self.seat(user) else { return };
-        if self.over {
+        if self.is_over() {
             return;
         }
         let before = self.asked.clone();
         self.go(if what.str() == "CONCEDE" { Answer::Concede(p) } else { Answer::Act(p, what, about) });
         // The table takes the question away as it sends some of these. If it still stands, put it again.
         let shown = what.str().starts_with("PASS_PRIORITY_UNTIL") || what.str() == "UNDO";
-        if let (true, false, Some(q)) = (shown, self.over, before) {
+        if let (true, false, Some(q)) = (shown, self.is_over(), before) {
             if q.0 == user && self.asked.as_ref() == Some(&q) {
                 self.ask_again();
             }
@@ -781,7 +790,7 @@ impl Live {
     /// nobody has been shown anything.
     fn present(&mut self, may: bool) -> Option<ask::Said> {
         let d = self.desk.clone()?;
-        let q = if self.over { None } else { self.game.status.clone() };
+        let q = if self.is_over() { None } else { self.game.status.clone() };
         let to = self.asked.as_ref().and_then(|a| self.seat(&a.0)).unwrap_or(0);
         let n = self.number();
         let Some((seat, me)) = self.seat_asked().zip(q.as_ref().map(|q| q.player)) else {
@@ -866,7 +875,7 @@ impl Live {
         let late = || (Code::CODE_TOO_LATE, "that question is not open any more".to_string());
         let d = self.desk.clone().ok_or_else(late)?;
         let user = self.game.names.get(seat).cloned().ok_or_else(late)?;
-        if self.over || q != self.number() || self.asked.as_ref().is_none_or(|a| a.0 != user) {
+        if self.is_over() || q != self.number() || self.asked.as_ref().is_none_or(|a| a.0 != user) {
             return Err(late().into());
         }
         let mut asked = lock(&d).asked(seat);
@@ -955,7 +964,7 @@ impl Live {
     fn follows(&mut self) -> Option<Do> {
         self.outlived();
         let next = self.wanted();
-        self.more = next.is_none() && !self.over && self.began.is_some_and(|b| b.elapsed() > SLICE);
+        self.more = next.is_none() && !self.is_over() && self.began.is_some_and(|b| b.elapsed() > SLICE);
         let next = next.or_else(|| if self.more { None } else { self.passes().or_else(|| self.only()) });
         self.game.vm.hurry = next.is_some();
         next
@@ -1001,7 +1010,7 @@ impl Live {
     }
     /// The seat of whoever has to answer.
     fn seat_asked(&self) -> Option<usize> {
-        let to = self.seat(&self.asked.as_ref().filter(|_| !self.over)?.0)?;
+        let to = self.seat(&self.asked.as_ref().filter(|_| !self.is_over())?.0)?;
         self.game.players.iter().position(|p| *p == to)
     }
     /// Notes until when somebody passes, or that they do not any more, as they answer.
@@ -1090,7 +1099,7 @@ impl Live {
     /// How much the player in this seat wants to be asked from now on.
     pub fn set(&mut self, seat: usize, x: &proto::Settings, heard: impl FnOnce()) {
         let steps = |s: &buffa::MessageField<proto::Stops, buffa::Inline<proto::Stops>>| auto::steps(s.is_set().then(|| &**s));
-        if self.over || self.manners.get(seat).is_none() {
+        if self.is_over() || self.manners.get(seat).is_none() {
             return heard();
         }
         let m = Manner { mine: steps(&x.mine), theirs: steps(&x.theirs), all: x.ask_all, ends: self.manners[seat].ends };
@@ -1134,14 +1143,14 @@ impl Live {
     }
     /// The same as it is done, and done again from a diary. The question that is open stays the same.
     pub fn manner(&mut self, user: &str, m: Manner) {
-        let Some(seat) = self.game.names.iter().position(|n| n == user).filter(|s| !self.over && *s < self.manners.len()) else { return };
+        let Some(seat) = self.game.names.iter().position(|n| n == user).filter(|s| !self.is_over() && *s < self.manners.len()) else { return };
         self.manners[seat] = m;
         self.make(Answer::Act(self.game.players[seat], intern("STOPS"), Some(m.told())));
         self.game.rest();
     }
     /// The player in this seat wants to be asked again.
     pub fn attend(&mut self, seat: usize) {
-        if self.over || self.skips.get(seat).is_none() {
+        if self.is_over() || self.skips.get(seat).is_none() {
             return;
         }
         self.skips[seat] = None;
@@ -1159,7 +1168,7 @@ impl Live {
     /// The player in this seat gives up.
     pub fn concede(&mut self, seat: usize, heard: impl FnOnce()) {
         let (Some(user), Some(p)) = (self.game.names.get(seat).cloned(), self.game.players.get(seat).copied()) else { return heard() };
-        if self.over || self.desk.is_none() {
+        if self.is_over() || self.desk.is_none() {
             return heard();
         }
         self.goals[seat].clear();
@@ -1177,7 +1186,7 @@ impl Live {
     }
     /// Ends the game without a winner.
     pub fn stop(&mut self, why: &str) {
-        if !self.over {
+        if !self.is_over() {
             self.finish(why);
             self.show();
         }
@@ -1214,12 +1223,12 @@ impl Live {
     fn noted(&mut self) {
         self.at(None);
         if let Some(s) = &self.scribe {
-            s.after(self.mark(), self.over, self.late);
+            s.after(self.mark(), self.is_over(), self.late);
         }
     }
     /// What the open question's player has said already that answers it.
     fn wanted(&mut self) -> Option<Do> {
-        let q = self.game.status.clone().filter(|_| !self.over)?;
+        let q = self.game.status.clone().filter(|_| !self.is_over())?;
         let to = self.seat(&self.asked.as_ref()?.0)?;
         let seat = self.game.players.iter().position(|p| *p == to)?;
         let mut goals = std::mem::take(&mut self.goals[seat]);
@@ -1307,7 +1316,6 @@ impl Live {
         }
     }
     fn finish(&mut self, how: &str) {
-        self.over = true;
         self.ended = Some(how.into());
         self.asked = None;
         if let Some(d) = self.desk.clone() {
@@ -1381,6 +1389,9 @@ mod tests {
         assert_eq!((v["gameView"]["turn"].as_i64(), v["flag"].as_bool(), v["max"].as_i64()), (Some(1), Some(true), Some(0)));
         let none: serde_json::Value = serde_json::from_str(&message("", Some("Pay {1}?"), "")).unwrap();
         assert!(none["gameView"].is_null() && none["message"] == "Pay {1}?");
+        let picker = ["{}", "{\"choices\":{}}"].map(|of| ["", "{\"turn\":1}"].map(|view| serde_json::from_str::<serde_json::Value>(&with_view(of.into(), view)).unwrap()));
+        let all = ["{\"gameView\":null}", "{\"gameView\":{\"turn\":1}}", "{\"choices\":{},\"gameView\":null}", "{\"choices\":{},\"gameView\":{\"turn\":1}}"];
+        assert_eq!(picker.concat(), all.map(|x| serde_json::from_str::<serde_json::Value>(x).unwrap()));
         let c: serde_json::Value = serde_json::from_str(&chat("", "a \"b\"", "BLACK", "GAME", Some("T1.M1"), Some(1_766_620_800))).unwrap();
         assert_eq!((c["message"].as_str(), c["turnInfo"].as_str()), (Some("a \"b\""), Some("T1.M1")));
         assert_eq!(c["time"], "Dec 25, 2025 12:00:00 AM");

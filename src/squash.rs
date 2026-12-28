@@ -7,19 +7,20 @@ const LEAST: usize = 6;
 const BITS: u32 = 15;
 
 /// Writes a number in as few bytes as it needs, the way Protocol Buffers do.
-pub fn num(out: &mut Vec<u8>, mut n: usize) {
+pub fn num(out: &mut Vec<u8>, mut n: u64) {
     while n > 127 {
         out.push(n as u8 | 128);
         n >>= 7;
     }
     out.push(n as u8);
 }
-fn take(b: &mut &[u8]) -> usize {
+/// Reads one from the front of these bytes.
+pub fn take(b: &mut &[u8]) -> u64 {
     let (mut n, mut at) = (0, 0);
     loop {
         let x = b[0];
         *b = &b[1..];
-        n |= (x as usize & 127) << at;
+        n |= (x as u64 & 127) << at;
         at += 7;
         if x < 128 {
             return n;
@@ -43,7 +44,7 @@ pub fn parts(mut b: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 pub fn squash(b: &[u8]) -> Box<[u8]> {
     let mut out = vec![];
-    num(&mut out, b.len());
+    num(&mut out, b.len() as u64);
     // Where the bytes that begin like these were last seen, and one.
     let mut last = vec![0u32; 1 << BITS];
     let (mut done, mut i) = (0, 0);
@@ -57,30 +58,30 @@ pub fn squash(b: &[u8]) -> Box<[u8]> {
         }
         let from = was - 1;
         let n = LEAST + b[i + LEAST..].iter().zip(&b[from + LEAST..]).take_while(|(x, y)| x == y).count();
-        num(&mut out, i - done);
+        num(&mut out, (i - done) as u64);
         out.extend(&b[done..i]);
-        num(&mut out, n);
-        num(&mut out, i - from);
+        num(&mut out, n as u64);
+        num(&mut out, (i - from) as u64);
         i += n;
         done = i;
     }
-    num(&mut out, b.len() - done);
+    num(&mut out, (b.len() - done) as u64);
     out.extend(&b[done..]);
     out.into()
 }
 
 pub fn unsquash(mut b: &[u8]) -> Vec<u8> {
     let b = &mut b;
-    let len = take(b);
+    let len = take(b) as usize;
     let mut out = Vec::with_capacity(len);
     loop {
-        let n = take(b);
+        let n = take(b) as usize;
         out.extend(&b[..n]);
         *b = &b[n..];
         if out.len() >= len {
             return out;
         }
-        let (n, back) = (take(b), take(b));
+        let (n, back) = (take(b) as usize, take(b) as usize);
         let from = out.len() - back;
         if back >= n {
             out.extend_from_within(from..from + n);

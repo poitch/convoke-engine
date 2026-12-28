@@ -379,7 +379,7 @@ pub fn bench(live: impl FnOnce(crate::live::Send) -> crate::live::Live, users: u
                 next = Some((u, m, d));
             }
         }
-        out.over = live.over;
+        out.over = live.is_over();
         let Some((u, m, d)) = next else { break };
         if out.over || out.answers >= most || Instant::now() >= until {
             break;

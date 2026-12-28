@@ -377,8 +377,9 @@ pub struct Place {
     pub over: Option<String>,
     /// That is because no engine knows the game any more.
     pub gone: bool,
+    /// Those that were taken.
     pub answers: usize,
-    /// How often the engine said that it could not do something.
+    /// How often the rules engine could not do something.
     pub errors: usize,
     answered: Option<Instant>,
 }
@@ -584,10 +585,7 @@ impl Crowd {
         self.wire.tell(proto::Unfollow { game: n, ..Default::default() }).map(|_| ())
     }
     fn say(&mut self, n: u32, a: Ask, picks: Vec<Pick>, until: u32, always: u32, times: u32) -> Res<()> {
-        let t = &mut self.tables[Crowd::place(n).0];
-        t.answers += 1;
-        t.answered = Some(Instant::now());
-        self.report.answers += 1;
+        self.tables[Crowd::place(n).0].answered = Some(Instant::now());
         self.open.remove(&n);
         let stream = self.stream(n);
         let id = self.wire.tell(proto::Answer { game: n, q: a.q, picks: picks.clone(), until: (until as i32).into(), always: (always as i32).into(), times, stream, ..Default::default() })?;
@@ -617,6 +615,10 @@ impl Crowd {
         }
         let was = self.said.remove(&r.id);
         if !r.error.is_set() {
+            if let Some(x) = was {
+                self.tables[Crowd::place(x.n).0].answers += 1;
+                self.report.answers += 1;
+            }
             return Ok(());
         }
         match was {
@@ -630,6 +632,9 @@ impl Crowd {
             }
             // It was answered before the connection was gone.
             Some(_) if code == Code::CODE_TOO_LATE && self.report.redialled + self.report.resumed as u32 > 0 => {}
+            // The router could not hand it on to an engine that has just gone down. It cuts the connection
+            // then, and the question comes again.
+            Some(_) if code == Code::CODE_AWAY => {}
             // It was on its way when the game was made again.
             Some(x) if code == Code::CODE_TOO_LATE && x.stream != self.stream(x.n) => {}
             Some(Said { ask, picks, .. }) => self.wrong(format!("{code:?} for {:?} {} with {picks:?}: {}", ask.kind, ask.text, r.error.text)),
@@ -807,7 +812,7 @@ pub fn bench(prog: &std::sync::Arc<crate::vm::program::Program>, start: &crate::
     let at = Instant::now();
     live.start();
     took += at.elapsed();
-    while !live.over && answers < most && Instant::now() < until {
+    while !live.is_over() && answers < most && Instant::now() < until {
         for b in std::mem::take(&mut *sent.lock().unwrap()) {
             bytes += b.len() as u64;
             let Some(packet::What::Update(u)) = Packet::decode_from_slice(&b[4..]).unwrap().what else { continue };

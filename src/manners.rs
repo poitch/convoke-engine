@@ -527,6 +527,11 @@ impl<'a> Duel<'a> {
             c => Err(format!("{c:?} for {:?}", a.text)),
         }
     }
+    /// Casts the first thing of this name that it can.
+    fn cast(&mut self, n: u32, a: &Ask, name: &str) -> Res<()> {
+        let cast = self.find(n, a, Act::ACT_CAST, name);
+        self.say(n, a, &cast[..1], Until::UNTIL_UNSPECIFIED, Always::ALWAYS_UNSPECIFIED)
+    }
     /// The same so many times, or letting it go by as often.
     fn times(&mut self, n: u32, a: &Ask, picks: &[u32], times: u32) -> Res<Code> {
         self.answer(n, a, picks, if picks.is_empty() { Until::UNTIL_UNSPECIFIED } else { Until::UNTIL_RESOLVED }, Always::ALWAYS_UNSPECIFIED, times)
@@ -614,8 +619,7 @@ fn wishes(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
         if d.find(a.0, &a.1, Act::ACT_CAST, BOA).is_empty() {
             idle.push(a.1.text.clone());
         } else {
-            let cast = d.find(a.0, &a.1, Act::ACT_CAST, BOA);
-            d.say(a.0, &a.1, &cast[..1], once, never)?;
+            d.cast(a.0, &a.1, BOA)?;
         }
     }
     let a = d.main(1, Act::ACT_CAST, 3)?;
@@ -637,8 +641,7 @@ fn wishes(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
     // A spell, with and without the priority after it.
     d.wish(1, None, None, true)?;
     d.passing = Default::default();
-    let cast = d.find(1, &a, Act::ACT_CAST, BOA);
-    d.say(1, &a, &cast[..1], once, never)?;
+    d.cast(1, &a, BOA)?;
     let (n, a) = d.wait(|_, n, a| n == 1 && a.kind == Kind::KIND_PRIORITY)?;
     let kept = d.stack(n);
     d.usual(n, &a)?;
@@ -889,8 +892,7 @@ fn shuffles(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
     let mut d = Duel::begin(host, "piles", &[(35, "Swamp"), (50, mill), (14, raise)])?;
     for lands in [1, 2] {
         let a = d.main_with(1, Act::ACT_CAST, mill, lands)?;
-        let cast = d.find(1, &a, Act::ACT_CAST, mill);
-        d.say(1, &a, &cast[..1], once, never)?;
+        d.cast(1, &a, mill)?;
     }
     let a = d.main_with(1, Act::ACT_CAST, raise, 7)?;
     let all = |d: &Duel, n: u32, zone: Zone, back: bool| {
@@ -899,8 +901,7 @@ fn shuffles(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
         of.map(|o| o.id).collect::<Vec<_>>()
     };
     let before = [1, 2].map(|n| all(&d, n, Zone::ZONE_GRAVEYARD, false));
-    let cast = d.find(1, &a, Act::ACT_CAST, raise);
-    d.say(1, &a, &cast[..1], once, never)?;
+    d.cast(1, &a, raise)?;
     let (_, a) = d.wait(|d, n, a| n == 1 && a.kind != Kind::KIND_PAY && a.choices.iter().any(|c| d.views[&n].name(c.object) == "One"))?;
     let one = a.choices.iter().find(|c| d.views[&1].name(c.object) == "One").unwrap().id;
     d.say(1, &a, &[one], once, never)?;
@@ -930,20 +931,17 @@ fn returns(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
         lying(&v.state, zone).any(|o| o.owner == Some(v.state.players[0].id) && v.name(o.id) == who)
     };
     let a = d.wait(|d, n, a| d.is_main(1, n, a) && d.lands(1) >= 4 && [who, back, away].iter().all(|c| d.held(1, c) > 0))?.1;
-    let cast = d.find(1, &a, Act::ACT_CAST, who);
-    d.say(1, &a, &cast[..1], once, never)?;
+    d.cast(1, &a, who)?;
     d.wish(1, None, None, true)?;
     let (_, a) = d.wait(|d, n, a| n == 1 && a.kind == Kind::KIND_PRIORITY && d.stack(1) == 0 && there(d, 1, Zone::ZONE_BATTLEFIELD))?;
     // At the only creature there is.
-    let cast = d.find(1, &a, Act::ACT_CAST, back);
-    d.say(1, &a, &cast[..1], once, never)?;
+    d.cast(1, &a, back)?;
     // What the ability on the stack is from.
     let from = |d: &Duel, n: u32| lying(&d.views[&n].state, Zone::ZONE_STACK).find(|o| d.views[&n].name(o.id) == who).map(|o| o.source.unwrap_or(0));
     let (_, a) = d.wait(|d, n, a| n == 1 && a.kind == Kind::KIND_PRIORITY && from(d, 1).is_some())?;
     d.told(|d| from(d, 2).is_some())?;
     let before = [1, 2].map(|n| from(&d, n).unwrap());
-    let cast = d.find(1, &a, Act::ACT_CAST, away);
-    d.say(1, &a, &cast[..1], once, never)?;
+    d.cast(1, &a, away)?;
     let same = |a: &Ask| a.choices.iter().find(|c| c.object == before[0]).map(|c| c.id);
     let (_, a) = d.wait(|_, n, a| n == 1 && a.kind == Kind::KIND_CHOOSE && same(a).is_some())?;
     d.say(1, &a, &[same(&a).unwrap()], once, never)?;
@@ -961,8 +959,7 @@ fn leaves(host: &mut Caller, check: &mut dyn FnMut(bool, &str), spell: &str, to:
     let who = "Rosie Cotton of South Lane";
     let mut d = Duel::led(host, "leaves", who, &[(60, "Mana Confluence"), (39, spell)], &["One", "Two"])?;
     let a = d.wait(|d, n, a| d.is_main(1, n, a) && !d.find(1, a, Act::ACT_CAST, who).is_empty() && d.lands(1) >= 4 && d.held(1, spell) > 0)?.1;
-    let cast = d.find(1, &a, Act::ACT_CAST, who);
-    d.say(1, &a, &cast[..1], once, never)?;
+    d.cast(1, &a, who)?;
     d.wish(1, None, None, true)?;
     // The first player's things of this name in this zone, as one of the two is told.
     let of = |d: &Duel, n: u32, zone: Zone, name: &str| {
@@ -971,8 +968,7 @@ fn leaves(host: &mut Caller, check: &mut dyn FnMut(bool, &str), spell: &str, to:
         lying(&v.state, zone).filter(|o| o.controller.or(o.owner) == me && v.name(o.id) == name).cloned().collect::<Vec<_>>()
     };
     let (_, a) = d.wait(|d, n, a| n == 1 && d.stack(1) == 1 && !of(d, 1, Zone::ZONE_BATTLEFIELD, who).is_empty() && !d.find(1, a, Act::ACT_CAST, spell).is_empty())?;
-    let cast = d.find(1, &a, Act::ACT_CAST, spell);
-    d.say(1, &a, &cast[..1], once, never)?;
+    d.cast(1, &a, spell)?;
     let (_, a) = d.wait(|d, n, a| n == 1 && a.kind != Kind::KIND_PAY && !d.find(1, a, Act::ACT_UNSPECIFIED, who).is_empty())?;
     let it = d.find(1, &a, Act::ACT_UNSPECIFIED, who);
     d.say(1, &a, &it[..1], once, never)?;
@@ -1006,8 +1002,7 @@ fn hides(host: &mut Caller, check: &mut dyn FnMut(bool, &str), who: &str) -> Res
     // With all that it takes in hand, and the lands for it.
     let (lands, hides) = if who == DOG { (9, 2) } else { (6, 1) };
     let a = d.wait(|d, n, a| d.is_main(1, n, a) && !d.find(1, a, Act::ACT_CAST, who).is_empty() && d.lands(1) >= lands && d.held(1, hide) >= hides)?.1;
-    let cast = d.find(1, &a, Act::ACT_CAST, who);
-    d.say(1, &a, &cast[..1], once, never)?;
+    d.cast(1, &a, who)?;
     // What the things on the stack are about, as each of the two is told.
     let about = |d: &Duel| [1, 2].map(|n| {
         let all = lying(&d.views[&n].state, Zone::ZONE_STACK);
@@ -1018,8 +1013,7 @@ fn hides(host: &mut Caller, check: &mut dyn FnMut(bool, &str), who: &str) -> Res
             let there = lying(&d.views[&1].state, Zone::ZONE_BATTLEFIELD).any(|o| d.views[&1].name(o.id) == who);
             n == 1 && a.kind == Kind::KIND_PRIORITY && there && d.stack(1) == stack && !d.find(1, a, Act::ACT_CAST, hide).is_empty()
         })?;
-        let cast = d.find(1, &a, Act::ACT_CAST, hide);
-        d.say(1, &a, &cast[..1], once, never)?;
+        d.cast(1, &a, hide)?;
         d.wait(|d, n, a| n == 1 && a.kind != Kind::KIND_PAY && a.choices.iter().any(|c| d.views[&n].name(c.object) == who)).map(|x| x.1)
     };
     if who == DOG {
@@ -1072,8 +1066,7 @@ fn looks(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
     let a = d.main_with(1, Act::ACT_CAST, dog, 1)?;
     // Else nobody might be asked anything while it is on the stack.
     (d.wish(1, None, None, true)?, d.wish(2, None, None, true)?);
-    let cast = d.find(1, &a, Act::ACT_CAST, dog);
-    d.say(1, &a, &cast[..1], once, never)?;
+    d.cast(1, &a, dog)?;
     let (n, a) = d.wait(|d, n, a| a.kind == Kind::KIND_PRIORITY && d.stack(n) == 1)?;
     let v = &d.views[&n];
     check(lying(&v.state, Zone::ZONE_STACK).any(|o| v.name(o.id) == dog && o.commander == Some(true)), "a commander is one on the stack as well");
@@ -1093,8 +1086,7 @@ fn looks(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
 
     // Whoever has an Opposition Agent looks through the library for whoever wants something from it.
     let a = d.main_with(1, Act::ACT_CAST, agent, 3)?;
-    let cast = d.find(1, &a, Act::ACT_CAST, agent);
-    d.say(1, &a, &cast[..1], once, never)?;
+    d.cast(1, &a, agent)?;
     let a = d.main_with(2, Act::ACT_ACTIVATE, wilds, 0)?;
     let own = a.player;
     let search = d.find(2, &a, Act::ACT_ACTIVATE, wilds);
@@ -1112,8 +1104,7 @@ fn looks(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
     let things = ["Ankh of Mishra", "Black Vise", "Copper Tablet", "Dingus Egg", "Howling Mine", "Icy Manipulator", "Jade Monolith", "Mana Vault", "Rod of Ruin", "Zuran Orb"].map(|n| (6, n));
     let mut d = Duel::begin(host, "duress", &[&[(20, "Swamp"), (19, duress)], &things[..]].concat())?;
     let a = d.main_with(1, Act::ACT_CAST, duress, 1)?;
-    let cast = d.find(1, &a, Act::ACT_CAST, duress);
-    d.say(1, &a, &cast[..1], once, never)?;
+    d.cast(1, &a, duress)?;
     let (_, a) = d.wait(|d, n, a| n == 1 && a.kind == Kind::KIND_CHOOSE && a.choices.iter().any(|c| {
         let s = &d.views[&n].state;
         lying(s, Zone::ZONE_HAND).any(|o| o.id == c.object && o.owner.is_some_and(|p| p != s.players[0].id))
@@ -1130,8 +1121,7 @@ fn looks(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
 
     let mut d = Duel::begin(host, "fears", &[(56, "Swamp"), (43, fears)])?;
     let a = d.main_with(1, Act::ACT_CAST, fears, 8)?;
-    let cast = d.find(1, &a, Act::ACT_CAST, fears);
-    d.say(1, &a, &cast[..1], once, never)?;
+    d.cast(1, &a, fears)?;
     let (_, a) = d.wait(|d, n, a| n == 1 && a.kind != Kind::KIND_PAY && a.choices.iter().any(|c| d.views[&n].name(c.object) == "Two"))?;
     let two = a.choices.iter().find(|c| d.views[&1].name(c.object) == "Two").unwrap().id;
     d.say(1, &a, &[two], once, never)?;

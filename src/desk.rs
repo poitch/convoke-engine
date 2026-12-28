@@ -165,10 +165,10 @@ pub fn framed(body: &[u8]) -> Arc<[u8]> {
 /// The packet for an update that is written already, but for what the follower calls the game.
 fn packet(game: u32, update: &[u8]) -> Arc<[u8]> {
     let mut head = vec![8];
-    num(&mut head, game as usize);
+    num(&mut head, game.into());
     let mut body = Vec::with_capacity(update.len() + 16);
     body.push(18);
-    num(&mut body, head.len() + update.len());
+    num(&mut body, (head.len() + update.len()) as u64);
     body.extend(head);
     body.extend(update);
     framed(&body)
@@ -362,11 +362,14 @@ impl Desk {
             if e.over || e.followers.is_empty() {
                 continue;
             }
-            e.over = true;
-            let mut u = Update { no_ask: e.asked.take().is_some(), events: e.new_lines(), ..Default::default() };
-            if e.stream == 0 {
+            let fresh = e.stream == 0;
+            if fresh {
                 e.begin(&self.seats, self.log.len());
-                (e.over, u.events) = (true, e.told(&self.log));
+            }
+            e.over = true;
+            let events = if fresh { e.told(&self.log) } else { e.new_lines() };
+            let mut u = Update { no_ask: e.asked.take().is_some(), events, ..Default::default() };
+            if fresh {
                 // Those that it speaks of. There is no more to be seen of them.
                 let players = (1..).zip(&self.names).map(|(id, name)| Player { id, name: Some(name.clone()), ..Default::default() });
                 e.now = State { whole: true, players: players.collect(), ..Default::default() };

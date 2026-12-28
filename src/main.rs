@@ -298,7 +298,7 @@ fn replay(args: &[String]) {
         let sent = if desk.is_some() { String::new() } else { format!("; {:.0} MB sent, print {:016x}", h.1 as f64 / 1e6, h.0) };
         let made = marks.len() - usize::from(!same);
         println!("{made} of {n} moves in {:.1?}; the slowest, {}, took {:.1?}; at most {} objects, after move {}{sent}", took, slow.1, slow.0, big.0, big.1);
-        if !l.over {
+        if !l.is_over() {
             println!("open: {}", l.about().chars().take(400).collect::<String>());
         }
         // What was answered and did nothing, back then either, need not be offered.

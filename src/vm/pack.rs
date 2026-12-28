@@ -1,7 +1,7 @@
 //! Making a waiting game small: its objects are moved together, so that none of the room they were
 //! made in is left over, and the turns it could be taken back to are written down as bytes.
 use super::*;
-use crate::squash::{parts, put, squash, unsquash};
+use crate::squash::{self, parts, put, squash, unsquash};
 
 /// An object, and everything that was reached through it alone, written small.
 pub struct Frozen {
@@ -130,12 +130,8 @@ struct Writer<'a> {
     texts: Texts,
 }
 impl Writer<'_> {
-    fn num(&mut self, mut n: u64) {
-        while n > 127 {
-            self.out.push(n as u8 | 128);
-            n >>= 7;
-        }
-        self.out.push(n as u8);
+    fn num(&mut self, n: u64) {
+        squash::num(&mut self.out, n);
     }
     fn signed(&mut self, n: i64) {
         self.num((n << 1 ^ n >> 63) as u64);
@@ -299,15 +295,7 @@ impl Reader<'_> {
         x
     }
     fn num(&mut self) -> u64 {
-        let (mut n, mut at) = (0, 0);
-        loop {
-            let x = self.byte();
-            n |= (x as u64 & 127) << at;
-            at += 7;
-            if x < 128 {
-                return n;
-            }
-        }
+        squash::take(&mut self.b)
     }
     fn signed(&mut self) -> i64 {
         let n = self.num();
