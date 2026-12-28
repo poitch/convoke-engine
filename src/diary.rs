@@ -95,7 +95,7 @@ impl Move {
     }
     /// Whether it holds whatever is asked just then: somebody comes or goes, or says how much they want to
     /// be asked. Any other is about the game as it was.
-    fn holds(&self) -> bool {
+    pub fn holds(&self) -> bool {
         matches!(self, Move::Watch | Move::Leave | Move::Settings(_)) || matches!(self, Move::Act(what, _) if STANDING.contains(&what.str()))
     }
     pub fn make(self, l: &mut Live, user: &str) {
@@ -315,18 +315,20 @@ pub struct Diary {
     begun: bool,
     /// It says that the game has ended.
     pub ended: bool,
+    /// This server has given the game up, and not because of what is in here.
+    pub called_off: bool,
 }
 impl Diary {
     pub fn begin(path: PathBuf, place: &Place, start: &Start) -> Diary {
         let mut first = start.write();
         first["place"] = place.write();
-        let mut d = Diary { path, owed: vec![], begun: false, ended: false };
+        let mut d = Diary { path, owed: vec![], begun: false, ended: false, called_off: false };
         d.add(first);
         d
     }
     /// One that has been begun.
     pub fn at(path: PathBuf) -> Diary {
-        Diary { path, owed: vec![], begun: true, ended: false }
+        Diary { path, owed: vec![], begun: true, ended: false, called_off: false }
     }
     fn add(&mut self, line: Value) {
         let owed = !self.owed.is_empty();
@@ -403,8 +405,10 @@ impl Diary {
     pub fn back(&mut self) {
         self.remark(json!({"back": true}));
     }
-    /// That came to nothing, and it was no fault of the game's.
+    /// That came to nothing, and it was no fault of the game's. So the next server has it as if there had
+    /// been none from here on.
     pub fn called_off(&mut self) {
+        self.called_off = true;
         self.remark(json!({"again": false}));
     }
     /// For a game under suspicion: the move that is about to be made again.
@@ -595,9 +599,7 @@ pub fn left(path: &Path) -> Result<Left, Fault> {
             (tries, before, doing) = (tries + 1, doing, None);
         } else if l["again"] == false {
             (tries, before, doing) = (tries.saturating_sub(1), None, before);
-        } else if l["back"] == true {
-            (tries, before, doing) = (0, None, None);
-        } else if l["cut"].is_u64() {
+        } else if l["back"] == true || l["cut"].is_u64() {
             (tries, before, doing) = (0, None, None);
         } else if l["over"] == true {
             over = true;

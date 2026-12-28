@@ -62,7 +62,7 @@ fn serve(args: &[String]) -> Result<(), String> {
     if cards == 0 || prog.data.tokens().all.is_empty() {
         return Err(format!("no {} found; set XMAGE_SRC to a checkout of XMage's sources", if cards == 0 { "cards" } else { "tokens" }));
     }
-    let (on, at) = listen(place)?;
+    let (on, at) = listen(place, config.key.is_some())?;
     let (name, threads) = (config.name.clone(), config.threads);
     let s = server::Server::new(prog, config)?;
     println!("[engine] {cards} cards read in {:.1?}; {} is listening on {at} with {threads} threads", start.elapsed(), ids::called(&name));
@@ -80,10 +80,11 @@ fn serve(args: &[String]) -> Result<(), String> {
 fn place(f: &Flags) -> Result<(String, u16), String> {
     Ok((setting("BRIDGE_HOST")?.unwrap_or("127.0.0.1".into()), f.number("--port", "BRIDGE_PORT")?.unwrap_or(17200)))
 }
-fn listen((host, port): (String, u16)) -> Result<(std::net::TcpListener, std::net::SocketAddr), String> {
+/// `keyed` if whoever connects needs the key.
+fn listen((host, port): (String, u16), keyed: bool) -> Result<(std::net::TcpListener, std::net::SocketAddr), String> {
     let on = std::net::TcpListener::bind((host.as_str(), port)).map_err(|e| format!("cannot listen on {host}:{port}: {e}"))?;
     let at = on.local_addr().map_err(|e| format!("{host}:{port}: {e}"))?;
-    if setting("ENGINE_KEY")?.is_none() && !at.ip().is_loopback() {
+    if !keyed && !at.ip().is_loopback() {
         eprintln!("[engine] other machines can reach {at} and there is no ENGINE_KEY, so whoever does may start, see and stop every game");
     }
     Ok((on, at))

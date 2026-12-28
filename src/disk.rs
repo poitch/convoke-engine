@@ -44,6 +44,13 @@ pub fn all(dir: &Path) -> Result<Vec<PathBuf>> {
 pub fn list(dir: &Path) -> Vec<PathBuf> {
     all(dir).unwrap_or_else(|e| if e.kind() == ErrorKind::NotFound { vec![] } else { down(dir, &e) })
 }
+/// Whether this is a directory, for whoever cannot go on without knowing. What is not there is none.
+pub fn is_dir(path: &Path) -> bool {
+    match patiently(|| std::fs::metadata(path)) {
+        Ok(m) => m.is_dir(),
+        Err(e) => e.kind() != ErrorKind::NotFound && down(path, &e),
+    }
+}
 /// The thread goes down as in a panic, so that nothing is kept of what was being made of this file and
 /// all of it is made again by whoever wants it next.
 pub fn down(path: &Path, why: &dyn Display) -> ! {
@@ -76,12 +83,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("disk-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("file");
-        assert_eq!((text(&file), list(&file)), (None, vec![]));
+        assert_eq!((text(&file), list(&file), is_dir(&file)), (None, vec![], false));
         std::fs::write(&file, b"caf\xe9").unwrap();
         assert_eq!((text(&file).as_deref(), list(&dir)), (Some("caf\u{fffd}"), vec![file.clone()]));
-        // Neither of them is of the kind that is asked for.
-        for r in [std::panic::catch_unwind(|| drop(text(&dir))), std::panic::catch_unwind(|| drop(list(&file)))] {
-            assert!(r.unwrap_err().is::<Unread>());
+        assert!(is_dir(&dir) && !is_dir(&file));
+        // Neither of them is of the kind that is asked for, and nobody can tell what is in a file.
+        let asks: [&(dyn Fn() + std::panic::RefUnwindSafe); 3] = [&|| drop(text(&dir)), &|| drop(list(&file)), &|| assert!(!is_dir(&file.join("x")))];
+        for ask in asks {
+            assert!(std::panic::catch_unwind(ask).unwrap_err().is::<Unread>());
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

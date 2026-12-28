@@ -79,9 +79,10 @@ computers as long as they had to think.
 - Every move notes how the game stood before it. A game that comes out differently,
   because the cards or the engine have changed since, is given up and not continued:
   let games end before upgrading. Its diary is moved to `lost`.
-- If a file cannot be read, a diary or a card, that does not make the game a lost one. Its diary
-  stays where it is for the next `serve`, and is no older by then. That one does not start if it
-  cannot tell which diaries there are.
+- If a file cannot be read, a diary or a card, that does not make the game a lost one. This `serve`
+  cannot go on with it, but unless somebody ends it, its diary stays where it is for the next one, and
+  is no older by then. `status` has the number of such games, `forNext`. A `serve` that cannot tell
+  which diaries there are does not start.
 - A move that brings the server down time and again is left out. If that does not help, or it
   is the very first one, the game is given up, so it cannot go on for ever.
 - Lines of chat are not kept. A power cut can also cost the last moves, and then the
@@ -101,8 +102,8 @@ the last server went down with as it came back.
 `convoke-engine status` prints, and the request `{"id":1,"op":"status"}` returns, the
 games on, asleep and coming back, how busy the threads were over the last ten seconds
 (`load`, from 0 to 1), the longest wait for a thread and the longest move in that
-time, and the memory in use. `status` fails when the server does not answer, so it
-serves as a health check.
+time, the memory in use, and how many games it leaves to the next one (`forNext`).
+`status` fails when the server does not answer, so it serves as a health check.
 
 One engine should carry a thousand games or so on a machine like a Mac mini (reckoned from
 500 measured).
@@ -111,7 +112,8 @@ One engine should carry a thousand games or so on a machine like a Mac mini (rec
 
 `convoke-engine drain` has an engine take no new tables. When `status` says it has no games, stop
 it and start the new one. `--undo` takes that back. With `--diary` an engine that goes down before
-its last game is over takes no new ones after that either.
+its last game is over takes no new ones after that either. The same goes for one that has games
+`forNext`: start the same version once more for those.
 
 If the new version is for other sources of XMage's, fetch those into a directory of their own first, as
 above.
@@ -127,7 +129,7 @@ behind one address comes in a later change.
 
 | | |
 |---|---|
-| `serve` | host games; `--port n`, `--threads n`, `--name name`, `--diary dir`, `--keep`, and `--sleep secs` for how long a game waits before it is packed away |
+| `serve` | host games; `--port n` or `BRIDGE_PORT`, `--threads n`, `--name name` or `ENGINE_NAME`, `--diary dir` or `ENGINE_DIARY`, `--keep`, and `--sleep secs` for how long a game waits before it is packed away |
 | `status` | how an engine is doing, `--at host:port` |
 | `drain` | have an engine take no new tables, `--at host:port`; `--undo` |
 

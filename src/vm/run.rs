@@ -2340,6 +2340,49 @@ mod tests {
     }
 
     #[test]
+    fn a_class_in_the_file_of_another_is_found_and_the_package_is_searched_once() {
+        let dir = std::env::temp_dir().join(format!("java-Strays-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("t")).unwrap();
+        for (name, java) in [
+            ("A", "public class A {}\nclass Twice { int n() { return 3; } }"), ("B", "public class B {}\nclass Twice { int n() { return 4; } }"), ("C", "public class C {}\nclass Second { int n() { return 2; } }"),
+            ("Uses", "public class Uses { int second() { return new Second().n(); } int twice() { return new Twice().n(); } }"),
+        ] {
+            std::fs::write(dir.join(format!("t/{name}.java")), format!("package t;\n{java}")).unwrap();
+        }
+        let prog = Program::new(&[dir.clone()]);
+        let stray = |name: &str| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prog.stray(intern("t"), intern(name))));
+        // While one of the files cannot be read, nobody knows what is in the package.
+        std::fs::rename(dir.join("t/B.java"), dir.join("B")).unwrap();
+        assert!(stray("Second").unwrap_err().is::<crate::disk::Unread>());
+        std::fs::rename(dir.join("B"), dir.join("t/B.java")).unwrap();
+        assert!(stray("Third").unwrap().is_none());
+        // It is known from then on, without that file as well. The first is taken of two with one name.
+        std::fs::remove_file(dir.join("t/B.java")).unwrap();
+        assert!(stray("Fourth").unwrap().is_none());
+        let mut vm = Vm::new(prog.clone());
+        let c = vm.prog.find_str("t.Uses").unwrap();
+        let it = vm.construct(c, &[]).unwrap_or_else(|e| panic!("{}", vm.describe(&e)));
+        for (method, n) in [("second", 2), ("twice", 3)] {
+            assert!(matches!(vm.call_str(&it, method, &[]), Ok(V::Int(x)) if x == n), "{method}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_engine_does_not_start_without_a_part_of_the_cards() {
+        let dir = std::env::temp_dir().join(format!("java-Part-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("t")).unwrap();
+        std::fs::write(dir.join("t/A.java"), "package t; public class A {}").unwrap();
+        let start = || std::panic::catch_unwind(|| Program::new(&[dir.clone()]).find_str("t.A").is_some());
+        assert!(start().unwrap());
+        // Nobody can tell what this is, as with a directory on a disk that is failing.
+        std::os::unix::fs::symlink("more", dir.join("more")).unwrap();
+        assert!(start().unwrap_err().is::<crate::disk::Unread>());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn nothing_is_kept_of_what_needs_a_file_that_cannot_be_read_just_now() {
         let dir = std::env::temp_dir().join(format!("java-Reads-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("t")).unwrap();

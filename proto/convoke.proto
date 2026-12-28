@@ -110,6 +110,9 @@ message Status {
   uint32 memory_mb = 3;
   // No new games are taken, because the engine is to be stopped.
   bool draining = 4;
+  // Games it could not go on with, because a file could not be read. The next engine with the same
+  // diaries has them, unless they are stopped.
+  uint32 for_next = 5;
 }
 
 // Whether a deck can be played.

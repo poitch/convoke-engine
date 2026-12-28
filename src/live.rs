@@ -429,6 +429,14 @@ fn cause(vm: &mut Vm, a: &[V]) -> String {
 /// The same for those who follow it at a desk. `people` are the players who are no computers.
 fn show(vm: &mut Vm, game: &V, desk: &Mutex<Desk>, people: &[u32], kind: Sym, a: &[V]) -> R<()> {
     let mut d = lock(desk);
+    let event = match (a.first(), kind.str()) {
+        (Some(V::Enum(c, i)), "fireTableEvent") => vm.class(*c).consts[*i as usize].str(),
+        _ => "",
+    };
+    // The rounds of a loop are not shown one by one.
+    if event == "UPDATE" && !d.is_going() {
+        return d.show(vm, game, None, false, None).map(drop);
+    }
     // What is said is told even if this cannot be found out, as being of the last turn that is known.
     if let Err(e) = d.tick(vm, game) {
         eprintln!("[engine] {}: no turn: {}", d.name, vm.describe(&e));
@@ -444,11 +452,7 @@ fn show(vm: &mut Vm, game: &V, desk: &Mutex<Desk>, people: &[u32], kind: Sym, a:
             d.tell(Kind::KIND_NOTICE, t, Some(*p));
         }
     }
-    let (Some(V::Enum(c, i)), "fireTableEvent") = (a.first(), kind.str()) else { return Ok(()) };
-    match (vm.class(*c).consts[*i as usize].str(), text) {
-        // The rounds of a loop are not shown one by one.
-        ("UPDATE", _) if d.is_going() => {}
-        ("UPDATE", _) => drop(d.show(vm, game, None, false, None)?),
+    match (event, text) {
         ("INFO" | "STATUS", Some(t)) => d.tell(Kind::KIND_LOG, &t, None),
         ("ERROR", t) => {
             let t = t.map_or_else(|| "Something went wrong".to_string(), |t| t.to_string());
@@ -1666,6 +1670,32 @@ pub mod tests {
         }
         l.answer("ann", Answer::Int(9));
         assert_eq!((l.failures, crate::desk::tests::round(&lock(&desk))), (1, (2, 2)));
+    }
+
+    #[test]
+    fn every_event_has_its_turn_and_the_rounds_of_a_loop_are_not_shown() {
+        let little = Little::new("events");
+        let mut g = little.game();
+        let it = g.game.clone();
+        let kinds = g.vm.prog.find_str("t.Kind").unwrap();
+        let desk = Mutex::new(Desk::new(false));
+        lock(&desk).begin(&[1, 2], &["ann".into(), "bob".into()], 0);
+        let mut turn = 0;
+        // Whether that went well, and the round and place by then, in a turn that is new each time.
+        let mut hears = |event: u16| {
+            turn += 1;
+            let who = V::Id(2 - turn as u32 % 2);
+            g.call(&it, "turns", &[V::Int(turn), who.clone(), who, V::Bool(false)]).unwrap_or_else(|_| panic!());
+            let r = show(&mut g.vm, &it, &desk, &[], crate::java::sym::intern("fireTableEvent"), &[V::Enum(kinds, event), V::str("a line")]);
+            (r.is_ok(), crate::desk::tests::round(&lock(&desk)))
+        };
+        assert_eq!([0, 1].map(&mut hears), [(true, (1, 1)), (true, (1, 2))]);
+        // This game cannot be shown to anybody, which nobody tries during a loop.
+        let _bob = crate::desk::tests::join(&mut lock(&desk), 1);
+        lock(&desk).round("ann");
+        assert_eq!([0, 1].map(&mut hears), [(true, (2, 1)), (true, (2, 2))]);
+        lock(&desk).at_lap(None);
+        assert_eq!([0, 1].map(&mut hears), [(true, (3, 1)), (false, (3, 2))]);
     }
 
     #[test]

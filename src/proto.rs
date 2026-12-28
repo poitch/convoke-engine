@@ -2489,6 +2489,11 @@ pub struct Status {
     ///
     /// Field 4: `draining`
     pub draining: bool,
+    /// Games it could not go on with, because a file could not be read. The next engine with the same
+    /// diaries has them, unless they are stopped.
+    ///
+    /// Field 5: `for_next`
+    pub for_next: u32,
 }
 impl ::core::fmt::Debug for Status {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
@@ -2497,6 +2502,7 @@ impl ::core::fmt::Debug for Status {
             .field("seconds_up", &self.seconds_up)
             .field("memory_mb", &self.memory_mb)
             .field("draining", &self.draining)
+            .field("for_next", &self.for_next)
             .finish()
     }
 }
@@ -2539,6 +2545,9 @@ impl ::buffa::Message for Status {
         if self.draining {
             size += 1u64 + ::buffa::types::BOOL_ENCODED_LEN as u64;
         }
+        if self.for_next != 0u32 {
+            size += 1u64 + ::buffa::types::uint32_encoded_len(self.for_next) as u64;
+        }
         ::buffa::saturate_size(size)
     }
     fn write_to(&self, _cache: &mut ::buffa::SizeCache, buf: &mut impl ::buffa::EncodeSink) {
@@ -2555,6 +2564,9 @@ impl ::buffa::Message for Status {
         }
         if self.draining {
             ::buffa::types::put_bool_field(4u32, self.draining, buf);
+        }
+        if self.for_next != 0u32 {
+            ::buffa::types::put_uint32_field(5u32, self.for_next, buf);
         }
     }
     fn merge_field(
@@ -2584,6 +2596,10 @@ impl ::buffa::Message for Status {
                 ::buffa::encoding::check_wire_type(tag, ::buffa::encoding::WireType::Varint)?;
                 self.draining = ::buffa::types::decode_bool(buf)?;
             }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(tag, ::buffa::encoding::WireType::Varint)?;
+                self.for_next = ::buffa::types::decode_uint32(buf)?;
+            }
             _ => {
                 ::buffa::encoding::skip_field_depth(tag, buf, ctx.depth())?;
             }
@@ -2595,6 +2611,7 @@ impl ::buffa::Message for Status {
         self.seconds_up = 0u32;
         self.memory_mb = 0u32;
         self.draining = false;
+        self.for_next = 0u32;
     }
 }
 impl ::buffa::text::TextFormat for Status {
@@ -2617,6 +2634,10 @@ impl ::buffa::text::TextFormat for Status {
             enc.write_field_name("draining")?;
             enc.write_bool(self.draining)?;
         }
+        if self.for_next != 0u32 {
+            enc.write_field_name("for_next")?;
+            enc.write_u32(self.for_next)?;
+        }
         ::core::result::Result::Ok(())
     }
     fn merge_text(
@@ -2631,6 +2652,7 @@ impl ::buffa::text::TextFormat for Status {
                 "seconds_up" => self.seconds_up = dec.read_u32()?,
                 "memory_mb" => self.memory_mb = dec.read_u32()?,
                 "draining" => self.draining = dec.read_bool()?,
+                "for_next" => self.for_next = dec.read_u32()?,
                 _ => dec.skip_value()?,
             }
         }

@@ -91,8 +91,10 @@ the same machine runs them, and each replacement has to keep them passing.
   are open, is tried again for some three seconds. After that the thread goes down with
   whatever needed it, so that nothing is kept of half a card, and the next game to want
   that card reads it again. A game that cannot go on without such a file, or whose diary is
-  the file, is given up as well, but its diary stays where it is for the next server. To
-  that one it is as if this one had been down from then on, so the diary is no older.
+  the file, is given up as well, but its diary stays where it is for the next server, unless
+  somebody ends the game before that. To that one it is as if this one had been down from
+  then on, so the diary is no older. By the bridge's protocol people can still leave such a
+  game, which is written down as in any other.
 - A diary says when its game has ended. For an hour it still comes back so that whoever was
   away can see how, but after those that are on, unless servers went down with them. One
   that will not, or that the server went down with, is deleted: nothing is lost. Only

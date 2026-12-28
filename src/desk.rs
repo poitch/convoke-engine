@@ -229,9 +229,9 @@ impl Desk {
         eyes.resize_with(seats.len() + 1, Eye::default);
         *self = Desk { seats: seats.into(), names: names.into(), passing: vec![Until::default(); seats.len()], eyes, open: self.open, secret, checking: self.checking, ..Default::default() };
     }
-    /// Whether there is a game to be followed here yet.
+    /// Whether there is anything to be followed here: a game, or why there is none.
     pub fn has_begun(&self) -> bool {
-        !self.seats.is_empty()
+        !self.seats.is_empty() || self.over.is_some()
     }
     fn bit(&self, eye: usize) -> Eyes {
         if eye < self.seats.len() { 1 << eye } else { WATCH }
@@ -990,6 +990,18 @@ pub mod tests {
             let players: Vec<_> = u.state.players.iter().map(|p| (p.id, p.name.as_deref().unwrap())).collect();
             assert_eq!((players, named(u)), (vec![(1, "ann"), (2, "bob")], vec![("ann", 1)]));
             assert_eq!((&u.over.winners[..], u.over.text.as_str()), (&[2][..], "bob won"));
+        }
+        // One that did not even get as far as that has nothing to be followed until it is given up.
+        let mut d = Desk::new(false);
+        let first = join(&mut d, 0);
+        assert!(!d.has_begun());
+        d.gone("it did not come back");
+        assert!(d.has_begun());
+        // Whoever comes now is told by the door that it is gone, and hears why.
+        let second = join(&mut d, 1);
+        d.gone("gone");
+        for heard in [first, second] {
+            assert_eq!(lock(&heard).iter().map(|u| (u.state.whole, u.over.text.as_str())).collect::<Vec<_>>(), [(true, "it did not come back")]);
         }
     }
 

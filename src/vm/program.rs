@@ -147,6 +147,9 @@ pub struct Program {
     files: FxHashMap<Sym, PathBuf>,
     packages: FxHashSet<Sym>,
     read: Mutex<FxHashSet<PathBuf>>,
+    /// The files of a package that classes with another name are in, by name. Only of those that were
+    /// asked for such a class.
+    strays: Mutex<FxHashMap<Sym, FxHashMap<Box<str>, Sym>>>,
     pub natives: FxHashMap<(Sym, Sym), Native>,
     pub data: super::host::Data,
 
@@ -210,6 +213,7 @@ impl Program {
             files,
             packages,
             read: Default::default(),
+            strays: Default::default(),
             natives: super::host::natives(),
             data: super::host::Data::new(roots),
 
@@ -311,20 +315,35 @@ impl Program {
     }
     /// A second class of some other file in the package, which nothing but its text gives away.
     pub fn stray(&self, package: Sym, n: Sym) -> Option<Cls> {
-        let line = format!("\nclass {n} ");
-        let mut near: Vec<&PathBuf> = self.files.iter().filter(|(f, _)| f.str().rsplit_once('.').is_some_and(|(p, _)| p == package.str())).map(|(_, p)| p).collect();
-        near.sort();
-        let path = near.into_iter().find(|p| disk::text(p).is_some_and(|t| t.contains(&line)))?;
-        self.locked(|| self.read_file(path));
-        self.known(intern(&format!("{package}.{n}")))
+        self.locked(|| {
+            let known = self.strays.lock().unwrap().contains_key(&package);
+            if !known {
+                let all = self.seconds(package);
+                self.strays.lock().unwrap().insert(package, all);
+            }
+            let file = *self.strays.lock().unwrap()[&package].get(n.str())?;
+            self.read_file(&self.files[&file]);
+            self.known(intern(&format!("{package}.{n}")))
+        })
+    }
+    /// Which file of a package each such class is in: the first, if there are several.
+    fn seconds(&self, package: Sym) -> FxHashMap<Box<str>, Sym> {
+        let mut near: Vec<_> = self.files.iter().filter(|(f, _)| f.str().rsplit_once('.').is_some_and(|(p, _)| p == package.str())).collect();
+        near.sort_by_key(|(_, p)| *p);
+        let mut all = FxHashMap::default();
+        for (f, path) in near {
+            for (name, _) in text(path).split("\nclass ").skip(1).filter_map(|t| t.split_once(' ')) {
+                all.entry(name.into()).or_insert(*f);
+            }
+        }
+        all
     }
 
     fn read_file(&self, path: &Path) {
         if self.read.lock().unwrap().contains(path) {
             return;
         }
-        let src = path.to_str().and_then(super::ours::java).map(String::from).or_else(|| disk::text(path));
-        let src = src.unwrap_or_else(|| disk::down(path, &"it was there when the engine started, and is not any more"));
+        let src = text(path);
         self.read.lock().unwrap().insert(path.to_path_buf());
         let stem = path.file_stem().map_or(String::new(), |s| format!(".{}", s.to_string_lossy()));
         let class = super::ours::PATCHES.iter().map(|p| p.class).find(|c| c.ends_with(&stem) && path.ends_with(format!("{}.java", c.replace('.', "/"))));
@@ -737,10 +756,16 @@ pub fn zero(t: Ct) -> V {
     }
 }
 
+/// What is in a file that was there when the engine started.
+fn text(path: &Path) -> String {
+    let ours = path.to_str().and_then(super::ours::java).map(String::from);
+    ours.or_else(|| disk::text(path)).unwrap_or_else(|| disk::down(path, &"it was there when the engine started, and is not any more"))
+}
+
 fn index(root: &Path, d: &Path, files: &mut FxHashMap<Sym, PathBuf>, packages: &mut FxHashSet<Sym>) {
     let mut any = false;
     for p in disk::list(d) {
-        if p.is_dir() {
+        if disk::is_dir(&p) {
             index(root, &p, files, packages);
         } else if p.extension().is_some_and(|x| x == "java") {
             let rel = p.strip_prefix(root).unwrap().with_extension("");
