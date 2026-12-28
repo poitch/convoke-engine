@@ -1839,4 +1839,14 @@ mod tests {
             }";
         assert_eq!(gives("Catches", body, &["first"]), ["its own"]);
     }
+
+    #[test]
+    fn a_text_is_taken_apart() {
+        let body = "
+            static String all(StringTokenizer t) { String s = \"\"; while (t.hasMoreTokens()) { s += \"[\" + t.nextToken() + \"]\"; } return s; }
+            static String parts() { return all(new StringTokenizer(\";a;;b c;\", \";\")); }
+            static String words() { return all(new StringTokenizer(\" a\\tb;c \")); }
+            static String none() { try { return new StringTokenizer(\"\", \";\").nextToken(); } catch (NoSuchElementException e) { return \"none\"; } }";
+        assert_eq!(gives("Apart", body, &["parts", "words", "none"]), ["[a][b c]", "[a][b;c]", "none"]);
+    }
 }

@@ -10,7 +10,7 @@
 //!
 //! With somewhere to write diaries, a game outlives the server: the next one started there makes
 //! every game that was on again, and shows its players the table and the open question.
-use crate::squash::{squash, unsquash};
+use crate::squash::{self, squash, unsquash};
 use crate::desk::{lock, Desk, Out};
 use crate::diary::{self, Diary, Keys, Move, Place, Start};
 use crate::door;
@@ -56,6 +56,7 @@ const COMING: &str = "this game is coming back after the server went down; try a
 pub const CLOSED: &str = "this game is not open to spectators";
 const GONE: &str = "its table is gone";
 pub const LOST: &str = "This game could not be brought back after the server went down";
+pub const STOPPED: &str = "The game was stopped";
 pub const NAME: &str = "a player's name has up to 60 letters, and no <, > or &";
 /// The questions, and the two messages that say there is none.
 const PROMPTS: &[&str] = &[
@@ -134,16 +135,15 @@ struct Kept {
     /// All of that written small, while the game sleeps.
     small: Option<Box<[u8]>>,
 }
+/// Stands for a text that is not there. No text is written like that.
+const NONE: &[u8] = &[0xFF];
 impl Kept {
     fn close(&mut self) {
         if self.small.is_some() {
             return;
         }
         let mut all = vec![];
-        let mut put = |x: Option<&str>| {
-            all.extend(x.map_or(u32::MAX, |x| x.len() as u32).to_le_bytes());
-            all.extend(x.unwrap_or("").as_bytes());
-        };
+        let mut put = |x: Option<&str>| squash::put(&mut all, x.map_or(NONE, str::as_bytes));
         // Views next to views, so that each is written as what is new since the one before.
         self.shown.keys().for_each(|u| put(Some(u)));
         put(None);
@@ -158,17 +158,11 @@ impl Kept {
     fn open(&mut self) -> &mut Kept {
         let Some(z) = self.small.take() else { return self };
         let all = unsquash(&z);
-        let mut b = &all[..];
-        let mut next = || {
-            let (n, rest) = b.split_first_chunk::<4>()?;
-            let n = u32::from_le_bytes(*n);
-            let (x, rest) = rest.split_at(if n == u32::MAX { 0 } else { n as usize });
-            b = rest;
-            Some((n != u32::MAX).then(|| Arc::<str>::from(std::str::from_utf8(x).unwrap())))
-        };
-        let users: Vec<Arc<str>> = std::iter::from_fn(|| next().unwrap()).collect();
-        self.shown = users.iter().map(|u| (u.to_string(), Shown { view: next().unwrap(), prompt: next().unwrap(), answered: next().unwrap().is_some() })).collect();
-        self.log = std::iter::from_fn(next).flatten().collect();
+        let mut texts = squash::parts(&all).map(|x| (x != NONE).then(|| Arc::<str>::from(std::str::from_utf8(x).unwrap())));
+        let mut next = || texts.next().unwrap();
+        let users: Vec<Arc<str>> = std::iter::from_fn(&mut next).collect();
+        self.shown = users.iter().map(|u| (u.to_string(), Shown { view: next(), prompt: next(), answered: next().is_some() })).collect();
+        self.log = texts.flatten().collect();
         self
     }
 }
@@ -658,8 +652,9 @@ impl Server {
         }
     }
     fn lost(&self, t: &Arc<Table>, why: &str) {
-        eprintln!("[engine] game {} is lost: {why}", lock(&t.game).as_deref().unwrap_or(""));
+        // Whoever removed its table took the diary as well, and then nothing is lost.
         if let Some(d) = lock(&t.diary).take() {
+            eprintln!("[engine] game {} is lost: {why}", lock(&t.game).as_deref().unwrap_or(""));
             aside(&d.path, "lost");
         }
         t.away.store(false, Ordering::SeqCst);
@@ -669,10 +664,16 @@ impl Server {
         self.stopped(t, LOST);
         self.drop_table(t);
     }
+    /// Tells everyone that a game ends here, and why. That is because its table was removed if it was,
+    /// whatever happened to the game afterwards. By the old protocol nobody hears of that but the owner.
     fn stopped(&self, t: &Table, why: &str) {
         t.over.store(true, Ordering::Relaxed);
+        let removed = !lock(&self.tables).contains_key(&t.id);
         if t.keys.is_some() {
-            return lock(&t.desk).gone(why);
+            return lock(&t.desk).gone(if removed { STOPPED } else { why });
+        }
+        if removed {
+            return;
         }
         let seats = lock(&t.seats).clone();
         let data = json!({"message": why}).to_string();
@@ -758,11 +759,11 @@ impl Server {
             t.away.store(true, Ordering::SeqCst);
             match self.take_back(t, at).and_then(|size| self.again(t, size, false)) {
                 Ok(l) => {
-                    let data = quoted("The rules engine could not carry that out");
+                    let data = quoted(live::FAILED);
                     let l = live.insert(l);
                     self.returned(t, l);
                     if t.keys.is_some() {
-                        return l.sorry("The rules engine could not carry that out");
+                        return l.sorry(live::FAILED);
                     }
                     lock(&t.seats).clone().iter().filter(|x| x.2.is_none()).for_each(|x| self.callback(t, &x.0, "GAME_ERROR", &data));
                     return;
@@ -950,6 +951,9 @@ impl Server {
         if let Some(d) = lock(&t.diary).take() {
             self.done_with(&d.path);
         }
+        // Its game was coming back, and need not any more.
+        let waiting = std::mem::take(&mut *lock(&t.waiting));
+        waiting.into_iter().for_each(|w| (w.reply)(Err(GONE.into())));
     }
     /// Takes a table away with whatever is at it. If its game is still in line to begin, it does, and
     /// what comes of that is taken away as well.
@@ -1001,6 +1005,24 @@ impl Server {
             }
             "leaveTable" => match self.user(&r).and_then(|u| Ok((u, self.table(&r)?))) {
                 Ok((u, t)) => self.leave(u, t, false, reply),
+                Err(e) => reply(Err(e)),
+            },
+            "removeTable" => match self.user(&r).and_then(|u| Ok((u, self.table(&r)?))) {
+                Ok((u, t)) if t.owner != u => reply(Ok(json!({"done": false, "error": "only the owner of a table can remove it"}).to_string())),
+                Ok((_, t)) => {
+                    self.close(&t);
+                    // With its game, for whoever knows only that, such as a router.
+                    let done = |t: &Table| match lock(&t.game).as_ref() {
+                        Some(g) => json!({"done": true, "gameId": g}).to_string(),
+                        None => json!({"done": true}).to_string(),
+                    };
+                    if lock(&t.game).is_some() {
+                        return reply(Ok(done(&t)));
+                    }
+                    // It may be about to begin, and nobody is to hear of that after they hear that it is gone.
+                    let it = t.clone();
+                    self.at(&t, move |_| reply(Ok(done(&it))));
+                }
                 Err(e) => reply(Err(e)),
             },
             "snapshot" => self.snapshot(peer, &r, reply),
@@ -1073,14 +1095,6 @@ impl Server {
                 Ok(json!({"gameTypes": games, "deckTypes": game::DECKS.iter().map(|d| d.0).collect::<Vec<_>>()}))
             }
             "createTable" => self.create(r),
-            "removeTable" => {
-                let (u, t) = (self.user(r)?, self.table(r)?);
-                if t.owner != u {
-                    return Ok(json!({"done": false, "error": "only the owner of a table can remove it"}));
-                }
-                self.close(&t);
-                done()
-            }
             "watch" | "stopWatching" => {
                 let (u, t) = (self.user(r)?, self.game(r)?);
                 if !t.watchable {
@@ -1272,11 +1286,12 @@ impl Server {
         // The game has the cards now.
         lock(&t.seats).iter_mut().for_each(|s| s.1 = Deck::default());
         lock(&self.games).insert(id.clone(), t.clone());
-        *lock(&t.game) = Some(id.clone());
         for u in users.iter().filter(|_| t.keys.is_none()) {
             let data = json!({"currentTableId": t.id, "gameId": id, "playerId": l.player(u), "time": 0, "flag": false}).to_string();
             self.callback(t, u, "START_GAME", &data);
         }
+        // Whoever finds it here can rely on that everyone was told.
+        *lock(&t.game) = Some(id);
         *live = Some(l);
         Ok(())
     }
@@ -1579,6 +1594,50 @@ mod tests {
         go.send(()).unwrap();
         let Some(proto::packet::What::Update(u)) = c.packet(Instant::now() + Duration::from_secs(10)).unwrap() else { panic!("nothing is said") };
         assert_eq!((u.game, u.over.text.as_str()), (1, "broken"));
+    }
+
+    #[test]
+    fn a_game_is_not_lost_if_its_table_was_removed_before_it_came_back() {
+        let s = Server::new(Program::new(&[]), Config { threads: 1, ..Default::default() }).unwrap();
+        let said: Arc<Mutex<Vec<Value>>> = Default::default();
+        let out = said.clone();
+        lock(&s.peers).push((1, Arc::new(move |b: Arc<[u8]>| lock(&out).push(serde_json::from_slice(&b).unwrap()))));
+        let dir = std::env::temp_dir().join(format!("diaries-lost-{}", std::process::id()));
+        for (removed, keys) in [(false, false), (true, false), (false, true), (true, true)] {
+            let keys = keys.then(|| Keys { open: false, seats: vec!["ann's".into()], watch: "watch".into(), token: String::new() });
+            let place = Place { table: ids::new(""), game: ids::new(""), chat: String::new(), owner: "ann".into(), watchable: false, keys };
+            let mut t = Table::new(place, Rules::commander(2), 1, 0, String::new());
+            t.seats = Mutex::new(vec![("ann".into(), Deck::default(), None)]);
+            // There is nothing in this diary to bring a game back from.
+            t.diary = Mutex::new(Some(Diary::at(dir.join("no.jsonl"))));
+            t.left = Mutex::new(Some(Left { size: 0, careful: false }));
+            let t = Arc::new(t);
+            lock(&s.tables).insert(t.id.clone(), t.clone());
+            lock(&t.desk).begin(&[1], &["ann".into()], 0);
+            let heard = crate::desk::tests::join(&mut lock(&t.desk), 0);
+            // Somebody has asked for the game meanwhile, and is told as soon as it is known.
+            let told: Arc<Mutex<Vec<String>>> = Default::default();
+            let out = told.clone();
+            lock(&t.waiting).push(Waiting { since: Instant::now(), user: "ann".into(), reply: Box::new(move |r| lock(&out).push(r.unwrap_err())) });
+            if removed {
+                s.drop_table(&t);
+                assert_eq!(*lock(&told), [GONE]);
+            }
+            s.restore(&t);
+            assert_eq!(lock(&told).len(), 1);
+            assert!(t.over.load(Ordering::Relaxed) && !t.away() && lock(&s.tables).is_empty());
+            let by_old = std::mem::take(&mut *lock(&said)).into_iter().map(|e| format!("{} {}", e["method"], e["data"]["message"]));
+            let all: Vec<String> = by_old.chain(lock(&heard).iter().map(|u| u.over.text.clone())).collect();
+            let want = match (removed, t.keys.is_some()) {
+                (false, false) => vec![format!("\"GAME_OVER\" \"{LOST}\"")],
+                // Its owner has the reply to what they asked for.
+                (true, false) => vec![],
+                (false, true) => vec![LOST.to_string()],
+                (true, true) => vec![STOPPED.to_string()],
+            };
+            assert_eq!(all, want);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::ids::random;
 use crate::live::Live;
 use crate::post::{same, sender};
 use crate::proto::{self, packet, reply, request::What, Code, Deck, Packet, Reply, Request};
-use crate::server::{Server, Table, NAME};
+use crate::server::{Server, Table, NAME, STOPPED};
 use buffa::Message;
 use std::collections::HashMap;
 use std::io::{BufReader, Read};
@@ -361,7 +361,7 @@ impl Client {
             Some(What::Stop(x)) => {
                 hosts()?;
                 let t = s.played(&x.game).ok_or_else(|| (Code::CODE_NO_GAME, s.none("game", &x.game)))?;
-                s.at(&t, |live| if let Some(l) = live { l.stop("The game was stopped") });
+                s.at(&t, |live| if let Some(l) = live { l.stop(STOPPED) });
                 s.close(&t);
                 Ok(Some(None))
             }

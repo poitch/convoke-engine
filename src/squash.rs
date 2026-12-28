@@ -27,6 +27,20 @@ fn take(b: &mut &[u8]) -> usize {
     }
 }
 
+/// Puts these bytes behind the others, so that `parts` can tell them apart again.
+pub fn put(all: &mut Vec<u8>, part: &[u8]) {
+    all.extend((part.len() as u32).to_le_bytes());
+    all.extend(part);
+}
+pub fn parts(mut b: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let (n, rest) = b.split_first_chunk::<4>()?;
+        let part;
+        (part, b) = rest.split_at(u32::from_le_bytes(*n) as usize);
+        Some(part)
+    })
+}
+
 pub fn squash(b: &[u8]) -> Box<[u8]> {
     let mut out = vec![];
     num(&mut out, b.len());
@@ -107,5 +121,14 @@ mod tests {
         let same = vec![7u8; 100_000];
         assert!(squash(&same).len() < 20);
         assert_eq!(unsquash(&squash(&same)), same);
+    }
+
+    #[test]
+    fn parts_are_told_apart() {
+        for all in [vec![], vec![vec![]], vec![vec![1, 0, 0, 0], vec![], vec![9; 300], vec![], vec![]]] {
+            let mut b = vec![];
+            all.iter().for_each(|x: &Vec<u8>| put(&mut b, x));
+            assert_eq!(parts(&b).collect::<Vec<_>>(), all);
+        }
     }
 }

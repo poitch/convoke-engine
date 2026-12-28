@@ -1,7 +1,7 @@
 //! Making a waiting game small: its objects are moved together, so that none of the room they were
 //! made in is left over, and the turns it could be taken back to are written down as bytes.
 use super::*;
-use crate::squash::{squash, unsquash};
+use crate::squash::{parts, put, squash, unsquash};
 
 /// An object, and everything that was reached through it alone, written small.
 pub struct Frozen {
@@ -642,21 +642,13 @@ impl Heap {
             }
         }
         let mut all = vec![];
-        for x in &texts.own {
-            all.extend((x.len() as u32).to_le_bytes());
-            all.extend(x.as_bytes());
-        }
+        texts.own.iter().for_each(|x| put(&mut all, x.as_bytes()));
         self.asleep = Some(Box::new(Asleep { held, turns, lent, texts: squash(&all), bytes: squash(&out), n, statics }));
     }
     pub fn wake(&mut self) {
         let Some(mut z) = self.asleep.take() else { return };
         let all = unsquash(&z.texts);
-        let (mut b, mut texts) = (&all[..], vec![]);
-        while let Some((n, rest)) = b.split_first_chunk::<4>() {
-            let (x, rest) = rest.split_at(u32::from_le_bytes(*n) as usize);
-            texts.push(Arc::new(String::from_utf8(x.to_vec()).unwrap()));
-            b = rest;
-        }
+        let texts: Vec<_> = parts(&all).map(|x| Arc::new(String::from_utf8(x.to_vec()).unwrap())).collect();
         for (t, i, x) in &z.lent {
             Arc::get_mut(&mut z.turns[*t as usize]).unwrap().held[*i as usize] = V::Str(texts[*x as usize].clone());
         }

@@ -374,16 +374,19 @@ message Player {
 message Object {
   uint32 id = 1;
   optional Zone zone = 2;
-  // Its Card. 0 for one you see only the back of.
+  // Its Card. For one you see only the back of it is 0 in exile, and on the battlefield or the stack a card
+  // without a name: that is what a face-down permanent or spell is.
   optional uint32 card = 3;
   optional uint32 owner = 4;
   // For a spell or an ability, whoever cast or activated it.
   optional uint32 controller = 5;
   // Higher the later it came to its zone, or was shuffled into its place there. The top of the stack or a
-  // graveyard has the highest.
+  // graveyard has the highest. Cards of another player's hand that you are shown at the same time are in the
+  // order of their names instead, so as not to tell which was drawn last, unless you watch an open game.
   optional uint32 order = 6;
   optional bool tapped = 7;
-  // Came under its controller's control this turn.
+  // Has not been its controller's since their latest turn began, and has no haste. If it is a creature, it
+  // cannot attack or be tapped for a cost with {T}.
   optional bool sick = 8;
   optional bool face_down = 9;
   optional bool transformed = 10;

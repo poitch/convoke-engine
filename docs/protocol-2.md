@@ -147,8 +147,9 @@ that changes that. An `Answer` picks any of them by number.
 - **Several picks** are one answer: all attackers with whom each attacks, or all three targets. XMage
   asks about them one by one, and the engine answers for the player until it is done or something
   comes up that they were not asked.
-- **`PAY`** says what is left to pay, for what, and lists only sources that help, one choice for each
-  ability and colour. No second and third question. What was picked and is not needed any more is not used.
+- **`PAY`** says what is left to pay, for what, and lists only sources that help, or all that can be used
+  if none does. One choice for each ability and colour, and no second and third question. What was picked
+  and is not needed any more is not used.
 - An answer to a question that has gone by is refused by its number. After a crash the same question comes
   again with other ids, so an answer also says in which `stream` it was read.
 - **Taking back** what was done last, such as making mana, is a choice like the others, for as long as

@@ -323,9 +323,12 @@ fn early(addr: &str, seats: &[Seat], seed: u64) -> Res<String> {
         w.ask(j)?;
     }
     w.tell(json!({"op": "startMatch", "user": names[0], "tableId": table}))?;
-    w.ask(json!({"op": "removeTable", "user": names[0], "tableId": table}))?;
+    let said = w.ask(json!({"op": "removeTable", "user": names[0], "tableId": table}))?;
     let e = w.event("the start of the game", 20, |e| of(e, "method") == "START_GAME" && of(e, "user") == names[0])?;
     let (until, game) = (Instant::now() + Duration::from_secs(10), &e["data"]["gameId"]);
+    if said["gameId"] != *game {
+        return Err(format!("its owner is told {said} of {game}"));
+    }
     loop {
         match w.ask(json!({"op": "snapshot", "user": names[0], "gameId": game})) {
             Err(e) if e.contains("no game") => return Ok(String::new()),

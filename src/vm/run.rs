@@ -325,7 +325,10 @@ impl Vm {
             return Out::Ask;
         }
         self.events.clear();
-        self.go()
+        let out = self.go();
+        // All of that was told when it was first asked, and nothing of what comes next was.
+        self.delivered = self.events.len();
+        out
     }
     fn go(&mut self) -> Out {
         self.nest = 0;
@@ -2342,6 +2345,63 @@ mod tests {
         assert_eq!(uuid_text(uuid_parse(fixed).unwrap()), fixed);
         assert_ne!(uuid_text(1)[..3], uuid_text(2)[..3]);
         assert_eq!(uuid_parse("not an id"), None);
+    }
+
+    #[test]
+    fn a_move_that_was_taken_back_does_not_swallow_what_the_next_one_tells() {
+        let dir = std::env::temp_dir().join(format!("java-Asks-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("t")).unwrap();
+        let java = "package t;
+            import java.util.*;
+            public class Asks {
+                void tell(String kind, String text) {}
+                int answer() { return 0; }
+                int ask(String text) { tell(\"ask\", text); return answer(); }
+                int go() {
+                    ask(\"first\");
+                    Arrays.asList(\"one\", \"two\").forEach(x -> {
+                        int n = ask(x);
+                        tell(\"log\", x + \" is \" + n);
+                        if (n < 0) {
+                            tell(\"log\", \"which\");
+                            tell(\"log\", \"cannot be\");
+                            throw new IllegalStateException(\"no\");
+                        }
+                    });
+                    return 7;
+                }
+            }";
+        std::fs::write(dir.join("t/Asks.java"), java).unwrap();
+        let mut prog = Program::new(&[dir.clone()]);
+        let natives = &mut Arc::get_mut(&mut prog).unwrap().natives;
+        natives.insert((intern("t.Asks"), intern("tell")), |vm, _, a| {
+            let kind = intern(&vm.str(&a[0])?);
+            vm.emit(kind, vec![a[1].clone()]).map(|_| V::Null)
+        });
+        natives.insert((intern("t.Asks"), intern("answer")), |vm, _, _| match vm.take_answer()? {
+            Answer::Int(n) => Ok(V::Int(n)),
+            _ => Err(vm.fatal("not a number")),
+        });
+        let mut vm = Vm::new(prog);
+        let c = vm.prog.find_str("t.Asks").unwrap();
+        let it = vm.construct(c, &[]).unwrap_or_else(|e| panic!("{}", vm.describe(&e)));
+        vm.roots.push(it.clone());
+        let news = |vm: &mut Vm| vm.news().into_iter().map(|e| vm.str(&e.args[0]).unwrap().to_string()).collect::<Vec<_>>();
+        assert!(matches!(vm.start(&it, intern("go"), &[]), Out::Ask) && vm.was_clean);
+        assert_eq!(news(&mut vm), ["first"]);
+        // From here on it asks in the middle of what a list does, which has to begin again for each answer.
+        assert!(matches!(vm.answer(Answer::Int(1)), Out::Ask) && !vm.was_clean);
+        assert_eq!(news(&mut vm), ["one"]);
+        for (n, late, then) in [(2, false, &["one is 2", "two"][..]), (3, true, &["two is 3"])] {
+            // One answer that comes to nothing, with more to tell than the next or with nothing at all.
+            let out = if late { vm.late(Answer::Int(n)) } else { vm.answer(Answer::Int(-1)) };
+            assert!(matches!(out, Out::Fail(_)));
+            assert_eq!(news(&mut vm).len(), if late { 0 } else { 3 });
+            assert!(matches!(vm.retreat(), Out::Ask) && news(&mut vm).is_empty());
+            let out = vm.answer(Answer::Int(n));
+            assert_eq!((matches!(out, Out::Done(V::Int(7))), &news(&mut vm)[..]), (late, &then.iter().map(|x| x.to_string()).collect::<Vec<_>>()[..]));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

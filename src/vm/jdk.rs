@@ -391,6 +391,11 @@ pub fn construct(vm: &mut Vm, cls: Cls, a: &[V]) -> R<V> {
         c::FutureTask => return Ok(vm.alloc(cls, vec![a[0].clone(), V::Null, V::Null], Base::None)),
         c::ThreadPoolExecutor | c::Date | c::SimpleDateFormat | c::Random | c::ReentrantLock | c::Thread | c::Object | c::File => return Ok(v),
         c::StringJoiner => return Ok(vm.alloc(cls, a.to_vec(), Base::List(Thin::new()))),
+        c::StringTokenizer => {
+            let (text, ends) = (vm.str(&a[0])?, a.get(1).map_or(Ok(" \t\n\r\x0C".into()), |x| vm.str(x))?);
+            let parts = text.split(|x| ends.contains(x)).filter(|x| !x.is_empty()).map(V::str).collect();
+            return Ok(vm.alloc(cls, vec![], Base::Iter(Box::new((parts, 0, V::Null, 0)))));
+        }
         _ => {}
     }
     super_init(vm, &v, a)?;
@@ -925,6 +930,14 @@ fn object(vm: &mut Vm, recv: &V, h: H, name: Sym, a: &[V]) -> R<V> {
         Base::Set(..) | Base::View(..) => return set(vm, recv, h, name, a),
         Base::Map(..) => return map(vm, recv, h, name, a),
         Base::Sb(_) => return builder(vm, recv, h, name, a),
+        Base::Iter(_) if cls == c::StringTokenizer => {
+            let name = match name.str() {
+                "hasMoreTokens" => s::hasNext,
+                "nextToken" => s::next,
+                _ => name,
+            };
+            return iter(vm, h, name, a);
+        }
         Base::Iter(_) => return iter(vm, h, name, a),
         Base::None | Base::Frozen(_) => {}
     }

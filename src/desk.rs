@@ -9,7 +9,7 @@ use crate::game::Question;
 use crate::ids::random;
 use crate::proto::{event::Kind, Ask, Event, Object, Over, Player, State, Until, Update, Words, Zone};
 use crate::see::{self, Eyes, Known, Moment, Reader, Seen, WATCH};
-use crate::squash::{num, squash, unsquash};
+use crate::squash::{self, num, squash, unsquash};
 use crate::state;
 use crate::vm::run::{id_parse, Vm, R};
 use crate::vm::value::V;
@@ -353,6 +353,7 @@ impl Desk {
     /// The game is gone, without there being anything more to see of it.
     pub fn gone(&mut self, why: &str) {
         self.wake();
+        self.told();
         if self.over.is_none() {
             self.end(vec![], why);
         }
@@ -362,7 +363,7 @@ impl Desk {
                 continue;
             }
             e.over = true;
-            let mut u = Update { no_ask: e.asked.take().is_some(), ..Default::default() };
+            let mut u = Update { no_ask: e.asked.take().is_some(), events: e.new_lines(), ..Default::default() };
             if e.stream == 0 {
                 e.begin(&self.seats, self.log.len());
                 (e.over, u.events) = (true, e.told(&self.log));
@@ -528,26 +529,21 @@ impl Desk {
         let mut number = |id: u32| numbers.get(&id).copied().unwrap_or(0);
         state::renumber(&mut new, &mut number);
         state::trim(&mut new);
-        let mut u = Update::default();
+        let ask = open.map(|(o, q)| {
+            let mut a = Ask { q, ..o.ask.clone() };
+            state::renumber_ask(&mut a, &mut number);
+            a
+        });
+        let mut u = Update { events: if fresh { e.told(&self.log) } else { e.new_lines() }, ..Default::default() };
         if fresh {
             u.state = State { cards, ..new.clone() }.into();
-            u.events = e.told(&self.log);
         } else {
             let mut d = state::since(&e.now, &new);
             if !cards.is_empty() {
                 d.get_or_insert_default().cards = cards;
             }
             u.state = d.map_or(Default::default(), Into::into);
-            u.events = e.news.iter().map(|x| e.line(x, e.last)).collect();
         }
-        e.news.clear();
-        e.given.extend(std::iter::repeat_n(e.last, std::mem::take(&mut e.behind)));
-        e.given.drain(..e.given.len().saturating_sub(LOG));
-        let ask = open.map(|(o, q)| {
-            let mut a = Ask { q, ..o.ask.clone() };
-            state::renumber_ask(&mut a, &mut number);
-            a
-        });
         if ask != e.asked {
             match &ask {
                 Some(a) => u.ask = a.clone().into(),
@@ -555,7 +551,7 @@ impl Desk {
             }
         }
         if let Some(o) = self.over.as_ref().filter(|_| !e.over) {
-            u.over = over(o, numbers).into();
+            u.over = over(o, &e.numbers).into();
             e.over = true;
         }
         let passing = self.passing.get(i).copied().unwrap_or_default();
@@ -578,10 +574,7 @@ impl Desk {
             return;
         }
         let mut all = vec![];
-        let mut put = |b: &[u8]| {
-            all.extend((b.len() as u32).to_le_bytes());
-            all.extend(b);
-        };
+        let mut put = |b: &[u8]| squash::put(&mut all, b);
         let list = |x: &mut dyn Iterator<Item = u32>| x.flat_map(u32::to_le_bytes).collect::<Vec<u8>>();
         put(&Update { events: std::mem::take(&mut self.log).into(), ..Default::default() }.encode_to_vec());
         put(&list(&mut std::mem::take(&mut self.came).into_iter().flat_map(|(a, b)| [a, b.0 as u32, b.1])));
@@ -598,26 +591,21 @@ impl Desk {
     fn wake(&mut self) {
         let Some(z) = self.small.take() else { return };
         let all = unsquash(&z);
-        let mut b = &all[..];
-        let mut next = || {
-            let (n, rest) = b.split_first_chunk::<4>()?;
-            let (x, rest) = rest.split_at(u32::from_le_bytes(*n) as usize);
-            b = rest;
-            Some(x)
-        };
+        let mut kept = squash::parts(&all);
+        let mut next = || kept.next().unwrap();
         let list = |x: &[u8]| x.chunks_exact(4).map(|n| u32::from_le_bytes(n.try_into().unwrap())).collect::<Vec<_>>();
-        self.log = Update::decode_from_slice(next().unwrap()).unwrap_or_default().events.into();
-        self.came = list(next().unwrap()).chunks_exact(3).map(|x| (x[0], (x[1] as i32, x[2]))).collect();
+        self.log = Update::decode_from_slice(next()).unwrap_or_default().events.into();
+        self.came = list(next()).chunks_exact(3).map(|x| (x[0], (x[1] as i32, x[2]))).collect();
         for e in self.eyes.iter_mut().filter(|e| e.stream != 0) {
-            let pairs: Vec<(u32, u32)> = list(next().unwrap()).chunks_exact(2).map(|x| (x[0], x[1])).collect();
+            let pairs: Vec<(u32, u32)> = list(next()).chunks_exact(2).map(|x| (x[0], x[1])).collect();
             let mut parts = pairs.split(|p| p.0 == 0);
             let mut part = || parts.next().unwrap_or(&[]).iter().copied().collect();
             (e.numbers, e.cards) = (part(), part());
-            e.came = list(next().unwrap()).chunks_exact(3).map(|x| (x[0], (x[1], x[2]))).collect();
-            e.given = list(next().unwrap()).into();
-            e.now = State::decode_from_slice(next().unwrap()).unwrap_or_default();
+            e.came = list(next()).chunks_exact(3).map(|x| (x[0], (x[1], x[2]))).collect();
+            e.given = list(next()).into();
+            e.now = State::decode_from_slice(next()).unwrap_or_default();
         }
-        self.known.wake(std::iter::from_fn(next));
+        self.known.wake(kept);
     }
 }
 
@@ -645,6 +633,12 @@ impl Eye {
     fn told(&self, log: &VecDeque<Event>) -> Vec<Event> {
         let n = log.len().saturating_sub(self.behind);
         log.iter().take(n).zip(self.given.iter().skip(self.given.len().saturating_sub(n))).map(|(x, last)| self.line(x, *last)).collect()
+    }
+    /// What has been said since anybody here was last told anything, which they are now.
+    fn new_lines(&mut self) -> Vec<Event> {
+        self.given.extend(std::iter::repeat_n(self.last, std::mem::take(&mut self.behind)));
+        self.given.drain(..self.given.len().saturating_sub(LOG));
+        std::mem::take(&mut self.news).iter().map(|x| self.line(x, self.last)).collect()
     }
     /// A line as it is told here. What it names has its number, if that is not a later one than `last`:
     /// what got one since may have come out of a hand or a library, and nobody can tell that it was in there.
@@ -708,7 +702,7 @@ fn over(o: &Over, numbers: &FxHashMap<u32, u32>) -> Over {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::proto::{packet::What, Packet};
     use crate::vm::run::id_text;
@@ -757,7 +751,7 @@ mod tests {
     }
 
     /// Somebody at this eye, and the updates they are sent.
-    fn join(d: &mut Desk, eye: usize) -> Arc<Mutex<Vec<Update>>> {
+    pub fn join(d: &mut Desk, eye: usize) -> Arc<Mutex<Vec<Update>>> {
         let heard: Arc<Mutex<Vec<Update>>> = Default::default();
         let to = heard.clone();
         let out: Out = Arc::new(move |p| match Packet::decode_from_slice(&p[4..]).unwrap().what {
@@ -890,6 +884,29 @@ mod tests {
             assert_eq!((players, named(u)), (vec![(1, "ann"), (2, "bob")], vec![("ann", 1)]));
             assert_eq!((&u.over.winners[..], u.over.text.as_str()), (&[2][..], "bob won"));
         }
+    }
+
+    #[test]
+    fn whoever_follows_a_game_as_it_breaks_is_told_the_last_that_was_said() {
+        let mut d = Desk::new(false);
+        d.begin(&[7, 8], &["ann".into(), "bob".into()], 0);
+        let first = join(&mut d, 0);
+        d.look(0, 1, &Moment::of(Default::default(), vec![]), None);
+        lock(&first).clear();
+        d.tell(Kind::KIND_LOG, "<font color='#20B2AA'>ann</font> does something", None);
+        d.tell(Kind::KIND_ERROR, "a word", Some(7));
+        // What is said in a loop is held back for a while.
+        d.round("ann");
+        d.tell(Kind::KIND_LOG, "and again", None);
+        d.gone("broken");
+        let said = |u: &Update| u.events.iter().map(|e| e.words.iter().map(|w| w.text.as_str()).collect::<String>()).collect::<Vec<_>>();
+        let heard = std::mem::take(&mut *lock(&first));
+        assert_eq!((heard.len(), said(&heard[0]), named(&heard[0])), (1, vec!["ann does something".to_string(), "a word".into(), "and again".into()], vec![("ann", 1)]));
+        // Somebody who only comes now has it from the log, without what was for one of them alone.
+        let later = join(&mut d, 0);
+        let later = &lock(&later)[0];
+        assert_eq!(said(later), ["ann does something", "and again"]);
+        assert_eq!([&heard[0], later].map(|u| u.over.text.as_str()), ["broken"; 2]);
     }
 
     #[test]

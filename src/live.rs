@@ -300,7 +300,7 @@ fn question(vm: &mut Vm, game: &V, q: &Question, seat: u32, view: &str) -> R<(&'
 /// Tells everyone what the game reports while it runs.
 fn hear(vm: &mut Vm, game: &V, room: &Mutex<Room>, send: &Send, kind: Sym, a: &[V]) -> R<()> {
     let (viewers, quiet, clock) = {
-        let r = room.lock().unwrap();
+        let r = lock(&room);
         (r.viewers.clone(), r.quiet, r.clock)
     };
     let text = a.iter().find_map(|x| if let V::Str(t) = x { Some(t.clone()) } else { None });
@@ -389,6 +389,9 @@ fn trips(answer: &str) -> bool {
 }
 /// How a game ends that the engine cannot go on with.
 pub const BROKEN: &str = "Game stopped by an error";
+/// What the players hear of a move that comes to nothing. Then a colon and why, unless it brought down
+/// the thread that it was made on.
+pub const FAILED: &str = "The rules engine could not carry that out";
 /// Why a game ends that nobody is left in to answer anything. The computers would go on for a long time.
 pub const DESERTED: &str = "Only computers were left in the game";
 /// Whether that is so. With one of them left, the game is about to end with a winner.
@@ -479,7 +482,7 @@ impl Live {
         self.seat(user).map(|p| self.game.vm.id_text(p))
     }
     fn seat(&self, user: &str) -> Option<u32> {
-        self.room.lock().unwrap().viewers.iter().find(|w| w.user == user).and_then(|w| w.player)
+        lock(&self.room).viewers.iter().find(|w| w.user == user).and_then(|w| w.player)
     }
     /// What its server calls this game.
     pub fn call(&mut self, name: String) {
@@ -490,7 +493,7 @@ impl Live {
     }
     /// Shows nobody anything from here on, while the past is made again. `loud` is the way back.
     pub fn quiet(&mut self) {
-        self.room.lock().unwrap().quiet = true;
+        lock(&self.room).quiet = true;
         self.game.vm.hurry = true;
         if let Some(d) = &self.desk {
             lock(d).quiet = true;
@@ -498,14 +501,14 @@ impl Live {
     }
     /// Says when what comes next happened.
     pub fn at(&mut self, when: Option<u64>) {
-        self.room.lock().unwrap().clock = when;
+        lock(&self.room).clock = when;
         if let Some(d) = &self.desk {
             lock(d).clock = when;
         }
     }
     /// Shows everyone the game as it is now, with the open question or how it ended.
     pub fn loud(&mut self) {
-        let mut r = self.room.lock().unwrap();
+        let mut r = lock(&self.room);
         (r.quiet, r.clock) = (false, None);
         drop(r);
         self.game.vm.hurry = false;
@@ -545,7 +548,7 @@ impl Live {
         }
     }
     fn views(&mut self, all: &[Viewer], asked: Option<u32>) -> Vec<String> {
-        if self.desk.is_some() || self.room.lock().unwrap().quiet {
+        if self.desk.is_some() || lock(&self.room).quiet {
             return vec![String::new(); all.len()];
         }
         self.aside(|vm, game| views(vm, game, all, asked)).unwrap_or_else(|e| {
@@ -556,7 +559,7 @@ impl Live {
     /// Sends everyone the same kind of message, each with their own view in it. One that would be
     /// nothing but a view that could not be made is not sent.
     fn tell(&mut self, method: &str, data: impl Fn(String) -> String) {
-        if self.desk.is_some() || self.room.lock().unwrap().quiet {
+        if self.desk.is_some() || lock(&self.room).quiet {
             return;
         }
         let all = self.everyone();
@@ -568,7 +571,7 @@ impl Live {
         }
     }
     fn everyone(&self) -> Vec<Viewer> {
-        self.room.lock().unwrap().viewers.clone()
+        lock(&self.room).viewers.clone()
     }
     fn say(&mut self, user: &str, text: &str, color: &str, kind: &str) {
         if self.desk.is_some() {
@@ -578,7 +581,7 @@ impl Live {
             let t = host::call_static(vm, "mage.util.CardUtil", "getTurnInfo", std::slice::from_ref(g))?;
             vm.str(&t)
         }).ok() };
-        let clock = self.room.lock().unwrap().clock;
+        let clock = lock(&self.room).clock;
         let line = chat(user, text, color, kind, turn.as_deref(), Some(clock.unwrap_or_else(now)));
         self.everyone().iter().for_each(|w| (self.send)(&w.user, "CHATMESSAGE", &line));
     }
@@ -606,7 +609,7 @@ impl Live {
         }
         let V::Id(id) = self.game.vm.uuid() else { unreachable!() };
         let w = Viewer { user: user.into(), id, player: None };
-        self.room.lock().unwrap().viewers.push(w.clone());
+        lock(&self.room).viewers.push(w.clone());
         let v = self.views(&[w], None).remove(0);
         if !v.is_empty() {
             (self.send)(user, "GAME_INIT", &v);
@@ -614,7 +617,7 @@ impl Live {
         self.say(user, " has started watching", "BLUE", "STATUS");
     }
     pub fn leave(&mut self, user: &str) {
-        let mut r = self.room.lock().unwrap();
+        let mut r = lock(&self.room);
         let before = r.viewers.len();
         r.viewers.retain(|w| w.user != user || w.player.is_some());
         if r.viewers.len() < before {
@@ -1273,13 +1276,17 @@ impl Live {
                     s = Status::Failed(e);
                 }
                 Status::Failed(e) => {
-                    eprintln!("[engine] {}: {e}", self.name);
+                    // It was said before if the past is made again.
+                    let quiet = lock(&self.room).quiet;
+                    if !quiet {
+                        eprintln!("[engine] {}: {e}", self.name);
+                    }
                     self.failures += 1;
                     let why = e.lines().next().unwrap_or("");
-                    let told = format!("The rules engine could not carry that out: {why}");
+                    let told = format!("{FAILED}: {why}");
                     if let Some(d) = &self.desk {
                         lock(d).tell(Kind::KIND_ERROR, &told, None);
-                    } else if !self.room.lock().unwrap().quiet {
+                    } else if !quiet {
                         let told = quoted(&told);
                         self.everyone().iter().for_each(|w| (self.send)(&w.user, "GAME_ERROR", &told));
                     }
@@ -1342,7 +1349,7 @@ impl Live {
             }
         };
         let asked = all.iter().find(|w| w.player == Some(to)).map(|w| w.id);
-        if self.desk.is_some() || self.room.lock().unwrap().quiet {
+        if self.desk.is_some() || lock(&self.room).quiet {
             // Who may answer is all there is to know.
             self.asked = all.iter().find(|w| Some(w.id) == asked).map(|w| (w.user.clone(), "", q.text.clone())).or(self.asked.take());
             return;

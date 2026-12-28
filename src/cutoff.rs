@@ -1,9 +1,10 @@
 //! What `crash` does, by the new protocol: kills engines with games on, and checks that whoever was
 //! playing dials again and finds every game as it was.
 use crate::caller::{Caller, Crowd};
-use crate::crash::{address, behind_router, diaries, serve, Server, NAMES};
+use crate::crash::{address, behind_router, diaries, is_played, serve, Server, NAMES};
 use crate::game::Seat;
 use crate::ids;
+use crate::live::FAILED;
 use crate::proto::{self, reply, Pick};
 use serde_json::json;
 use std::path::PathBuf;
@@ -107,12 +108,12 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
         }
     }
     c.play_on(play)?;
-    let mut tripped = vec![];
     // Moves that the engine cannot survive. The game is to go on as if they had not been made.
     for (what, t) in [("thread", 0), ("server", tables.len() - 1)] {
         c.settle()?;
         let n = (0..tables[t].len()).map(|i| Crowd::number(t, i)).find(|n| c.views.get(n).is_some_and(|v| v.ask.is_some()));
         if c.tables[t].over.is_some() {
+            // How it ended is looked at below.
             println!("not tried, since game {t} is over: a move that brings down the {what}");
             continue;
         }
@@ -128,7 +129,14 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
         if what == "server" {
             // It goes down with the move, then with the diary, and twice more to be sure where.
             let follow = proto::Follow { r#as: 1, game: c.tables[t].id.clone(), key: c.tables[t].keys[0].clone(), ..Default::default() };
-            starts = server.outlive(|s| Caller::with(&s.at, "")?.ask(follow.clone()))?.1;
+            let down = Instant::now();
+            starts = match server.outlive(|s| Caller::with(&s.at, "")?.ask(follow.clone())) {
+                Ok(x) => x.1,
+                Err(e) => {
+                    faults.push(format!("a move that brings down the server: it is not back after {:.1?}, {e}", down.elapsed()));
+                    return Ok(faults);
+                }
+            };
             c.again()?;
         }
         c.settle()?;
@@ -139,7 +147,7 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
         if !told {
             faults.push(format!("a move that brings down the {what}: nobody was told"));
         }
-        tripped.push((what, t, c.tables[t].answers));
+        let before = c.tables[t].answers;
         // The question is the same, and everything in it may have another number.
         let mut w = Caller::with(&server.at, "")?;
         let (game, key) = (c.tables[t].id.clone(), c.tables[t].keys[(n as usize - 1) % 16].clone());
@@ -148,10 +156,9 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
         if !said.contains("not open any more") {
             faults.push(format!("a move that brings down the {what}: an answer from before it is taken: {said:?}"));
         }
-    }
-    let start = Instant::now();
-    c.play_on(play)?;
-    for (what, t, before) in tripped {
+        // Before the next of these, as a server that starts again forgets what was wrong with this one.
+        let start = Instant::now();
+        c.play_on(play)?;
         while !c.has_gone_on(t, before) && c.tables[t].over.is_none() && start.elapsed() < Duration::from_secs(30) {
             c.play_on(Duration::from_millis(50))?;
         }
@@ -159,7 +166,9 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
             faults.push(format!("a move that brings down the {what}: nobody goes on with game {t}, {:?}", c.tables[t].over));
         }
     }
-    faults.extend(c.report.errors.iter().filter(|e| !e.0.contains("could not carry that out")).map(|(e, n)| format!("{n} times: {e}")));
+    // What the players are told of the two moves above, and of nothing else.
+    faults.extend(c.report.errors.iter().filter(|e| e.0 != FAILED).map(|(e, n)| format!("{n} times: {e}")));
+    faults.extend(c.tables.iter().enumerate().filter_map(|(t, p)| Some(format!("game {t} was not played to its end: {}", p.over.as_deref().filter(|o| !is_played(o))?))));
     println!("{} games ended, {} answers, connected {} more times", c.report.finished, c.report.answers, c.report.redialled);
 
     // What was written down is the game that was played, also after all that.
@@ -236,9 +245,8 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     check(all.iter().all(|e| e.contains("no game")), format!("each engine says that it does not have a game: {all:?}"));
 
     let answers = |c: &Crowd, of: &[usize]| of.iter().map(|t| c.tables[*t].answers).collect::<Vec<_>>();
-    // Plays until each of these games has gone on since it had so many answers, or has ended with the
-    // last of those, but not for ever: a game takes about as long to come back as it took to play.
-    // Gives how many have, and how long that took.
+    // Plays until each of these games has gone on since it had so many answers, but not for ever: a game
+    // takes about as long to come back as it took to play. Gives how many have, and how long that took.
     let go_on = |c: &mut Crowd, of: &[usize], before: &[usize]| -> Res<(usize, Duration)> {
         let start = Instant::now();
         loop {

@@ -32,8 +32,6 @@ const PER_THREAD: f64 = 100.0;
 /// How long it is known which engine a game was started on.
 const STARTED: Duration = Duration::from_secs(3600);
 const AWAY: &str = "the engine this game is on went down; try again in a moment";
-/// How an engine's reply ends if it has done what it was asked.
-const DONE: &[u8] = b",\"result\":{\"done\":true},\"ok\":true}\n";
 pub const LOST: &str = "The game server went down and this game was lost";
 
 /// What is known of an engine.
@@ -107,9 +105,9 @@ impl Router {
                     End::Silent => (true, format!("nothing was heard of it for {SILENT} seconds")),
                     End::Down(why) => (false, why),
                 };
-                let mut s = r.engines[i].seen.lock().unwrap();
-                if s.up || s.status.is_null() {
-                    eprintln!("[router] {} at {} is down: {why}", s.name.as_deref().map_or("the engine".into(), ids::called), r.engines[i].at);
+                let mut s = lock(&r.engines[i].seen);
+                let news = (s.up || s.status.is_null()).then(|| s.name.as_deref().map_or("the engine".into(), ids::called));
+                if news.is_some() {
                     // So that this is said once.
                     s.status = json!({});
                 }
@@ -117,6 +115,9 @@ impl Router {
                     (s.up, s.silent, s.since) = (false, silent, Instant::now());
                 }
                 drop(s);
+                if let Some(name) = news {
+                    eprintln!("[router] {name} at {} is down: {why}", r.engines[i].at);
+                }
                 std::thread::sleep(Duration::from_millis(250));
             });
         }
@@ -145,20 +146,23 @@ impl Router {
                 Err(_) => return End::Closed,
             };
             let Some(name) = status["name"].as_str().map(String::from) else { return End::Down("it is not an engine".into()) };
-            let one = self.naming.lock().unwrap();
+            let one = lock(&self.naming);
             for other in self.engines.iter().filter(|o| !std::ptr::eq(*o, e)) {
-                let s = other.seen.lock().unwrap();
+                let s = lock(&other.seen);
                 if s.up && s.name.as_ref() == Some(&name) {
                     return End::Down(format!("the one at {} is {} too, and each needs its own name", other.at, ids::called(&name)));
                 }
             }
-            let mut s = e.seen.lock().unwrap();
-            if !s.up {
-                eprintln!("[router] {} is up at {}", ids::called(&name), e.at);
+            let mut s = lock(&e.seen);
+            let news = (!s.up).then(|| ids::called(&name));
+            if news.is_some() {
                 (s.up, s.silent, s.since) = (true, false, Instant::now());
             }
             (s.name, s.status) = (Some(name), status);
             drop((s, one));
+            if let Some(name) = news {
+                eprintln!("[router] {name} is up at {}", e.at);
+            }
             e.given.fetch_sub(given, Ordering::SeqCst);
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -177,7 +181,7 @@ impl Router {
     fn named(&self, name: &str) -> Place {
         let (mut down, mut unknown): (Option<(Instant, usize)>, _) = (None, false);
         for (i, e) in self.engines.iter().enumerate() {
-            let s = e.seen.lock().unwrap();
+            let s = lock(&e.seen);
             match &s.name {
                 Some(n) if n == name && s.up => return Place::At(i),
                 Some(n) if n == name => down = down.max(Some((s.since, i))),
@@ -195,7 +199,7 @@ impl Router {
     pub fn choose(&self, table: bool, reached: impl Fn(usize) -> bool) -> Place {
         let (mut best, mut closing) = (None, false);
         for (i, e) in self.engines.iter().enumerate() {
-            let s = e.seen.lock().unwrap();
+            let s = lock(&e.seen);
             if !s.up || !reached(i) {
                 continue;
             }
@@ -221,7 +225,7 @@ impl Router {
         let mut all = vec![];
         let mut sums = HashMap::new();
         for e in &self.engines {
-            let s = e.seen.lock().unwrap();
+            let s = lock(&e.seen);
             let mut one = if s.up { s.status.clone() } else { json!({"name": s.name}) };
             (one["at"], one["up"]) = (json!(e.at), json!(s.up));
             if !s.up {
@@ -299,13 +303,13 @@ impl Router {
     }
     /// Whether a connection of that age is to an engine that went silent since.
     pub fn is_silent(&self, i: usize, began: Instant) -> bool {
-        let s = self.engines[i].seen.lock().unwrap();
+        let s = lock(&self.engines[i].seen);
         s.silent && began < s.since
     }
 
     /// Answers clients once it has tried every engine, as it would send them away for nothing.
     pub fn listen(self: &Arc<Router>, on: TcpListener) {
-        soon(|| self.engines.iter().all(|e| !e.seen.lock().unwrap().status.is_null()));
+        soon(|| self.engines.iter().all(|e| !lock(&e.seen).status.is_null()));
         let r = self.clone();
         listen(on, move |socket| r.clone().serve(socket));
     }
@@ -340,10 +344,10 @@ impl Router {
         });
         if holds && starts(ticks) {
             // What a client says first is often about a game it knows.
-            soon(|| (0..s.lines.len()).all(|i| !self.engines[i].seen.lock().unwrap().up || s.lines[i].lock().unwrap().out.is_some()));
+            soon(|| (0..s.lines.len()).all(|i| !lock(&self.engines[i].seen).up || lock(&s.lines[i]).out.is_some()));
             first.into_iter().chain(requests(from)).for_each(|r| s.handle(r));
             // It may have said its last and still be listening.
-            soon(|| s.waiting.lock().unwrap().is_empty() && s.lines.iter().all(|l| l.lock().unwrap().asked.is_empty()));
+            soon(|| lock(&s.waiting).is_empty() && s.lines.iter().all(|l| lock(l).asked.is_empty()));
         }
         s.done.store(true, Ordering::SeqCst);
         (0..s.lines.len()).for_each(|i| s.cut(i));
@@ -448,16 +452,16 @@ impl Client {
             "login" => match text(&r, "user") {
                 Some(u) if !game::is_name(u) => self.refuse(&r, NAME),
                 Some(u) => {
-                    self.users.lock().unwrap().insert(u.into());
+                    lock(&self.users).insert(u.into());
                     self.answer(&r, json!({"user": u, "roomId": ""}));
                 }
                 None => self.refuse(&r, "missing user"),
             },
             "logout" => {
                 let u = text(&r, "user").unwrap_or("").to_string();
-                self.users.lock().unwrap().remove(&u);
+                lock(&self.users).remove(&u);
                 for l in &self.lines {
-                    let mut l = l.lock().unwrap();
+                    let mut l = lock(l);
                     if l.known.remove(&u) {
                         self.tell(&mut l, json!({"op": "logout", "user": u}), Asked::Quiet);
                     }
@@ -474,7 +478,7 @@ impl Client {
         let anywhere = matches!(op, "createTable" | "resolveDeck" | "gameTypes");
         let place = match text(&r, "gameId").or(text(&r, "tableId")) {
             Some(id) if !anywhere => self.router.find(id),
-            _ => self.router.choose(op == "createTable", |i| self.lines[i].lock().unwrap().out.is_some()),
+            _ => self.router.choose(op == "createTable", |i| lock(&self.lines[i]).out.is_some()),
         };
         match place {
             Place::Nowhere(why) => return self.refuse(&r, &why),
@@ -489,7 +493,7 @@ impl Client {
             Place::Unknown => {}
         }
         match op {
-            _ if (anywhere || op == "snapshot") && since.elapsed() < PATIENCE => self.waiting.lock().unwrap().push((since, r)),
+            _ if (anywhere || op == "snapshot") && since.elapsed() < PATIENCE => lock(&self.waiting).push((since, r)),
             // What an engine says of a game that is not back yet: it is there, and will be heard of.
             "snapshot" => {
                 self.remember(text(&r, "gameId").unwrap_or(""), "", text(&r, "user").unwrap_or(""), true);
@@ -500,7 +504,7 @@ impl Client {
         }
     }
     fn remember(&self, game: &str, table: &str, user: &str, check: bool) {
-        let mut games = self.games.lock().unwrap();
+        let mut games = lock(&self.games);
         let g = games.entry(game.into()).or_default();
         g.users.insert(user.into());
         g.check |= check;
@@ -511,15 +515,15 @@ impl Client {
     /// Sends a request to this engine, unless it is away.
     fn forward(&self, i: usize, r: &Value, asked: Asked) -> bool {
         // One that hangs still takes requests, and never answers them.
-        if !self.router.engines[i].seen.lock().unwrap().up {
+        if !lock(&self.router.engines[i].seen).up {
             return false;
         }
-        let mut l = self.lines[i].lock().unwrap();
+        let mut l = lock(&self.lines[i]);
         if l.out.is_none() {
             return false;
         }
         if let Some(u) = text(r, "user") {
-            let ours = matches!(asked, Asked::Check(..)) || self.users.lock().unwrap().contains(u);
+            let ours = matches!(asked, Asked::Check(..)) || lock(&self.users).contains(u);
             if ours && l.known.insert(u.into()) {
                 self.tell(&mut l, json!({"op": "login", "user": u}), Asked::Quiet);
             }
@@ -540,7 +544,7 @@ impl Client {
         }
     }
     fn cut(&self, i: usize) {
-        if let Some(s) = &self.lines[i].lock().unwrap().out {
+        if let Some(s) = &lock(&self.lines[i]).out {
             let _ = s.shutdown(Shutdown::Both);
         }
     }
@@ -559,7 +563,7 @@ impl Client {
         let s = dial(&self.router.engines[i].at)?;
         s.set_write_timeout(Some(Duration::from_secs(SILENT)))?;
         let from = s.try_clone()?;
-        let mut l = self.lines[i].lock().unwrap();
+        let mut l = lock(&self.lines[i]);
         // The client may have gone in the meantime, and then nobody will cut this one.
         if self.done.load(Ordering::SeqCst) {
             return Err(std::io::ErrorKind::NotConnected.into());
@@ -577,13 +581,13 @@ impl Client {
             }
             if let Some(id) = reply_id(&line) {
                 let ok = line.ends_with(b",\"ok\":true}\n");
-                let asked = self.lines[i].lock().unwrap().asked.remove(id);
+                let asked = lock(&self.lines[i]).asked.remove(id);
                 match asked {
                     Some(Asked::Quiet) => continue,
                     Some(Asked::Check(game, user)) => {
                         if !ok && String::from_utf8_lossy(&line).contains(CLOSED) {
                             // The game is there, and somebody else has to be asked for.
-                            shut_out(&mut self.games.lock().unwrap(), &game, &user);
+                            shut_out(&mut lock(&self.games), &game, &user);
                         } else if !ok {
                             self.over(&game);
                         }
@@ -593,10 +597,14 @@ impl Client {
                     Some(Asked::Client(r)) if ok && matches!(text(&r, "op"), Some("snapshot" | "watch")) => {
                         self.remember(text(&r, "gameId").unwrap_or(""), "", text(&r, "user").unwrap_or(""), false);
                     }
-                    // The engine only does so for the table's owner.
-                    Some(Asked::Client(r)) if line.ends_with(DONE) && text(&r, "op") == Some("removeTable") => {
-                        let table = text(&r, "tableId").unwrap_or("");
-                        self.games.lock().unwrap().retain(|_, g| g.table != table);
+                    Some(Asked::Client(r)) if ok && text(&r, "op") == Some("removeTable") => {
+                        let said = serde_json::from_slice::<Value>(&line).unwrap_or_default();
+                        // The engine only does so for the table's owner.
+                        if said["result"]["done"] == true {
+                            // Which table a game is at is not known here if it was only asked for.
+                            let (table, game) = (text(&r, "tableId").unwrap_or(""), text(&said["result"], "gameId"));
+                            lock(&self.games).retain(|id, g| g.table != table && Some(id.as_str()) != game);
+                        }
                     }
                     _ => {}
                 }
@@ -608,7 +616,7 @@ impl Client {
                             self.remember(g, about, u, false);
                         }
                     }
-                    "GAME_OVER" => drop(self.games.lock().unwrap().remove(about)),
+                    "GAME_OVER" => drop(lock(&self.games).remove(about)),
                     _ => {}
                 }
             }
@@ -618,19 +626,19 @@ impl Client {
     /// The engine is gone, or the way to it. Nothing asked of it will be answered.
     fn broke(&self, i: usize) {
         let asked = {
-            let mut l = self.lines[i].lock().unwrap();
+            let mut l = lock(&self.lines[i]);
             l.out = None;
             l.known.clear();
             std::mem::take(&mut l.asked)
         };
-        let name = self.router.engines[i].seen.lock().unwrap().name.clone();
-        for (id, g) in self.games.lock().unwrap().iter_mut() {
+        let name = lock(&self.router.engines[i].seen).name.clone();
+        for (id, g) in lock(&self.games).iter_mut() {
             g.check |= ids::engine(id) == name.as_deref();
         }
         for a in asked.into_values() {
             let Asked::Client(r) = a else { continue };
             match text(&r, "op") {
-                Some("snapshot") => self.waiting.lock().unwrap().push((Instant::now(), r)),
+                Some("snapshot") => lock(&self.waiting).push((Instant::now(), r)),
                 _ if r["gameId"].is_string() => self.refuse(&r, AWAY),
                 _ => self.refuse(&r, "the engine went down over this; try again"),
             }
@@ -638,7 +646,7 @@ impl Client {
     }
     /// Tells the players that a game is lost.
     fn over(&self, game: &str) {
-        let Some(g) = self.games.lock().unwrap().remove(game) else { return };
+        let Some(g) = lock(&self.games).remove(game) else { return };
         for u in g.users {
             let n = self.router.messages.fetch_add(1, Ordering::Relaxed);
             let data = json!({"message": LOST});
@@ -648,15 +656,15 @@ impl Client {
     /// Sees to whatever waits for an engine.
     fn tick(&self) {
         for (i, e) in self.router.engines.iter().enumerate() {
-            let (silent, since) = { let s = e.seen.lock().unwrap(); (s.silent, s.since) };
-            if silent && self.lines[i].lock().unwrap().began.is_some_and(|b| b < since) {
+            let (silent, since) = { let s = lock(&e.seen); (s.silent, s.since) };
+            if silent && lock(&self.lines[i]).began.is_some_and(|b| b < since) {
                 self.cut(i);
             }
         }
-        let waiting = std::mem::take(&mut *self.waiting.lock().unwrap());
+        let waiting = std::mem::take(&mut *lock(&self.waiting));
         waiting.into_iter().for_each(|(since, r)| self.pass(r, since));
-        let check: Vec<(String, String)> = self.games.lock().unwrap().iter().filter(|(_, g)| g.check).filter_map(|(id, g)| Some((id.clone(), g.users.first()?.clone()))).collect();
-        let mark = |id: &str, to: bool| if let Some(g) = self.games.lock().unwrap().get_mut(id) { g.check = to };
+        let check: Vec<(String, String)> = lock(&self.games).iter().filter(|(_, g)| g.check).filter_map(|(id, g)| Some((id.clone(), g.users.first()?.clone()))).collect();
+        let mark = |id: &str, to: bool| if let Some(g) = lock(&self.games).get_mut(id) { g.check = to };
         for (id, user) in check {
             match self.router.find(&id) {
                 Place::At(i) => {
@@ -685,7 +693,7 @@ mod tests {
     fn router(of: &[(&str, bool, Value)]) -> Router {
         let r = Router::of(of.iter().map(|e| e.0.into()).collect(), None, Duration::from_secs(60));
         for (e, (name, up, status)) in r.engines.iter().zip(of) {
-            let mut s = e.seen.lock().unwrap();
+            let mut s = lock(&e.seen);
             (s.name, s.up, s.status) = (Some(name.to_string()).filter(|n| n != "?"), *up, status.clone());
         }
         r
@@ -702,13 +710,13 @@ mod tests {
         // What was given out since is counted, so that a rush does not all go to one.
         r.engines[1].given.store(60, Ordering::SeqCst);
         assert_eq!(r.choose(true, |_| true), Place::At(0));
-        r.engines[0].seen.lock().unwrap().status["load"] = json!(0.9);
+        lock(&r.engines[0].seen).status["load"] = json!(0.9);
         assert_eq!(r.choose(true, |_| true), Place::At(1));
         // One that is about to be stopped gets no more tables, and still answers the rest.
-        r.engines[1].seen.lock().unwrap().status["closing"] = json!(true);
+        lock(&r.engines[1].seen).status["closing"] = json!(true);
         assert_eq!(r.choose(true, |_| true), Place::At(0));
         assert_eq!(r.choose(false, |_| true), Place::At(1));
-        r.engines[0].seen.lock().unwrap().status["closing"] = json!(true);
+        lock(&r.engines[0].seen).status["closing"] = json!(true);
         assert!(matches!(r.choose(true, |_| true), Place::Nowhere(_)));
     }
 
@@ -717,32 +725,32 @@ mod tests {
         let on = |tables: u64| json!({"tables": tables, "load": 0.1, "threads": 4, "closing": false});
         let r = router(&[("a", true, on(5)), ("b", true, on(60))]);
         assert_eq!(r.start("one"), Place::At(0));
-        r.engines[0].seen.lock().unwrap().status["tables"] = json!(500);
+        lock(&r.engines[0].seen).status["tables"] = json!(500);
         assert_eq!((r.start("one"), r.start("two"), r.start("")), (Place::At(0), Place::At(1), Place::At(1)));
         // Although it is away, for as long as it may come back.
-        r.engines[0].seen.lock().unwrap().up = false;
+        lock(&r.engines[0].seen).up = false;
         assert_eq!(r.start("one"), Place::At(0));
-        r.engines[0].seen.lock().unwrap().since = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+        lock(&r.engines[0].seen).since = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
         assert_eq!(r.start("one"), Place::At(1));
         // It was refused, so that any will do.
         r.forget("one", true);
-        r.engines[1].seen.lock().unwrap().up = false;
+        lock(&r.engines[1].seen).up = false;
         assert_eq!(r.start("one"), Place::Unknown);
         // An engine that has moved to another address has the game there.
         let r = router(&[("a", true, on(5)), ("b", true, on(6)), ("a", false, on(60))]);
         assert_eq!(r.start("one"), Place::At(0));
         r.sent("one", 0);
         let down = |i: usize| {
-            let mut s = r.engines[i].seen.lock().unwrap();
+            let mut s = lock(&r.engines[i].seen);
             (s.up, s.since) = (false, Instant::now());
         };
         down(0);
         assert_eq!(r.start("one"), Place::At(0));
-        r.engines[2].seen.lock().unwrap().up = true;
+        lock(&r.engines[2].seen).up = true;
         assert_eq!((r.start("one"), r.start("two")), (Place::At(2), Place::At(1)));
         // Another has taken its old address, and nothing has been heard from the third yet.
-        r.engines[0].seen.lock().unwrap().name = Some("c".into());
-        let third = |name: Option<&str>| r.engines[2].seen.lock().unwrap().name = name.map(String::from);
+        lock(&r.engines[0].seen).name = Some("c".into());
+        let third = |name: Option<&str>| lock(&r.engines[2].seen).name = name.map(String::from);
         third(None);
         assert_eq!((r.start("one"), r.start("three")), (Place::Unknown, Place::At(1)));
         third(Some("a"));
@@ -756,7 +764,7 @@ mod tests {
         let to = |token: &str| (r.start(token), r.start(token));
         assert_eq!((to("one"), to("two")), ((Place::At(0), Place::At(0)), (Place::At(0), Place::At(0))));
         r.sent("one", 0);
-        r.engines[0].seen.lock().unwrap().up = false;
+        lock(&r.engines[0].seen).up = false;
         // There is no connection to it now. One had been sent there.
         r.forget("one", false);
         r.forget("two", false);
@@ -775,9 +783,9 @@ mod tests {
         assert!(matches!(r.find(&ids::new("b")), Place::Nowhere(w) if w.contains("engine b")));
         assert!(matches!(r.find("nonsense"), Place::Nowhere(_)));
         // Neither is, and it is asked for where it was last.
-        r.engines[2].seen.lock().unwrap().up = false;
+        lock(&r.engines[2].seen).up = false;
         for last in [0, 2] {
-            r.engines[last].seen.lock().unwrap().since = Instant::now();
+            lock(&r.engines[last].seen).since = Instant::now();
             assert_eq!(r.find(&ids::new("a")), Place::At(last));
         }
         let r = router(&[("a", true, json!({})), ("?", false, json!({}))]);
@@ -810,23 +818,25 @@ mod tests {
     fn a_table_is_forgotten_once_its_engine_has_removed_it() {
         let (hers, his) = (ids::new("a"), ids::new("a"));
         let (c, heard) = client(&[&hers, &his]);
+        // One that was only asked for, whose table is not known here.
+        c.remember("her other game", "", "ann", false);
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let to = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let mut engine = l.accept().unwrap().0;
-        c.lines[0].lock().unwrap().out = Some(to.try_clone().unwrap());
-        for (id, table) in [(1, &hers), (2, &his)] {
+        lock(&c.lines[0]).out = Some(to.try_clone().unwrap());
+        for (id, table) in [(1, &hers), (2, &his), (3, &ids::new("a"))] {
             c.handle(json!({"id": id, "op": "removeTable", "user": "ann", "tableId": table}));
         }
-        let asked: Vec<_> = BufReader::new(engine.try_clone().unwrap()).lines().take(2).collect();
-        assert_eq!(asked.len(), 2);
-        // The other table is not hers.
-        for (id, said) in [(2, json!({"done": false, "error": "only the owner"})), (1, json!({"done": true}))] {
+        let asked: Vec<_> = BufReader::new(engine.try_clone().unwrap()).lines().take(3).collect();
+        assert_eq!(asked.len(), 3);
+        // The second table is not hers.
+        for (id, said) in [(2, json!({"done": false, "error": "only the owner"})), (1, json!({"done": true})), (3, json!({"done": true, "gameId": "her other game"}))] {
             engine.write_all(format!("{{\"id\":{id},\"result\":{said},\"ok\":true}}\n").as_bytes()).unwrap();
         }
         drop(engine);
         c.read(0, to);
-        assert!(c.games.lock().unwrap().values().map(|g| &g.table).eq([&his]));
-        assert_eq!(lock(&heard).iter().map(|r| r["result"]["done"].as_bool()).collect::<Vec<_>>(), [Some(false), Some(true)]);
+        assert!(lock(&c.games).values().map(|g| &g.table).eq([&his]));
+        assert_eq!(lock(&heard).iter().map(|r| r["result"]["done"].as_bool()).collect::<Vec<_>>(), [Some(false), Some(true), Some(true)]);
     }
 
     #[test]
@@ -837,7 +847,7 @@ mod tests {
         }
         let heard = lock(&heard);
         assert_eq!((&heard[0]["error"], heard[1]["ok"].as_bool()), (&json!(NAME), Some(true)));
-        assert!(c.users.lock().unwrap().iter().eq(["ann"]));
+        assert!(lock(&c.users).iter().eq(["ann"]));
     }
 
     #[test]

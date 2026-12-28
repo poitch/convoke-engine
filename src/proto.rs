@@ -7144,7 +7144,8 @@ pub struct Object {
     pub id: u32,
     /// Field 2: `zone`
     pub zone: ::core::option::Option<::buffa::EnumValue<Zone>>,
-    /// Its Card. 0 for one you see only the back of.
+    /// Its Card. For one you see only the back of it is 0 in exile, and on the battlefield or the stack a card
+    /// without a name: that is what a face-down permanent or spell is.
     ///
     /// Field 3: `card`
     pub card: ::core::option::Option<u32>,
@@ -7155,13 +7156,15 @@ pub struct Object {
     /// Field 5: `controller`
     pub controller: ::core::option::Option<u32>,
     /// Higher the later it came to its zone, or was shuffled into its place there. The top of the stack or a
-    /// graveyard has the highest.
+    /// graveyard has the highest. Cards of another player's hand that you are shown at the same time are in the
+    /// order of their names instead, so as not to tell which was drawn last, unless you watch an open game.
     ///
     /// Field 6: `order`
     pub order: ::core::option::Option<u32>,
     /// Field 7: `tapped`
     pub tapped: ::core::option::Option<bool>,
-    /// Came under its controller's control this turn.
+    /// Has not been its controller's since their latest turn began, and has no haste. If it is a creature, it
+    /// cannot attack or be tapped for a cost with {T}.
     ///
     /// Field 8: `sick`
     pub sick: ::core::option::Option<bool>,

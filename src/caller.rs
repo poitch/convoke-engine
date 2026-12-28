@@ -69,11 +69,16 @@ impl Caller {
         Ok(Some(p.what.ok_or("an empty packet")?))
     }
     pub fn ask(&mut self, what: impl Into<What>) -> Res<Option<reply::What>> {
+        let r = self.reply(what, Duration::from_secs(60))?;
+        if r.error.is_set() { Err(r.error.text.clone()) } else { Ok(r.what) }
+    }
+    /// Asks for something and waits this long for the reply. The updates that come before it are kept.
+    pub fn reply(&mut self, what: impl Into<What>, long: Duration) -> Res<proto::Reply> {
         let id = self.tell(what)?;
-        let until = Instant::now() + Duration::from_secs(60);
+        let until = Instant::now() + long;
         while let Some(p) = self.packet(until)? {
             match p {
-                packet::What::Reply(r) if r.id == id => return if r.error.is_set() { Err(r.error.text.clone()) } else { Ok(r.what) },
+                packet::What::Reply(r) if r.id == id => return Ok(*r),
                 packet::What::Reply(_) => {}
                 packet::What::Update(u) => self.updates.push_back(*u),
             }
@@ -478,11 +483,11 @@ impl Crowd {
     pub fn is_following(&self) -> bool {
         self.asked.is_empty() && self.away.is_empty()
     }
-    /// Whether somebody at this table has answered something since they had given so many answers, or
-    /// the last of those has ended the game.
+    /// Whether the game at this table has gone on since so many answers were given to it: one more that
+    /// was taken leads to another question, which is answered as well, or to the end of the game.
     pub fn has_gone_on(&self, t: usize, before: usize) -> bool {
         let t = &self.tables[t];
-        t.answers > before || !t.gone && t.over.as_deref().is_some_and(is_played)
+        t.answers > before + 1 || !t.gone && t.over.as_deref().is_some_and(is_played)
     }
     fn wrong(&mut self, what: String) {
         *self.report.errors.entry(what).or_default() += 1;
