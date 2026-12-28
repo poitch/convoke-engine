@@ -813,7 +813,7 @@ impl Server {
         lock(&t.stand).made = 0;
         let mut l = self.deal(t, &past.start)?;
         l.call(lock(&t.game).clone().unwrap_or_default());
-        l.quiet();
+        l.quiet(past.start_ended());
         l.at(Some(past.start.at));
         l.start();
         t.begun(&l);
@@ -1825,6 +1825,7 @@ mod tests {
         let id = place.game.clone();
         let t = Arc::new(Table::new(place, Rules::commander(2), 2, 0, String::new()));
         lock(&t.desk).begin(&[1, 2], &["ann".into(), "bob".into()], 0);
+        lock(&t.desk).tell(proto::event::Kind::KIND_LOG, "the last line", None);
         lock(&s.games).insert(id.clone(), t.clone());
         // Something is still being done at the table, and there is no game at it any more.
         let (go, wait) = channel::<()>();
@@ -1832,10 +1833,27 @@ mod tests {
         lock(&t.desk).gone("broken");
         assert!(s.at_work(&t));
         let mut c = crate::caller::Caller::with(&at, "").unwrap();
-        c.ask(proto::Follow { r#as: 1, game: id, key: "ann's".into(), ..Default::default() }).unwrap();
+        c.ask(proto::Follow { r#as: 1, game: id.clone(), key: "ann's".into(), ..Default::default() }).unwrap();
         go.send(()).unwrap();
-        let Some(proto::packet::What::Update(u)) = c.packet(Instant::now() + Duration::from_secs(10)).unwrap() else { panic!("nothing is said") };
-        assert_eq!((u.game, u.over.text.as_str()), (1, "broken"));
+        let told = |c: &mut crate::caller::Caller| {
+            let Some(proto::packet::What::Update(u)) = c.packet(Instant::now() + Duration::from_secs(10)).unwrap() else { panic!("nothing is said") };
+            (u.game, u.over.text.clone(), u.events.iter().flat_map(|e| &e.words).map(|w| w.text.clone()).collect::<String>())
+        };
+        let last = |game: u32| (game, "broken".to_string(), "the last line".to_string());
+        assert_eq!(told(&mut c), last(1));
+        // The same for whoever comes when nothing is being done there any more, and for who comes back.
+        while s.at_work(&t) {
+            std::thread::yield_now();
+        }
+        for (r#as, key) in [(2, "bob's"), (3, "ann's")] {
+            c.ask(proto::Follow { r#as, game: id.clone(), key: key.into(), ..Default::default() }).unwrap();
+            assert_eq!(told(&mut c), last(r#as));
+        }
+        // There is nothing to be told of a game that never began.
+        let never = Arc::new(Table::new(Place { game: ids::new(""), table: ids::new(""), chat: String::new(), owner: String::new(), watchable: false, keys: t.keys.clone() }, Rules::commander(2), 2, 0, String::new()));
+        let id = "never".to_string();
+        lock(&s.games).insert(id.clone(), never);
+        assert!(c.ask(proto::Follow { r#as: 4, game: id, key: "ann's".into(), ..Default::default() }).is_err());
     }
 
     /// A server without cards, with a table where ann and bob play, by the old protocol.

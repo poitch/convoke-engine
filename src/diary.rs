@@ -421,6 +421,10 @@ impl Past {
     pub fn answers(&self) -> usize {
         self.moves.iter().rposition(|x| !x.m.holds()).map_or(0, |i| i + 1)
     }
+    /// Whether its start is known to have come to an end. No move has a mark that was sent before that.
+    pub fn start_ended(&self) -> bool {
+        self.moves.iter().any(|m| m.mark.is_some())
+    }
     /// How many of its moves are known to have come to an end. Any later one may be why there is no more.
     pub fn ended(&self) -> usize {
         self.moves.iter().filter_map(|m| m.mark).map(|m| m.0).max().unwrap_or(0)
@@ -536,6 +540,12 @@ mod tests {
         assert!(matches!(all[..], [Move::Mana(_, _), Move::Answer(Answer::Text(None)), Move::Act(_, None), Move::Settings(m), Move::Answer(Answer::Int(3)), Move::Watch] if *m == Manner::default()));
         assert!(past.moves[1].at == Some(1_800_000_001) && past.moves[0].mark.is_none() && past.moves[4].mark == Some((4, u32::MAX)));
         assert_eq!((past.ended(), d.past(size).unwrap().moves.len()), (5, 6));
+        // It may have gone down at the start for all that the first move says, and not at the second.
+        for (n, ended) in [(0, false), (1, false), (2, true)] {
+            let mut first = d.past(size).unwrap();
+            first.moves.truncate(n);
+            assert_eq!(first.start_ended(), ended);
+        }
         d.note("ann", &json!({"kind": "watch"}), 1, None);
         d.late(2);
         // What comes after those bytes is not there yet, though the whole diary has it.

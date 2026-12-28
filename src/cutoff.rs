@@ -276,8 +276,14 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
         let others: Vec<usize> = (0..c.tables.len()).filter(|t| c.tables[*t].over.is_none() && !its.contains(t)).collect();
         engines[i].kill();
         let (before, wholes) = (answers(&c, &others).iter().sum::<usize>(), c.report.wholes);
-        c.play_on(Duration::from_millis(1000))?;
-        let (meanwhile, again) = (answers(&c, &others).iter().sum::<usize>() - before, c.report.wholes - wholes);
+        // For a second, or until somebody has answered, who may have to wait for a computer first. The
+        // router must not give the engine up by then.
+        let (down, mut meanwhile) = (Instant::now(), 0);
+        while down.elapsed() < Duration::from_secs(1) || meanwhile == 0 && down.elapsed() < Duration::from_secs(WAIT / 2) {
+            c.play_on(Duration::from_millis(50))?;
+            meanwhile = answers(&c, &others).iter().sum::<usize>() - before;
+        }
+        let again = c.report.wholes - wholes;
         let (kept, refused) = (status(&mut host).is_ok(), ask_of(&mut host, n));
         engines[i].again()?;
         let before = answers(&c, &its);

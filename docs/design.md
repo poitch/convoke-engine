@@ -74,7 +74,10 @@ the same machine runs them, and each replacement has to keep them passing.
   all attackers, is acknowledged with the first of them. If the disk cannot be written,
   the game goes on, and what is missing is written once it can be.
 - To have the game again its moves are made with nobody watching. Views are most of
-  the work of a move, so that takes about a third of the time.
+  the work of a move, so that takes about a third of the time. An error, or a word for
+  one player, is told after that if the diary does not say that the move it came of had
+  ended. So they may hear it twice. By the bridge's protocol only those hear it who are
+  connected by then.
 - With each move goes a checksum of where the game stood: its random numbers, the ids
   it has given out, and what was asked of whom. One that does not match means another
   game, which is not passed off as the old one.

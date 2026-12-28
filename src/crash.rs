@@ -595,8 +595,13 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
         engines[i].kill();
         its.iter().for_each(|g| hub.games[*g].note("-- killed".into()));
         let before: usize = answers(&hub, &others).iter().sum();
-        hub.play(Duration::from_millis(1000))?;
-        let meanwhile = answers(&hub, &others).iter().sum::<usize>() - before;
+        // For a second, or until somebody has answered, who may have to wait for a computer first. The
+        // router must not give the engine up by then.
+        let (down, mut meanwhile) = (Instant::now(), 0);
+        while down.elapsed() < Duration::from_secs(1) || meanwhile == 0 && down.elapsed() < Duration::from_secs(WAIT / 2) {
+            hub.play(Duration::from_millis(50))?;
+            meanwhile = answers(&hub, &others).iter().sum::<usize>() - before;
+        }
         engines[i].again()?;
         let before = answers(&hub, &its);
         let (on, back) = go_on(&mut hub, &its, &before)?;

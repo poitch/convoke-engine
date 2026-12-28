@@ -95,7 +95,8 @@ If the connection is lost before the reply, nobody knows the game's keys. So a h
 same goes for `CODE_AWAY`, which a router says also when the request may have got there.
 
 A game is over when somebody has won it, and also when the last person has left and only computers would go
-on playing. Then `over` names no winner.
+on playing. Then `over` names no winner. The same goes for one that the engine has to give up because of a
+fault of its own. It can still be followed until its table is removed, for what was said last and `over`.
 
 ### Following a game
 
@@ -113,6 +114,10 @@ First comes the whole state, and after that only what is different, numbered.
   seat while the game went on.
 - Whoever comes while the computers are thinking is shown the table as it was last seen, at once, and
   what they did after that.
+- If the engine cannot read the game, which is a fault of its own, what was said still comes, and how the
+  game ended. Whoever has not been shown the game yet gets a whole state with nothing but the players'
+  names. What is on the table follows as a change once it can be read, which is tried with the next answer
+  and whenever somebody follows.
 - The messages, written to a file, are a recording. A replay reads them the way a table does.
 
 ### The state

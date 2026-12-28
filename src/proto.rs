@@ -5701,6 +5701,7 @@ pub struct Words {
     /// What the text names, if it is something you can see. Not something of which you see only the back: a
     /// line that names it would say which card it is. In a line that comes with a whole state it is set only
     /// for players, and for what has been in sight of your seat, while somebody followed from it, ever since.
+    /// A line that comes while the engine cannot read the game names only players.
     ///
     /// Field 2: `object`
     pub object: u32,

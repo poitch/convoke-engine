@@ -233,7 +233,7 @@ fn replay(args: &[String]) {
             }
         }
         if quiet {
-            l.quiet();
+            l.quiet(past.start_ended());
         }
         l.start();
         let (n, ended, began) = (past.moves.len(), past.ended(), std::time::Instant::now());

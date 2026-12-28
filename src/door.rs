@@ -320,9 +320,15 @@ impl Client {
                     });
                     return Ok(None);
                 }
-                let (follows, peer) = (self.follows.clone(), self.peer);
+                let (follows, peer, it) = (self.follows.clone(), self.peer, t.clone());
                 s.at(&t, move |live| match live {
                     Some(l) => begin(&follows, peer, f.r#as, which, &a, || l.follow(eye, by, f.stream, f.n)),
+                    // It has been given up, and the desk still has what was said and shown last.
+                    None if lock(&it.desk).has_begun() => begin(&follows, peer, f.r#as, which, &a, || {
+                        let mut d = lock(&it.desk);
+                        d.follow(eye, by, f.stream, f.n);
+                        d.gone(GONE);
+                    }),
                     None => {
                         lock(&follows).refuse(f.r#as, which);
                         a.say(no(Code::CODE_NO_GAME, GONE));
