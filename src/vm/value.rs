@@ -376,8 +376,9 @@ impl Heap {
         self.log_statics(place);
         Arc::make_mut(self.statics[place as usize].as_mut().unwrap())[i as usize] = v;
     }
-    /// Takes every class back to what it kept then; one that was not initialized then is not now either. What is
-    /// in `then` has to have been among the roots of every sweep since.
+    /// Takes the static fields of every class back to what they were then; a class that was not initialized then
+    /// is not now either. The objects they hold are not looked into. What is in `then` has to have been among
+    /// the roots of every sweep since.
     pub fn restore_statics(&mut self, then: Vec<Statics>) {
         for (place, old) in then.into_iter().chain(std::iter::repeat(None)).take(self.statics.len()).enumerate() {
             if self.statics[place].as_ref().map(Arc::as_ptr) != old.as_ref().map(Arc::as_ptr) {

@@ -110,7 +110,8 @@ struct Thought {
     ops: u64,
     /// How many objects there were to begin with, once that is known.
     base: Option<usize>,
-    /// What every class kept to begin with. The real game shares that with those that are thought through.
+    /// The static fields of every class to begin with. The real game shares them with those that are thought
+    /// through.
     kept: Vec<Statics>,
     /// Whether something was thrown at it out of nowhere, be it in an initializer or in a `finally`.
     cut: bool,
@@ -682,7 +683,9 @@ impl Vm {
     }
     /// Lets a computer player think, and says whether they were stopped. They look in on
     /// `thought_enough` themselves; if they do not, they are stopped where they are. That can be anywhere,
-    /// so whatever classes keep is then what it was before.
+    /// so the static fields of every class are then what they were before. Not so what was changed inside an
+    /// object that one of them holds, such as a map: that stays, so it should be whole after every step. The
+    /// only ones known not to be are the lists that a set makes its boosters from.
     pub fn thinking(&mut self, f: impl FnOnce(&mut Vm) -> R<V>) -> (R<V>, bool) {
         if self.think == 0 || self.thought.is_some() {
             return (f(self), false);
