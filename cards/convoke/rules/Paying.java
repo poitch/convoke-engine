@@ -47,14 +47,19 @@ public final class Paying {
         }
     }
 
-    /** A spell is being cast, and nothing was added to its costs yet. Perhaps they are something else than its mana cost. */
-    public static void begins(Ability ability, boolean instead) {
-        cast = ability.getId();
+    /** A spell is being cast, and nothing was added to its costs yet, not even for what is spliced onto it. */
+    public static void begins(Ability spell) {
+        cast = spell.getId();
         first = new ArrayList<>();
-        if (!instead) {
-            for (ManaCost cost : ability.getManaCostsToPay()) {
-                first.add(cost.getId());
-            }
+        for (ManaCost cost : spell.getManaCostsToPay()) {
+            first.add(cost.getId());
+        }
+    }
+
+    /** An alternative cost was chosen, so nothing of what is paid is the mana cost, even if it is written like it. */
+    public static void alternative(Ability ability) {
+        if (ability.getId().equals(cast)) {
+            first.clear();
         }
     }
 
