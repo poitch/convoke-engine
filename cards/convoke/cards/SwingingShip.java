@@ -96,16 +96,23 @@ class SwingingShipTriggeredAbility extends DelayedTriggeredAbility {
 
     @Override
     public boolean checkEventType(GameEvent event, Game game) {
-        return event.getType() == GameEvent.EventType.PHASE_CHANGED || event.getType() == GameEvent.EventType.COMBAT_PHASE_PRE;
+        return event.getType() == GameEvent.EventType.PHASE_CHANGED || event.getType() == GameEvent.EventType.COMBAT_PHASE_PRE
+                || event.getType() == GameEvent.EventType.CLEANUP_STEP_PRE;
     }
 
     @Override
     public boolean checkTrigger(GameEvent event, Game game) {
-        if (event.getType() == GameEvent.EventType.PHASE_CHANGED) {
-            begun = combatId.equals(event.getSourceId());
-            return false;
+        switch (event.getType()) {
+            case PHASE_CHANGED:
+                begun = combatId.equals(event.getSourceId());
+                return false;
+            case CLEANUP_STEP_PRE:
+                // It was for this turn only, and it would wait for the next one if this had no combat phase.
+                game.getState().getTurnMods().removeIf(mod -> mod.getId().equals(combatId));
+                return false;
+            default:
+                return begun;
         }
-        return begun;
     }
 }
 

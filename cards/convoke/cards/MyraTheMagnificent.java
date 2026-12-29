@@ -7,7 +7,6 @@ package convoke.cards;
 import convoke.attractions.AttractionEvent;
 import convoke.attractions.OpenAttractionEffect;
 import java.util.UUID;
-import mage.ApprovingObject;
 import mage.MageInt;
 import mage.MageObjectReference;
 import mage.abilities.Ability;
@@ -202,9 +201,7 @@ class MyraTheMagnificentCopyEffect extends OneShotEffect {
         }
         Card copied = game.copyCard(exiled, source, player.getId());
         if (copied != null && player.chooseUse(outcome, "Cast the copy of " + exiled.getIdName() + " without paying its mana cost?", source, game)) {
-            game.getState().setValue("PlayFromNotOwnHandZone" + copied.getId(), Boolean.TRUE);
-            player.cast(player.chooseAbilityForCast(copied, game, true), game, true, new ApprovingObject(source, game));
-            game.getState().setValue("PlayFromNotOwnHandZone" + copied.getId(), null);
+            CardUtil.castSingle(player, source, game, copied, true);
         }
         return true;
     }

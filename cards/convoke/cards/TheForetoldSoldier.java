@@ -9,7 +9,6 @@ import mage.MageInt;
 import mage.abilities.Ability;
 import mage.abilities.common.DealsDamageSourceTriggeredAbility;
 import mage.abilities.common.SimpleStaticAbility;
-import mage.abilities.costs.mana.ManaCostsImpl;
 import mage.abilities.effects.OneShotEffect;
 import mage.abilities.effects.common.combat.CantBeBlockedByMoreThanOneSourceEffect;
 import mage.abilities.effects.common.combat.MustBeBlockedByAtLeastOneSourceEffect;
@@ -83,7 +82,9 @@ class TheForetoldSoldierEffect extends OneShotEffect {
             return false;
         }
         Card card = game.getCard(permanent.getId());
-        if (card == null || !card.getAbilities(game).containsClass(ForetellAbility.class)) {
+        ForetellAbility own = card == null ? null
+                : (ForetellAbility) card.getAbilities().stream().filter(ForetellAbility.class::isInstance).findFirst().orElse(null);
+        if (own == null) {
             // A copy of it. What is on that card has no foretell cost, so it could not be cast.
             controller.moveCards(permanent, Zone.EXILED, source, game);
             if (card != null && game.getState().getZone(card.getId()) == Zone.EXILED) {
@@ -93,13 +94,7 @@ class TheForetoldSoldierEffect extends OneShotEffect {
         }
         ForetellAbility.doExileBecomesForetold(card, game, source, 0);
         // It has a foretell cost of its own, which another card that was a copy of the Soldier need not share.
-        for (Ability ability : card.getAbilities(game)) {
-            if (ability instanceof ForetellAbility) {
-                String rule = ability.getRule();
-                String cost = rule.substring("Foretell ".length(), rule.indexOf(" <i>"));
-                game.getState().setValue(card.getMainCard().getId().toString() + "Foretell Cost", new ManaCostsImpl<>(cost));
-            }
-        }
+        game.getState().setValue(card.getMainCard().getId() + "Foretell Cost", own.foretellCost.copy());
         return true;
     }
 }

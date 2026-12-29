@@ -16,7 +16,8 @@ import mage.watchers.Watcher;
  * Counts the spells and abilities that had players guess, or put cards or permanents into piles, this turn. Whatever
  * has a player choose a pile by <code>choosePile</code> is counted there. That is about half of the cards that make
  * piles. The others, and those that have somebody guess, each ask in a way of their own, so they are known by what
- * they say.
+ * they say as they resolve. Sixy Beast has somebody guess as it enters, when nothing resolves, and is counted by
+ * <code>guessing</code>.
  */
 public class PilesWatcher extends Watcher {
 

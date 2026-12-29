@@ -1,6 +1,7 @@
 // MSH 63 UNCOMMON Kid Loki
 package convoke.cards;
 
+import convoke.rules.Entering;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -100,7 +101,8 @@ class KidLokiWatcher extends Watcher {
     }
 
     private static String key(Permanent permanent, Game game) {
-        return permanent.getId().toString() + permanent.getZoneChangeCounter(game);
+        // One that enters with counters has them put on it before it is there.
+        return permanent.getId() + " " + (permanent.getZoneChangeCounter(game) + Entering.moves(permanent, game));
     }
 
     @Override

@@ -29,10 +29,8 @@ numbers are lit depends on the printing, so `1 Trash Bin (UNF) 232b` is not the 
 **The others** share what is in `convoke/dice` (changing what a die came to, counting dice)
 and `convoke/rules` (space sculptor, offspring that a spell is given, colors circled on a card).
 Cards from the Conspiracy sets that ask what was noted or removed while drafting find nothing, since
-nobody drafts here. The rest of what they do works. What the old ones do not do yet:
-
-- Equinox judges whether a spell would destroy a land by what the spell says and what it targets.
-- Two legends with Spy Kits on them do not share the names of nonlegendary creatures by themselves.
+nobody drafts here. The rest of what they do works. One of the old ones takes a shortcut: Equinox judges whether a
+spell would destroy a land by what the spell says and what it targets.
 
 XMage has some code for 21 more, and has them switched off because its engine cannot do what they say. They
 are here with what they need (Cybermen, chaos without a die, "choose X", lands that somebody else taps).
@@ -40,7 +38,8 @@ Two of them take a shortcut:
 
 - The planar deck has no order, so Susan Foreman's top two planes are any two that were not seen yet.
 - The Celestial Toymaker counts what has a player choose a pile. About half of the cards that make piles ask for
-  it in ways of their own, and so do all that have somebody guess: it knows those by the words they say.
+  it in ways of their own, and so do all that have somebody guess: it knows those by the words they say as they
+  resolve. Sixy Beast, whose guess comes as it enters, is counted by itself.
 
 One of XMage's own cards differs here too. Elvish House Party goes by the hour (UTC) in which its game was
 dealt, not by the clock, since a game has to come out the same when it is played again from its diary.

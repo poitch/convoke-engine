@@ -1,6 +1,7 @@
 // TMP 61 RARE Ertai's Meddling
 package convoke.cards;
 
+import convoke.rules.SwirledWordsEffect;
 import java.util.UUID;
 import mage.MageObjectReference;
 import mage.abilities.Ability;
@@ -88,7 +89,8 @@ class ErtaisMeddlingEffect extends OneShotEffect {
         if (player == null || x < 1) {
             return false;
         }
-        Spell original = spell.copy();
+        // A copy has none of the words that were changed in the text of the original.
+        Spell original = new Spell(spell, game);
         Card card = game.getCard(spell.getSourceId());
         if (!player.moveCards(spell, Zone.EXILED, source, game) || spell.isCopy() || card == null
                 || game.getState().getZone(card.getMainCard().getId()) != Zone.EXILED) {
@@ -187,6 +189,7 @@ class ErtaisMeddlingCounterEffect extends OneShotEffect {
         // It is not cast. It has the choices and the targets that the spell had.
         Spell spell = ((Spell) game.getState().getValue(key)).copy();
         spell.setControllerId(playerId);
+        SwirledWordsEffect.see(spell, game);
         ZoneChangeEvent event = new ZoneChangeEvent(card.getId(), source, playerId, Zone.EXILED, Zone.STACK);
         if (!ZonesHandler.cast(new ZoneChangeInfo.Stack(event, spell), source, game)) {
             return false;

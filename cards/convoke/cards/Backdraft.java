@@ -94,21 +94,21 @@ class BackdraftEffect extends OneShotEffect {
         if (player == null) {
             return false;
         }
-        List<UUID> spells = watcher.sorceries(player.getId());
-        UUID chosen = spells.get(0);
-        for (UUID spellId : spells) {
-            chosen = watcher.damage(spellId) > watcher.damage(chosen) ? spellId : chosen;
+        List<String> spells = watcher.sorceries(player.getId());
+        String chosen = spells.get(0);
+        for (String spell : spells) {
+            chosen = watcher.damage(spell) > watcher.damage(chosen) ? spell : chosen;
         }
         if (spells.size() > 1 && !Computers.decides(controller)) {
             Choice choice = new ChoiceImpl(true);
             choice.setMessage("Choose a sorcery spell");
             Map<String, String> names = new LinkedHashMap<>();
-            for (UUID spellId : spells) {
-                names.put(spellId.toString(), watcher.name(spellId) + " (" + watcher.damage(spellId) + " damage)");
+            for (String spell : spells) {
+                names.put(spell, watcher.name(spell) + " (" + watcher.damage(spell) + " damage)");
             }
             choice.setKeyChoices(names);
             if (controller.choose(outcome, choice, game) && choice.getChoiceKey() != null) {
-                chosen = UUID.fromString(choice.getChoiceKey());
+                chosen = choice.getChoiceKey();
             }
         }
         player.damage(watcher.damage(chosen) / 2, source.getSourceId(), source, game);

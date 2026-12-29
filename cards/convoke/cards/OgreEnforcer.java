@@ -1,7 +1,7 @@
 // VIS 89 RARE Ogre Enforcer
 package convoke.cards;
 
-import convoke.rules.MarkedDamageWatcher;
+import convoke.rules.Marks;
 import java.util.UUID;
 import mage.MageInt;
 import mage.abilities.Ability;
@@ -26,7 +26,7 @@ public final class OgreEnforcer extends CardImpl {
         this.toughness = new MageInt(4);
 
         // This creature can't be destroyed by lethal damage unless lethal damage dealt by a single source is marked on it.
-        this.addAbility(new SimpleStaticAbility(new OgreEnforcerEffect()), new MarkedDamageWatcher());
+        this.addAbility(new SimpleStaticAbility(new OgreEnforcerEffect()));
     }
 
     private OgreEnforcer(final OgreEnforcer card) {
@@ -67,9 +67,7 @@ class OgreEnforcerEffect extends ReplacementEffectImpl {
             return false;
         }
         Permanent permanent = game.getPermanent(event.getTargetId());
-        MarkedDamageWatcher watcher = game.getState().getWatcher(MarkedDamageWatcher.class);
-        return permanent != null && !permanent.isDeathtouched() && watcher != null
-                && watcher.most(permanent, game) < permanent.getToughness().getValue();
+        return permanent != null && !permanent.isDeathtouched() && Marks.most(permanent) < permanent.getToughness().getValue();
     }
 
     @Override

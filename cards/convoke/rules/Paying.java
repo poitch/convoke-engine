@@ -8,6 +8,7 @@ import mage.abilities.Ability;
 import mage.abilities.SpellAbility;
 import mage.abilities.common.PayMoreToCastAsThoughtItHadFlashAbility;
 import mage.abilities.costs.mana.ManaCost;
+import mage.abilities.costs.mana.VariableManaCost;
 import mage.abilities.keyword.JumpStartAbility;
 import mage.abilities.keyword.RetraceAbility;
 import mage.cards.Card;
@@ -15,7 +16,7 @@ import mage.constants.SpellAbilityCastMode;
 import mage.constants.SpellAbilityType;
 import mage.game.Game;
 
-/** Which single cost is being paid with mana. ManaPool.pay is told of the whole, and says here what the mana is put to. */
+/** Which part of a cost is being paid with mana. Whoever pays, or asks what could pay, says here which part it is. */
 public final class Paying {
 
     private static Mana used = null;
@@ -26,6 +27,10 @@ public final class Paying {
     private Paying() {
     }
 
+    /**
+     * Mana is being spent on a part of a cost, or somebody asks whether it could be. A part is known by the mana that
+     * was used for it. Null when that is over.
+     */
     public static void with(Mana usedManaToPay) {
         used = usedManaToPay;
     }
@@ -43,7 +48,8 @@ public final class Paying {
 
     /**
      * False when what is being paid is no part of the spell's mana cost: a kicker or another additional cost, or
-     * whatever is paid instead of the mana cost. True also when nothing of this spell is being paid yet.
+     * whatever is paid instead of the mana cost. When nothing is being paid, this is about whether the spell can be
+     * cast at all, and true unless it would be for another cost.
      */
     public static boolean forManaCost(Ability ability, Game game) {
         if (!(ability instanceof SpellAbility)) {
@@ -55,24 +61,31 @@ public final class Paying {
         if (!prototype && instead(spell)) {
             return false;
         }
+        if (used == null) {
+            return true;
+        }
         Card card = game.getCard(spell.getSourceId());
         List<UUID> printed = new ArrayList<>();
+        UUID x = null;
         for (ManaCost cost : prototype || card == null ? spell.getManaCosts() : card.getManaCost()) {
             printed.add(cost.getId());
+            x = cost instanceof VariableManaCost ? cost.getId() : x;
         }
         if (spell.getId().equals(cast)) {
             // None of it, if the spell is free.
             printed.retainAll(first);
         }
+        boolean hasX = printed.contains(x);
         for (ManaCost cost : spell.getManaCostsToPay()) {
             // What is printed goes by the same id among the costs that are to be paid. So does a kicker that is
             // written like it, but that comes after.
             boolean mana = printed.remove(cost.getId());
             if (cost.getUsedManaToPay() == used) {
-                return mana;
+                // "Spend only black mana on X" is a filter that only the mana for X has, however much there is left of it.
+                return mana || hasX && cost.hasColorFilter();
             }
         }
-        return true;
+        return false;
     }
 
     /** Whether this is another way to cast the card, for a cost that is not its mana cost but may be written just like it. */

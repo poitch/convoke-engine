@@ -11,9 +11,12 @@ import java.util.UUID;
 import mage.MageObject;
 import mage.ObjectColor;
 import mage.abilities.Ability;
+import mage.abilities.AbilityImpl;
 import mage.abilities.MageSingleton;
+import mage.abilities.Mode;
 import mage.abilities.SpellAbility;
 import mage.abilities.effects.Effect;
+import mage.abilities.effects.EffectImpl;
 import mage.abilities.mana.BlackManaAbility;
 import mage.abilities.mana.BlueManaAbility;
 import mage.abilities.mana.GreenManaAbility;
@@ -32,6 +35,9 @@ import mage.game.stack.Spell;
 import mage.players.Player;
 import mage.target.TargetImpl;
 import mage.target.Targets;
+import mage.target.targetadjustment.ConditionalTargetAdjuster;
+import mage.target.targetadjustment.GenericTargetAdjuster;
+import mage.target.targetadjustment.TargetAdjuster;
 import mage.util.CardUtil;
 import mage.util.Copyable;
 
@@ -225,7 +231,7 @@ public final class Words implements Copyable<Words> {
         return swap(what, false, from, to, fromType, toType, words);
     }
 
-    /** Before a spell that has been cast is changed: its copies will have the text it has now. */
+    /** Before the words of a spell are changed for the first time: its copies will have the text it has now. */
     static void keep(Spell spell, Game game) {
         for (SpellAbility ability : spell.getSpellAbilities()) {
             if (game.getState().getValue(BEFORE + ability.getId()) == null) {
@@ -234,25 +240,72 @@ public final class Words implements Copyable<Words> {
         }
     }
 
-    /** A spell is copied: what it is without the changes, with the targets it has now. */
+    /**
+     * A spell is copied: what it is without the changes. What was decided as it was cast is as it is now: X, a kicker,
+     * the modes and the targets. That may have come after the first change.
+     */
     public static SpellAbility unchanged(SpellAbility ability, Game game) {
         SpellAbility before = (SpellAbility) game.getState().getValue(BEFORE + ability.getId());
         if (before == null) {
             return ability;
         }
-        before = before.copy();
-        for (UUID modeId : ability.getModes().getSelectedModes()) {
-            Targets now = ability.getModes().get(modeId).getTargets();
-            Targets targets = before.getModes().get(modeId).getTargets();
+        SpellAbility copy = ability.copy();
+        // A card's own can ask the player for something, and asks once. It makes targets with the words that it has in its code.
+        TargetAdjuster adjuster = before.getTargetAdjuster();
+        boolean shared = adjuster instanceof GenericTargetAdjuster || adjuster instanceof ConditionalTargetAdjuster;
+        ((AbilityImpl) copy).targetAdjuster = adjuster;
+        for (UUID modeId : copy.getModes().getSelectedModes()) {
+            Mode mode = copy.getModes().get(modeId);
+            Mode was = was(mode, before);
+            // Only those that it still has: epic takes itself away.
+            mode.getEffects().replaceAll(now -> was.getEffects().stream().filter(effect -> effect.getId().equals(now.getId())).findFirst()
+                    .map(effect -> was(effect, now)).orElse(now));
+            if (adjuster != null && !shared) {
+                continue;
+            }
+            Targets now = mode.getTargets().copy();
+            mode.getTargets().clear();
+            mode.getTargets().addAll(was.getTargets().copy());
+            if (shared) {
+                copy.getModes().setActiveMode(modeId);
+                adjuster.adjustTargets(copy, game);
+            }
+            if (mode.getTargets().size() != now.size()) {
+                // There can be one for each opponent, and somebody may have left the game.
+                mode.getTargets().clear();
+                mode.getTargets().addAll(now);
+                continue;
+            }
             for (int i = 0; i < now.size(); i++) {
                 // One that has left since it was chosen is still that object, and no longer there.
-                ((TargetImpl) targets.get(i)).chosenAs((TargetImpl) now.get(i));
+                ((TargetImpl) mode.getTargets().get(i)).chosenAs((TargetImpl) now.get(i));
             }
         }
-        return before;
+        return copy;
     }
 
-    /** A card is cast. As a spell it goes by the id it had the last time, and has none of what was changed then. */
+    /** An effect as it was, but with what was noted on it since, such as what a cost was paid with. */
+    private static Effect was(Effect before, Effect now) {
+        Effect effect = before.copy();
+        ((EffectImpl) effect).values = ((EffectImpl) now).values;
+        return effect;
+    }
+
+    /** A mode as it was. One that is chosen a second time has another id then, but the same effects. */
+    private static Mode was(Mode mode, SpellAbility before) {
+        for (Mode each : before.getModes().values()) {
+            if (each.getId().equals(mode.getId())
+                    || each.getEffects().stream().anyMatch(effect -> mode.getEffects().stream().anyMatch(now -> now.getId().equals(effect.getId())))) {
+                return each;
+            }
+        }
+        return mode;
+    }
+
+    /**
+     * A spell comes onto the stack. One that is cast goes by the id that its card had as a spell the last time, and has
+     * none of what was changed then.
+     */
     static void forget(Spell spell, Game game) {
         for (UUID id : ids(spell)) {
             drop(KEY + id, game);

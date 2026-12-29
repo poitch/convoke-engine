@@ -21,8 +21,6 @@ import mage.util.CardUtil;
 /** All instances of color words in the text of spells and permanents are changed to the chosen color word. */
 public class SwirledWordsEffect extends ContinuousEffectImpl {
 
-    /** Where a game keeps which color was put into a spell. */
-    private static final String KEY = "swirled words ";
     /** Set once there was one of these in a game. */
     private static final String ANY = "swirled words";
 
@@ -63,7 +61,8 @@ public class SwirledWordsEffect extends ContinuousEffectImpl {
         // What this has done to a spell stays, even if this goes before it resolves.
         ObjectColor newest = now(game);
         for (StackObject object : game.getStack()) {
-            if (object instanceof Spell) {
+            // One that is being cast is seen as soon as all that is spliced onto it is there.
+            if (object instanceof Spell && ((Spell) object).swirled != null) {
                 change((Spell) object, newest, game);
             }
         }
@@ -71,21 +70,23 @@ public class SwirledWordsEffect extends ContinuousEffectImpl {
     }
 
     private static void change(Spell spell, ObjectColor color, Game game) {
-        if (color != null && !color.getDescription().equals(game.getState().getValue(KEY + spell.getId()))) {
-            game.getState().setValue(KEY + spell.getId(), color.getDescription());
+        if (color != null && !color.getDescription().equals(spell.swirled)) {
+            spell.swirled = color.getDescription();
+            Words.keep(spell, game);
             Words.everyColor(color).change(spell, game);
         }
     }
 
-    /** A spell is being cast, and all that is spliced onto it is there. Its targets are chosen by the words it has now. */
+    /**
+     * A spell is being cast, and all that is spliced onto it is there. Or it comes onto the stack in another way, as a
+     * copy. Its targets are chosen by the words it has now.
+     */
     public static void see(Spell spell, Game game) {
         if (spell == null) {
             return;
         }
         Words.forget(spell, game);
-        if (game.getState().getValue(KEY + spell.getId()) != null) {
-            game.getState().setValue(KEY + spell.getId(), null);
-        }
+        spell.swirled = "";
         change(spell, now(game), game);
     }
 
