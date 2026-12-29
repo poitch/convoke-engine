@@ -23,7 +23,7 @@ pub enum Code {
     /// Something went wrong in the engine.
     CODE_FAILED = 8i32,
     /// The engine the game is on cannot be reached just now. Only a router says this; try again. The
-    /// request may have got there before, so send a `Start` again with the same `token`.
+    /// request may have got there before. How to send a `Start` again is said at its `token`.
     CODE_AWAY = 9i32,
 }
 impl Code {
