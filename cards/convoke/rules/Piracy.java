@@ -9,6 +9,7 @@ import mage.abilities.Ability;
 import mage.abilities.ActivatedAbility;
 import mage.abilities.SpellAbility;
 import mage.abilities.costs.Cost;
+import mage.abilities.costs.common.SacrificeSourceCost;
 import mage.abilities.costs.common.TapSourceCost;
 import mage.abilities.mana.ActivatedManaAbilityImpl;
 import mage.abilities.mana.conditional.ManaCondition;
@@ -43,6 +44,8 @@ public final class Piracy {
         return ability instanceof ActivatedManaAbilityImpl
                 && sails(playerId, game)
                 && ability.getCosts().stream().anyMatch(TapSourceCost.class::isInstance)
+                // Nobody can sacrifice what somebody else controls.
+                && ability.getCosts().stream().noneMatch(SacrificeSourceCost.class::isInstance)
                 && abroad(game.getPermanent(ability.getSourceId()), playerId, game);
     }
 

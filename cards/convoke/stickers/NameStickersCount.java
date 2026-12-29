@@ -22,7 +22,7 @@ public enum NameStickersCount implements DynamicValue {
     @Override
     public int calculate(Game game, Ability source, Effect effect) {
         int count = 0;
-        for (Sticker sticker : Stickers.on(source.getSourceId(), StickerKind.NAME, game)) {
+        for (Sticker sticker : Stickers.onSource(source, StickerKind.NAME, game)) {
             switch (this) {
                 case ALL:
                     count++;

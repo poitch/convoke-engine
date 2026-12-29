@@ -1,5 +1,6 @@
 package convoke;
 
+import convoke.rules.Paying;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.HashSet;
@@ -257,28 +258,30 @@ public class Look {
         }
         return false;
     }
-    /** Whether one mana of this kind can go towards a cost, also where it counts as another kind. */
+    /**
+     * Whether one mana of this kind can go towards a cost, also where it counts as another kind. That can depend on
+     * the part it pays: North Star is for the mana cost and not for a kicker.
+     */
     private static boolean pays(ManaType type, Ability paying, ManaCost unpaid, Game game) {
-        ManaPoolItem item = new ManaPoolItem();
-        item.add(type, 1);
-        for (ManaType as : KINDS) {
-            if (takes(unpaid, as)
-                    && game.getContinuousEffects().asThoughMana(as, item, paying.getSourceId(), paying, paying.getControllerId(), game) == type) {
-                return true;
-            }
-        }
-        return false;
-    }
-    /** Whether a cost has a part for this kind of mana. HybridManaCost.testPay says yes to too much. */
-    private static boolean takes(ManaCost cost, ManaType type) {
-        if (cost instanceof ManaCosts) {
-            for (ManaCost part : (ManaCosts<ManaCost>) cost) {
-                if (takes(part, type)) {
+        if (unpaid instanceof ManaCosts) {
+            for (ManaCost part : (ManaCosts<ManaCost>) unpaid) {
+                if (pays(type, paying, part, game)) {
                     return true;
                 }
             }
             return false;
         }
+        ManaPoolItem item = new ManaPoolItem();
+        item.add(type, 1);
+        for (ManaType as : KINDS) {
+            if (takes(unpaid, as) && Paying.asThough(as, item, paying, unpaid, game) == type) {
+                return true;
+            }
+        }
+        return false;
+    }
+    /** Whether a part of a cost can be paid with this kind of mana. HybridManaCost.testPay says yes to too much. */
+    private static boolean takes(ManaCost cost, ManaType type) {
         Mana mana = new Mana(type);
         if (cost instanceof HybridManaCost) {
             for (ColoredManaSymbol color : ColoredManaSymbol.values()) {

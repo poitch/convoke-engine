@@ -137,11 +137,14 @@ pub const PATCHES: &[Patch] = &[
     patch("mage.game.match.MatchImpl", 1, "sb.append(\"<br/><b>Match score:</b><br/>\");", "if (convoke.Fixes.seated()) return \"Game has started\"; sb.append(\"<br/><b>Match score:</b><br/>\");"),
     patch("mage.player.ai.ComputerPlayer7", 1, "root = root.children.get(0);", "root = convoke.Fixes.chosen(root.children.get(0));"),
     patch("mage.player.ai.ComputerPlayer7", 1, "logger.info(\"AI player can't find next action: \" + getName());", "root = null;"),
+    // A card that is on the battlefield leaves it as the permanent it is there.
+    patch("mage.abilities.keyword.ForetellAbility", 1, "controller.moveCardsToExile(card, source, game, false, exileId,", "controller.moveCardsToExile(game.getPermanent(card.getId()) == null ? card : game.getPermanent(card.getId()), source, game, false, exileId,"),
     // It may have exiled nothing as it entered.
     patch("mage.cards.d.Dermotaxi", 1, "game.getCard(sourcePermanent.getImprinted().get(0));", "sourcePermanent.getImprinted().isEmpty() ? null : game.getCard(sourcePermanent.getImprinted().get(0));"),
-    patch("mage.game.GameImpl", 1, "Map<Player, Card> playerCompanionMap = new HashMap<>();", "convoke.stickers.Stickers.deal(this); convoke.attractions.Attractions.deal(this); convoke.rules.CircledColorsAbility.circle(this); Map<Player, Card> playerCompanionMap = new HashMap<>();"),
+    patch("mage.game.GameImpl", 1, "Map<Player, Card> playerCompanionMap = new HashMap<>();", "convoke.attractions.Attractions.deal(this); convoke.stickers.Stickers.deal(this); convoke.rules.CircledColorsAbility.circle(this); Map<Player, Card> playerCompanionMap = new HashMap<>();"),
     patch("mage.game.ZonesHandler", 1, "game.setZone(event.getTargetId(), event.getToZone());", "game.setZone(event.getTargetId(), event.getToZone()); convoke.stickers.Stickers.moved(event.getTargetId(), event.getToZone(), game);"),
     patch("mage.players.PlayerImpl", 1, "int min = dieResults.stream().map(Integer.class::cast).mapToInt(Integer::intValue).min().orElse(0);", "int min = convoke.stickers.Dice.ignored(rollDiceEvent, dieResults, i, game);"),
+    patch("mage.players.PlayerImpl", 1, "this.choose(Outcome.Neutral, choice, game);\n            final RollDieResult chosen", "convoke.stickers.Dice.chooser(this, rollDiceEvent, game).choose(Outcome.Neutral, choice, game);\n            final RollDieResult chosen"),
     patch("mage.game.ZonesHandler", 1, "game.addCommander(new Commander(card));", "if (!convoke.attractions.Attractions.junked(card, game)) game.addCommander(new Commander(card));"),
     patch("mage.cards.CardImpl", 1, "for (CommandObject commandObject : game.getState().getCommand()) {", "removed = convoke.attractions.Attractions.leaves(this, game); for (CommandObject commandObject : game.getState().getCommand()) {"),
     patch("mage.game.turn.PreCombatMainStep", 1, "saga.addCounters(CounterType.LORE.createInstance(), activePlayerId, null, game, false);\n            }\n        }", "saga.addCounters(CounterType.LORE.createInstance(), activePlayerId, null, game, false);\n            }\n        }\n        convoke.attractions.Attractions.mainPhase(activePlayerId, game);"),
@@ -158,6 +161,7 @@ pub const PATCHES: &[Patch] = &[
     patch("mage.abilities.AbilityImpl", 1, "if (!getModes().choose(game, this)) {", "convoke.rules.ModesOfX.count(this, game); if (!getModes().choose(game, this)) {"),
     patch("mage.abilities.Modes", 1, "if (this.getSelectedModes().size() >= MAX_MODES_TO_SELECT) {", "if (this.getSelectedModes().size() >= Math.max(MAX_MODES_TO_SELECT, this.getMinModes())) {"),
     patch("mage.abilities.ActivatedAbilityImpl", 1, "return isControlledByPlayer(playerId, game);", "return isControlledByPlayer(playerId, game) || convoke.rules.Piracy.may(this, playerId, game);"),
+    patch("mage.abilities.keyword.ForetellAbility", 1, "public class ForetellAbility extends SpecialAction {\n\n    private final ManaCosts<ManaCost> foretellCost;", "public class ForetellAbility extends SpecialAction {\n\n    public final ManaCosts<ManaCost> foretellCost;"),
     patch("mage.abilities.effects.common.DestroyAllEffect", 1, "private final FilterPermanent filter;", "public final FilterPermanent filter;"),
     patch("mage.abilities.effects.mana.ManaEffect", 1, "Mana manaToAdd = produceMana(game, source);", "Mana manaToAdd = convoke.rules.Piracy.only(produceMana(game, source), source, game);"),
     patch("mage.abilities.effects.common.PlaneswalkEffect", 1, "Plane.createRandomPlane();", "convoke.rules.PlanarChoiceAbility.next(controller, planesVisited, game);"),
@@ -170,13 +174,46 @@ pub const PATCHES: &[Patch] = &[
     patch("mage.abilities.keyword.DisturbAbility", 1, "return card.getSpellAbility().canActivate(playerId, game);", "return convoke.rules.Lent.canActivate(card.getSpellAbility(), playerId, game);"),
     patch("mage.abilities.AbilityImpl", 1, "boolean effectResult = effect.apply(game, this);", "boolean effectResult = convoke.rules.Words.apply(effect, this, game);"),
     patch("mage.game.permanent.token.TokenImpl", 1, "CreateTokenEvent event = new CreateTokenEvent(source, controllerId, amount, tokens);", "tokens.forEach(token -> convoke.rules.Words.change(token, source, game)); CreateTokenEvent event = new CreateTokenEvent(source, controllerId, amount, tokens);"),
+    patch("mage.game.permanent.token.TokenImpl", 1, "newPermanent.setTapped(tapped);", "newPermanent.setTapped(tapped); if (!created) { convoke.rules.ChangedWordsEffect.becomes(source, newPermanent, game); }"),
+    patch("mage.game.stack.Spell", 1, "new Spell(copiedPart, this.ability.copySpell(this.card, copiedPart),", "new Spell(copiedPart, convoke.rules.Words.unchanged(this.ability, game).copySpell(this.card, copiedPart),"),
+    patch("mage.game.stack.Spell", 1, "SpellAbility newAbility = spellAbility.copy(); // e.g. spliced spell", "SpellAbility newAbility = convoke.rules.Words.unchanged(spellAbility, game).copy(); // e.g. spliced spell"),
+    patch("mage.game.stack.Spell", 1, "spellCopy.syncZoneChangeCounterOnStack(this, game);", "spellCopy.syncZoneChangeCounterOnStack(this, game); convoke.rules.SwirledWordsEffect.see(spellCopy, game);"),
+    // The color of all color words in a spell. Empty if they are as before, and null as long as nobody has seen to it.
+    patch("mage.game.stack.Spell", 1, "private boolean prototyped;", "private boolean prototyped; public String swirled;"),
+    patch("mage.game.stack.Spell", 1, "this.prototyped = spell.prototyped;", "this.prototyped = spell.prototyped; this.swirled = spell.swirled;"),
+    // With a game, it is a copy without the words that were changed.
+    patch("mage.game.stack.Spell", 1, "protected Spell(final Spell spell) {", "protected Spell(final Spell spell) { this(spell, null); } public Spell(final Spell spell, Game game) {"),
+    patch("mage.game.stack.Spell", 1, "this.spellAbilities.add(spellAbility.copy());", "this.spellAbilities.add((game == null ? spellAbility : convoke.rules.Words.unchanged(spellAbility, game)).copy());"),
     patch("mage.game.stack.Spell", 1, "return card.getRules(game);", "return convoke.rules.Words.text(this, card.getRules(game), game);"),
-    patch("mage.players.PlayerImpl", 1, "if (spell.activate(game, allowedIdentifiers, noMana)) {", "convoke.rules.SwirledWordsEffect.see(spell, game); if (spell.activate(game, allowedIdentifiers, noMana)) {"),
-    patch("mage.abilities.effects.RedirectionEffect", 1, "if (damageToRedirect < 1) {", "if (damageToRedirect < 1 || convoke.rules.StaysPut.is(event.getTargetId(), game)) {"),
+    patch("mage.abilities.SpellAbility", 1, "return super.canChooseTarget(game, playerId);", "SpellAbility cast = convoke.rules.SwirledWordsEffect.cast(this, game); return canChooseTargetAbility(cast, cast.getModes(), game, playerId);"),
+    patch("mage.abilities.SpellAbility", 1, "return canChooseTargetAbility(abilityToModify, getModes(), game, abilityToModify.getControllerId());", "return canChooseTargetAbility(abilityToModify, convoke.rules.SwirledWordsEffect.cast(this, game).getModes(), game, abilityToModify.getControllerId());"),
+    patch("mage.abilities.AbilityImpl", 1, "game.getContinuousEffects().applySpliceEffects(this, game);", "convoke.rules.Paying.begins(this); game.getContinuousEffects().applySpliceEffects(this, game); convoke.rules.SwirledWordsEffect.see(game.getStack().getSpell(getId()), game);"),
+    patch("mage.abilities.AbilityImpl", 1, "private TargetAdjuster targetAdjuster = null;", "public TargetAdjuster targetAdjuster = null;"),
+    patch("mage.abilities.effects.EffectImpl", 1, "protected Map<String, Object> values;", "public Map<String, Object> values;"),
+    patch("mage.target.TargetImpl", 1, "private void rememberZoneChangeCounter(UUID id, Game game) {", "public void chosenAs(TargetImpl other) { targets.clear(); targets.putAll(other.targets); zoneChangeCounters.clear(); zoneChangeCounters.putAll(other.zoneChangeCounters); chosen = other.chosen; } private void rememberZoneChangeCounter(UUID id, Game game) {"),
+    patch("mage.abilities.effects.ContinuousEffects", 1, "if (!effect.isUsed()) {", "if (!effect.isUsed() && !convoke.rules.StaysPut.from(effect, event, game)) {"),
+    patch("mage.abilities.effects.ContinuousEffects", 1, "if (effect.applies(idToCheck, affectedAbility, ability, game, controllerId)) {", "if (effect.applies(idToCheck, affectedAbility, ability, game, controllerId) && !convoke.rules.Lent.passedOn(effect, possibleApprovingObjects)) {"),
+    patch("mage.abilities.AbilityImpl", 1, "// 2. ADDITIONAL COST", "if (alternativeChosen != null) { convoke.rules.Paying.alternative(this); }"),
+    patch("mage.players.ManaPool", 1, "public boolean pay(ManaType manaType, Ability ability, Filter filter, Game game, Cost costToPay, Mana usedManaToPay) {", "public boolean pay(ManaType manaType, Ability ability, Filter filter, Game game, Cost costToPay, Mana usedManaToPay) { convoke.rules.Paying.with(usedManaToPay); try { return spend(manaType, ability, filter, game, costToPay, usedManaToPay); } finally { convoke.rules.Paying.with(null); } } private boolean spend(ManaType manaType, Ability ability, Filter filter, Game game, Cost costToPay, Mana usedManaToPay) {"),
+    patch("mage.player.ai.ComputerPlayer", 1, "ManaType possibleAsThoughPoolManaType = game.getContinuousEffects().asThoughMana(checkType, possiblePoolItem, abilityToPay.getSourceId(), abilityToPay, abilityToPay.getControllerId(), game);", "ManaType possibleAsThoughPoolManaType = convoke.rules.Paying.asThough(checkType, possiblePoolItem, abilityToPay, checkCost, game);"),
+    // What is left of a cost is known by the same mana as the cost.
+    patch("mage.abilities.costs.mana.GenericManaCost", 1, "return unpaid;", "unpaid.usedManaToPay = usedManaToPay; return unpaid;"),
+    patch("mage.abilities.costs.mana.ColorlessManaCost", 1, "return unpaid;", "unpaid.usedManaToPay = usedManaToPay; return unpaid;"),
+    // Ours come with the card that needs them, and what asks for one goes without.
+    patch("mage.game.GameState", 1, "return watcherClass.cast(getWatcher(watcherKey));", "return !watchers.containsKey(watcherKey) && watcherClass.getName().startsWith(\"convoke.\") ? null : watcherClass.cast(getWatcher(watcherKey));"),
+    // Which source has marked how much of the damage: this comes and goes with the damage.
+    patch("mage.game.permanent.PermanentImpl", 1, "protected int damage;", "protected int damage; public Map<MageObjectReference, Integer> marks;"),
+    patch("mage.game.permanent.PermanentImpl", 1, "this.damage = permanent.damage;", "this.damage = permanent.damage; this.marks = permanent.marks;"),
+    patch("mage.game.permanent.PermanentImpl", 1, "this.damage = CardUtil.overflowInc(this.damage, actualDamageDone);", "this.damage = CardUtil.overflowInc(this.damage, actualDamageDone); this.marks = convoke.rules.Marks.add(this.marks, attackerId, attacker, source, actualDamageDone, game);"),
+    patch("mage.game.permanent.PermanentImpl", 2, "damage = 0;", "damage = 0; this.marks = null;"),
+    patch("mage.game.GameImpl", 1, "filterLegendName.add(new NamePredicate(legend.getName()));", "filterLegendName.add((mage.filter.predicate.Predicate<MageObject>) (other, game) -> CardUtil.haveSameNames(other, legend));"),
     patch("mage.filter.predicate.mageobject.NamePredicate", 1, "String[] inputNames = extractNames(input.getName());", "if (convoke.rules.EveryNameAbility.has(input, name)) { return true; } String[] inputNames = extractNames(input.getName());"),
     patch("mage.filter.predicate.mageobject.ChosenNamePredicate", 1, "return CardUtil.haveSameNames(input.getObject().getName(), cardName);", "return convoke.rules.EveryNameAbility.has(input.getObject(), cardName) || CardUtil.haveSameNames(input.getObject().getName(), cardName);"),
     patch("mage.util.CardUtil", 1, "return object1 != null && object2 != null && haveSameNames(object1.getName(), object2.getName());", "return object1 != null && object2 != null && (convoke.rules.EveryNameAbility.share(object1, object2) || haveSameNames(object1.getName(), object2.getName()));"),
     patch("mage.game.GameImpl", 1, "AtomicBoolean somethingHappened = new AtomicBoolean(false);", "AtomicBoolean somethingHappened = new AtomicBoolean(convoke.rules.Sectors.assign(this));"),
+    patch("mage.player.human.HumanPlayer", 1, "java.util.List<? extends Card> pile2, Game game) {", "java.util.List<? extends Card> pile2, Game game) { convoke.rules.PilesWatcher.choosing(game);"),
+    patch("mage.player.ai.ComputerPlayer", 1, "List<? extends Card> pile2, Game game) {", "List<? extends Card> pile2, Game game) { convoke.rules.PilesWatcher.choosing(game);"),
+    patch("mage.cards.s.SixyBeast", 1, "int guessedAmount = opponent.getAmount(", "convoke.rules.PilesWatcher.guessing(game); int guessedAmount = opponent.getAmount("),
 ];
 
 /// The source of a class as it is to be read, and the patches that no longer fit it.
@@ -358,6 +395,24 @@ fn symbol(t: &str, letter: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A card without its line at the top would only be missing, with nothing to say so.
+    #[test]
+    fn every_card_says_what_it_was_printed_as() {
+        let cards: Vec<_> = classes().filter(|c| c.starts_with("convoke.cards.")).collect();
+        assert!(!cards.is_empty());
+        for class in cards {
+            let mine: Vec<_> = printings().filter(|p| p.class == class).collect();
+            assert!(!mine.is_empty(), "{class} has no printing");
+            for p in mine {
+                assert!(["COMMON", "UNCOMMON", "RARE", "MYTHIC", "SPECIAL"].contains(&p.rarity), "{class}: {}", p.rarity);
+                assert!(p.number.starts_with(|c: char| c.is_ascii_digit()), "{class}: {}", p.number);
+                assert!(p.name.is_ascii(), "{class}: names are looked up without accents");
+            }
+        }
+        assert_eq!(sheets().len(), 48);
+        assert_eq!(classes().filter(|c| attraction(c)).count(), 22);
+    }
 
     #[test]
     fn finds_what_xmages_patterns_find() {

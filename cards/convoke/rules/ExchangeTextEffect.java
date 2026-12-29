@@ -1,7 +1,10 @@
 package convoke.rules;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
 import mage.MageObjectReference;
 import mage.abilities.Ability;
 import mage.abilities.SpellAbility;
@@ -58,8 +61,15 @@ public class ExchangeTextEffect extends ContinuousEffectImpl {
             // At this moment they have what is printed on them, or on what they are copies of.
             for (int i = 1; i >= 0; i--) {
                 List<Ability> box = new ArrayList<>();
+                // Some come with another, and are given together with it.
+                Set<UUID> parts = new HashSet<>();
                 for (Ability ability : creatures[i].getAbilities()) {
-                    if (!(ability instanceof SpellAbility)) {
+                    for (Ability part : ability.getSubAbilities()) {
+                        parts.add(part.getOriginalId());
+                    }
+                }
+                for (Ability ability : creatures[i].getAbilities()) {
+                    if (!(ability instanceof SpellAbility) && !parts.contains(ability.getOriginalId())) {
                         box.add(ability.copy());
                     }
                 }

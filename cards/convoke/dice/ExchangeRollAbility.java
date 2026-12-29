@@ -1,6 +1,7 @@
 package convoke.dice;
 
 import convoke.rules.Computers;
+import convoke.rules.Entering;
 import java.util.List;
 import mage.abilities.Ability;
 import mage.abilities.StaticAbility;
@@ -53,11 +54,11 @@ public class ExchangeRollAbility extends StaticAbility {
     }
 
     /** An ability that is over and done with: what comes of it does not end when its permanent loses its abilities. */
-    private static Ability source(Permanent permanent, Ability ability, Game game) {
+    public static Ability source(Permanent permanent, Ability ability, Game game) {
         Ability source = new SimpleActivatedAbility(Zone.ALL, new InfoEffect(""), new GenericManaCost(0));
         source.setSourceId(permanent.getId());
         source.setControllerId(ability.getControllerId());
-        source.setSourceObjectZoneChangeCounter(permanent.getZoneChangeCounter(game));
+        source.setSourceObjectZoneChangeCounter(permanent.getZoneChangeCounter(game) + Entering.moves(permanent, game));
         return source;
     }
 }
