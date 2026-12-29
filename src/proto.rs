@@ -3356,9 +3356,10 @@ pub struct Start {
     /// Field 6: `open`
     pub open: bool,
     /// What you call this request, in up to 100 letters that nobody else would come up with. If no answer
-    /// comes, or CODE_AWAY, send it again as it is: a game that has begun because of it is not started
-    /// twice, unless the engine was started again since and could not read its diary. Without it, the game
-    /// would be there with nobody to know its keys.
+    /// comes, or CODE_AWAY, send it again as it is. If a game has begun because of it, you get that one for
+    /// as long as the engine has it: until it is stopped or has been over for an hour, and after a restart
+    /// only if the engine keeps diaries and could go on with it. Otherwise another game begins. Without a
+    /// token, the game would be there with nobody to know its keys.
     ///
     /// Field 7: `token`
     pub token: ::buffa::alloc::string::String,
