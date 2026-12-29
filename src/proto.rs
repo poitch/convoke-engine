@@ -23,7 +23,7 @@ pub enum Code {
     /// Something went wrong in the engine.
     CODE_FAILED = 8i32,
     /// The engine the game is on cannot be reached just now. Only a router says this; try again. The
-    /// request may have got there before, so send a `Start` again with the same `token`.
+    /// request may have got there before. How to send a `Start` again is said at its `token`.
     CODE_AWAY = 9i32,
 }
 impl Code {
@@ -3356,9 +3356,10 @@ pub struct Start {
     /// Field 6: `open`
     pub open: bool,
     /// What you call this request, in up to 100 letters that nobody else would come up with. If no answer
-    /// comes, or CODE_AWAY, send it again as it is: a game that has begun because of it is not started
-    /// twice, unless the engine was started again since and could not read its diary. Without it, the game
-    /// would be there with nobody to know its keys.
+    /// comes, or CODE_AWAY, send it again as it is, within minutes. If a game has begun because of it that
+    /// the engine still has, you get that one, even if it is over by now. An engine lets go of a game that is
+    /// stopped, and of any other some time after it was last played, and may be without it after a restart.
+    /// Then another game begins. Without a token, the game would be there with nobody to know its keys.
     ///
     /// Field 7: `token`
     pub token: ::buffa::alloc::string::String,
