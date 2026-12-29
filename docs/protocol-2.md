@@ -94,7 +94,7 @@ If the connection is lost before the reply, nobody knows the game's keys. So a h
 `token` of its own, and sends the same again: it gets the game that began, or else one begins now. The
 same goes for `CODE_AWAY`, which an engine never says itself. It is for a router in front of several,
 which comes in a later change and cannot always know whether the request got there. The token is in
-the game's diary, so while an engine cannot read that (`Status.for_next`) another game begins.
+the game's diary, so if an engine could not read that as it started, another game begins.
 
 A game is over when somebody has won it, and also when the last person has left and only computers would go
 on playing. Then `over` names no winner. The same goes for one that the engine has to give up because of a

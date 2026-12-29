@@ -96,11 +96,13 @@ the same machine runs them, and each replacement has to keep them passing.
   the file, or if it came to one three times after the same move, since then it may not get
   past it. But its diary stays where it is for the next server, unless somebody ends
   the game before that. To that one it is as if this one had been down from then on, so the
-  diary is no older. By the bridge's protocol people can still leave such a game, which is
-  written down as in any other.
+  diary is no older. People can still give such a game up, or leave it by the bridge's
+  protocol, which is written down as in any other.
 - Of a diary that cannot be read as the server starts, only the name is known, which is that of
-  the game. So there is no table to follow it at or to remove, and nobody can leave it. `Stop`
-  ends it all the same, whichever protocol it was played by.
+  the game. So there is no table to follow it at or to remove, and nobody can give it up or
+  leave it. `Stop` ends it all the same, whichever protocol it was played by.
+- A diary that cannot be removed when its game is done with is tried again every minute. Until
+  then the next server would have that game again, so `status` counts it with those.
 - A diary says when its game has ended. For an hour it still comes back so that whoever was
   away can see how, but after those that are on, unless servers went down with them. One
   that will not, or that the server went down with, is deleted: nothing is lost. Only

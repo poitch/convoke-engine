@@ -615,7 +615,9 @@ impl Server {
             d.beat();
         }
         all.iter().for_each(|t| lock(&t.diary).iter_mut().for_each(Diary::catch_up));
-        lock(&d.done).retain(|(path, to)| aside(path, to).is_err());
+        // Whoever asks how many there are does not wait for the disk.
+        let done = lock(&d.done).clone();
+        done.iter().filter(|(path, to)| aside(path, to).is_ok()).for_each(|x| lock(&d.done).retain(|y| y != x));
     }
     /// Nothing has happened at this table for so long.
     fn look_after(self: &Arc<Server>, t: &Arc<Table>, still: Duration) {
@@ -1199,6 +1201,7 @@ impl Server {
     }
     pub fn drop_table(&self, t: &Arc<Table>) {
         lock(&self.tables).remove(&t.id);
+        t.for_next.store(false, Ordering::Relaxed);
         let game = lock(&t.game).clone();
         if let Some(g) = game {
             lock(&self.games).remove(&g);
@@ -1247,7 +1250,7 @@ impl Server {
     /// The next server is not to have this diary, see `aside`. If that fails, it is tried again later.
     fn away_with(&self, diary: &std::path::Path, to: &'static str) {
         if let Err(e) = aside(diary, to) {
-            eprintln!("[engine] {}: {e}. If the engine stops now, the next one has this game again", diary.display());
+            eprintln!("[engine] {} cannot be taken away now: {e}. If the engine stops before it is, the next one has this game again", diary.display());
             self.diaries.iter().for_each(|d| lock(&d.done).push((diary.into(), to)));
         }
     }
@@ -1413,10 +1416,11 @@ impl Server {
         }
     }
 
-    /// How many games this server could not go on with, and leaves to the next one.
+    /// How many games the next server may have that are not on here: this one could not go on with them, or
+    /// cannot take their diaries away just now.
     fn for_next(&self) -> usize {
-        let unread = self.diaries.as_ref().map_or(0, |d| lock(&d.unread).len());
-        unread + lock(&self.tables).values().filter(|t| t.is_for_next()).count()
+        let here = self.diaries.as_ref().map_or(0, |d| lock(&d.unread).len() + lock(&d.done).len());
+        here + lock(&self.tables).values().filter(|t| t.is_for_next()).count()
     }
     /// How much is going on here, for whoever decides where the next table goes or looks after this
     /// machine. Nobody has to be logged in for it.
@@ -1680,6 +1684,14 @@ impl Server {
         })
     }
 
+    /// Whoever sits there gives up a game that is left to the next server, which has it without them. Says
+    /// whether it is.
+    pub fn concede(self: &Arc<Server>, t: &Arc<Table>, seat: usize) -> bool {
+        let user = lock(&t.seats).get(seat).map(|s| s.0.clone());
+        let Some(user) = user.filter(|_| t.is_for_next()) else { return false };
+        self.make(t, user, Move::Act(intern("CONCEDE"), None));
+        true
+    }
     /// Writes a move down and makes it, when the game gets to it.
     fn make(self: &Arc<Server>, t: &Arc<Table>, user: String, m: Move) {
         t.follows(&user, &m);
@@ -2040,6 +2052,13 @@ mod tests {
         }
         // The host stops it, which is news to whoever follows it.
         assert_eq!(no(&mut host, stop(&id)), None);
+        let over = loop {
+            match player.packet(Instant::now() + Duration::from_secs(20)).unwrap().expect("nobody says that it is over") {
+                proto::packet::What::Update(u) if u.over.is_set() => break u.over.text.clone(),
+                _ => {}
+            }
+        };
+        assert_eq!(over, STOPPED);
     }
 
     /// A server without cards, with a table where ann and bob play, by the old protocol.
@@ -2743,7 +2762,11 @@ mod tests {
             std::fs::metadata(dir.join("engine/lock")).unwrap().modified().unwrap() > long_ago + Duration::from_secs(3600)
         };
         assert!(!stop("three") && s.about().for_next == 2);
-        assert!(stop("one") && !stop("one") && !beats());
+        // There is a file where the directory is to be, so the next server would still have it.
+        std::fs::write(dir.join("engine/over"), "").unwrap();
+        assert!(stop("one") && !stop("one") && s.about().for_next == 2);
+        std::fs::remove_file(dir.join("engine/over")).unwrap();
+        assert!(!beats());
         assert_eq!((s.about().for_next, at("one").exists(), at("over/one").exists(), at("two").exists()), (1, false, true, true));
         // The next server has nothing to wait for any more.
         assert!(stop("two") && s.about().for_next == 0 && beats());
@@ -2877,6 +2900,34 @@ mod tests {
         // How far the game has come, and who had heard of it, is not known any more.
         assert!(!std::fs::read_to_string(&d.path).unwrap().contains("mark"));
         drop(its);
+        // By the new protocol they give it up. That is no use if it had ended.
+        let on = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (to, it) = (on.local_addr().unwrap().to_string(), s.clone());
+        std::thread::spawn(move || it.listen(on));
+        let mut host = crate::client::Caller::with(&to, "").unwrap();
+        for (r#as, over) in [(1, false), (2, true)] {
+            let keys = Keys { open: false, seats: vec!["ann's".into(), "bob's".into()], watch: "watch".into(), token: String::new() };
+            let (t, game) = seated_at(&s, Some(keys));
+            let mut d = diary::tests::begun(&dir.join(format!("engine/{game}.jsonl")));
+            if over {
+                d.over();
+            }
+            *lock(&t.diary) = Some(d);
+            s.give_up(&t, &Fault::Disk("no".into()));
+            host.ask(proto::Follow { r#as, game, seat: Some(2), ..Default::default() }).unwrap();
+            assert_eq!(host.ask(proto::Concede { game: r#as, ..Default::default() }).is_ok(), !over);
+            settled(&s, &t);
+            let past = {
+                let its = lock(&t.diary);
+                let d = its.as_ref().unwrap();
+                d.past(d.size().unwrap()).unwrap()
+            };
+            let gave_up = [("bob".to_string(), Move::Act(intern("CONCEDE"), None).write())];
+            assert_eq!(past.moves.iter().map(|x| (x.user.clone(), x.m.write())).collect::<Vec<_>>(), if over { &[][..] } else { &gave_up });
+            // Once it is stopped there is nothing to give up, though they still follow it.
+            s.close(&t);
+            assert!(host.ask(proto::Concede { game: r#as, ..Default::default() }).is_err());
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2962,10 +3013,11 @@ mod tests {
                 Some(why) => s.give_up(&t, why),
             }
             s.beat(&[]);
-            assert!(path.exists());
+            // Until that is done the next server would have it again.
+            assert!(path.exists() && s.about().for_next == 1);
             std::fs::remove_file(&to).unwrap();
             s.beat(&[]);
-            assert!(!path.exists() && to.join(format!("{game}.jsonl")).exists() && lock(&s.diaries.as_ref().unwrap().done).is_empty());
+            assert!(!path.exists() && to.join(format!("{game}.jsonl")).exists() && s.about().for_next == 0);
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }

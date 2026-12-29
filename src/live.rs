@@ -558,6 +558,10 @@ impl Live {
         self.seat(user).map(|p| self.game.vm.id_text(p))
     }
     fn seat(&self, user: &str) -> Option<u32> {
+        // At a desk a host may also give up for a computer, which is no viewer.
+        if self.desk.is_some() {
+            return self.game.names.iter().position(|n| n == user).map(|i| self.game.players[i]);
+        }
         lock(&self.room).viewers.iter().find(|w| w.user == user).and_then(|w| w.player)
     }
     /// What its server calls this game.
@@ -1479,6 +1483,9 @@ pub mod tests {
                     void plays(UUID by) { this.by = by; }
                     void undo(UUID player) { undone = player; }
                     UUID undone() { return undone; }
+                    UUID gone;
+                    void givesUp(UUID player) { gone = player; }
+                    UUID gone() { return gone; }
                     void turns(int turn, UUID active, UUID next, boolean extra) {
                         if (turn == 1) first = next;
                         this.turn = turn;
@@ -1541,6 +1548,7 @@ pub mod tests {
                 match vm.take_answer()? {
                     Answer::Int(n) => return Ok(V::Int(n)),
                     Answer::Act(who, _, _) => drop(vm.call_str(this, "undo", &[V::Id(who)])?),
+                    Answer::Concede(who) => drop(vm.call_str(this, "givesUp", &[V::Id(who)])?),
                     _ => return Err(vm.fatal("not a number")),
                 }
             });
@@ -1643,6 +1651,29 @@ pub mod tests {
         let mut old = begin(Live::new(little.game(), &TWO(), hearing().0));
         m.make(&mut old, "bob");
         assert_eq!(undone(&mut old), 2);
+    }
+
+    #[test]
+    fn a_host_gives_up_for_a_computer_also_when_that_is_made_again() {
+        let little = Little::new("gives-up");
+        let begin = || {
+            let mut l = Live::at_desk(little.game(), &[Some("ann".into()), None], Arc::new(Mutex::new(Desk::new(false))));
+            l.start();
+            l
+        };
+        let gone = |l: &mut Live| {
+            let it = l.game.game.clone();
+            l.game.call(&it, "gone", &[]).unwrap_or_else(|_| panic!())
+        };
+        for (seat, player) in [(0, 1), (1, 2)] {
+            let (mut l, notes): (_, Arc<Mutex<Vec<(String, Move)>>>) = (begin(), Default::default());
+            l.scribe = Some(Box::new(Notes(notes.clone())));
+            l.concede(seat, || {});
+            let mut again = begin();
+            let (user, m) = lock(&notes).remove(0);
+            m.make(&mut again, &user);
+            assert!([l, again].iter_mut().all(|l| matches!(gone(l), V::Id(p) if p == player)), "{user}");
+        }
     }
 
     #[test]

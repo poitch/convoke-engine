@@ -110,8 +110,8 @@ message Status {
   uint32 memory_mb = 3;
   // No new games are taken, because the engine is to be stopped.
   bool draining = 4;
-  // Games it could not go on with, because a file could not be read. The next engine with the same
-  // diaries has them, unless somebody ends them before that.
+  // Games that are not on here and that the next engine with the same diaries may have. A file could not
+  // be read, and nobody has ended them, or they have ended and their diaries cannot be removed just now.
   uint32 for_next = 5;
 }
 
@@ -162,8 +162,8 @@ message Start {
   bool open = 6;
   // What you call this request, in up to 100 letters that nobody else would come up with. If no answer
   // comes, or CODE_AWAY, send it again as it is: a game that has begun because of it is not started
-  // twice, unless its diary cannot be read. Without it, the game would be there with nobody to know its
-  // keys.
+  // twice, unless the engine was started again since and could not read its diary. Without it, the game
+  // would be there with nobody to know its keys.
   string token = 7;
 }
 
@@ -204,7 +204,8 @@ message Unfollow {
   uint32 game = 1;
 }
 
-// Gives the game up for the seat you follow it from. Always possible.
+// Gives the game up for the seat you follow it from. Always possible, also if the game is left to the
+// next engine, which has it without you.
 message Concede {
   uint32 game = 1;
 }

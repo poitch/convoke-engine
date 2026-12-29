@@ -82,9 +82,9 @@ computers as long as they had to think.
 - If a file cannot be read, a diary or a card, that does not make the game a lost one. A move that
   needs it is taken back, and the game goes on. If it gets no further that way, it is over for this
   `serve`, but unless somebody ends it, its diary stays where it is for the next one, and is no older
-  by then. `status` has the number of such games, `forNext`. If it was the diary that could not be read
-  as this `serve` started, only `Stop` of the engine's own protocol ends the game. A `serve` that cannot
-  tell which diaries there are does not start.
+  by then. `status` counts it among those `forNext`. If it was the diary that could not be read as this
+  `serve` started, only `Stop` of the engine's own protocol ends the game. A `serve` that cannot tell
+  which diaries there are does not start.
 - A move that brings the server down time and again is left out. If that does not help, or it
   is the very first one, the game is given up, so it cannot go on for ever.
 - Lines of chat are not kept. A power cut can also cost the last moves, and then the
@@ -106,7 +106,7 @@ the last server went down with as it came back.
 `convoke-engine status` prints, and the request `{"id":1,"op":"status"}` returns, the
 games on, asleep and coming back, how busy the threads were over the last ten seconds
 (`load`, from 0 to 1), the longest wait for a thread and the longest move in that
-time, the memory in use, and how many games it leaves to the next one (`forNext`).
+time, the memory in use, and how many games the next one may have that are not on here (`forNext`).
 `status` fails when the server does not answer, so it serves as a health check.
 
 One engine should carry a thousand games or so on a machine like a Mac mini (reckoned from
@@ -117,7 +117,9 @@ One engine should carry a thousand games or so on a machine like a Mac mini (rec
 `convoke-engine drain` has an engine take no new tables. When `status` says it has no games, stop
 it and start the new one. `--undo` takes that back. With `--diary` an engine that goes down before
 its last game is over takes no new ones after that either. The same goes for one that has games
-`forNext`: start the same version once more for those.
+`forNext`: start the same version once more for those. If its log says that a diary cannot be taken
+away, see to that first: it is tried again every minute, and would bring a game back that somebody has
+stopped.
 
 If the new version is for other sources of XMage's, fetch those into a directory of their own first, as
 above.

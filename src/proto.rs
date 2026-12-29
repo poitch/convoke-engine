@@ -2489,8 +2489,8 @@ pub struct Status {
     ///
     /// Field 4: `draining`
     pub draining: bool,
-    /// Games it could not go on with, because a file could not be read. The next engine with the same
-    /// diaries has them, unless somebody ends them before that.
+    /// Games that are not on here and that the next engine with the same diaries may have. A file could not
+    /// be read, and nobody has ended them, or they have ended and their diaries cannot be removed just now.
     ///
     /// Field 5: `for_next`
     pub for_next: u32,
@@ -3357,8 +3357,8 @@ pub struct Start {
     pub open: bool,
     /// What you call this request, in up to 100 letters that nobody else would come up with. If no answer
     /// comes, or CODE_AWAY, send it again as it is: a game that has begun because of it is not started
-    /// twice, unless its diary cannot be read. Without it, the game would be there with nobody to know its
-    /// keys.
+    /// twice, unless the engine was started again since and could not read its diary. Without it, the game
+    /// would be there with nobody to know its keys.
     ///
     /// Field 7: `token`
     pub token: ::buffa::alloc::string::String,
@@ -4255,7 +4255,8 @@ pub const __UNFOLLOW_TEXT_ANY: ::buffa::type_registry::TextAnyEntry =
         text_encode: ::buffa::type_registry::any_encode_text::<Unfollow>,
         text_merge: ::buffa::type_registry::any_merge_text::<Unfollow>,
     };
-/// Gives the game up for the seat you follow it from. Always possible.
+/// Gives the game up for the seat you follow it from. Always possible, also if the game is left to the
+/// next engine, which has it without you.
 #[derive(Clone, PartialEq, Default)]
 pub struct Concede {
     /// Field 1: `game`

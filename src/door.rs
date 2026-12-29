@@ -355,7 +355,14 @@ impl Client {
                 Ok(None)
             }
             Some(What::Concede(x)) => {
-                self.tell(x.game, a, move |l, seat, heard| l.concede(seat, heard))
+                let ((t, seat), a, it) = (self.seat(x.game)?, a.clone(), s.clone());
+                let at = t.clone();
+                s.at(&t, move |live| match live {
+                    Some(l) => l.concede(seat, || a.say(Ok(None))),
+                    None if it.concede(&at, seat) => a.say(Ok(None)),
+                    None => a.say(no(Code::CODE_NO_GAME, GONE)),
+                });
+                Ok(None)
             }
             Some(What::Settings(x)) => {
                 self.tell(x.game, a, move |l, seat, heard| l.set(seat, &x, heard))
@@ -376,8 +383,8 @@ impl Client {
             }
         }
     }
-    /// Has this done for whoever plays that game here. It is given what to call once it is sure to happen,
-    /// also if the engine goes down over it.
+    /// Has this done for whoever plays that game here. It is given what to call once it is written down, if
+    /// it is a move. Then it holds, unless the engine goes down over this very move, which everybody hears.
     fn tell(&self, game: u32, a: &Answer, f: impl FnOnce(&mut Live, usize, &dyn Fn()) + Send + 'static) -> Result<Option<Option<reply::What>>, Refused> {
         let ((t, seat), a) = (self.seat(game)?, a.clone());
         self.server.at(&t, move |live| match live {
