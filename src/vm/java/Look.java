@@ -273,18 +273,12 @@ public class Look {
         }
         ManaPoolItem item = new ManaPoolItem();
         item.add(type, 1);
-        Paying.with(unpaid.getUsedManaToPay());
-        try {
-            for (ManaType as : KINDS) {
-                if (takes(unpaid, as)
-                        && game.getContinuousEffects().asThoughMana(as, item, paying.getSourceId(), paying, paying.getControllerId(), game) == type) {
-                    return true;
-                }
+        for (ManaType as : KINDS) {
+            if (takes(unpaid, as) && Paying.asThough(as, item, paying, unpaid, game) == type) {
+                return true;
             }
-            return false;
-        } finally {
-            Paying.with(null);
         }
+        return false;
     }
     /** Whether a part of a cost can be paid with this kind of mana. HybridManaCost.testPay says yes to too much. */
     private static boolean takes(ManaCost cost, ManaType type) {

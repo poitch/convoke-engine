@@ -232,7 +232,7 @@ public final class Words implements Copyable<Words> {
     }
 
     /** Before the words of a spell are changed for the first time: its copies will have the text it has now. */
-    static void keep(Spell spell, Game game) {
+    private static void keep(Spell spell, Game game) {
         for (SpellAbility ability : spell.getSpellAbilities()) {
             if (game.getState().getValue(BEFORE + ability.getId()) == null) {
                 game.getState().setValue(BEFORE + ability.getId(), ability.copy());
@@ -321,6 +321,7 @@ public final class Words implements Copyable<Words> {
 
     /** Changes the text of a spell for good. */
     public void change(Spell spell, Game game) {
+        keep(spell, game);
         for (SpellAbility ability : spell.getSpellAbilities()) {
             swap(ability, true, from, to, fromType, toType, words);
         }

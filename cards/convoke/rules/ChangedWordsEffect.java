@@ -60,7 +60,6 @@ public class ChangedWordsEffect extends ContinuousEffectImpl {
         if (spell == null) {
             return false;
         }
-        Words.keep(spell, game);
         words.change(spell, game);
         // A permanent keeps what was done to the spell.
         game.addEffect(new ChangedWordsEffect(words, whole(spell.getSourceId(), game), spell.getZoneChangeCounter(game) + 1, duration), source);

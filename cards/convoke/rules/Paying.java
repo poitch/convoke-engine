@@ -12,9 +12,11 @@ import mage.abilities.costs.mana.VariableManaCost;
 import mage.abilities.keyword.JumpStartAbility;
 import mage.abilities.keyword.RetraceAbility;
 import mage.cards.Card;
+import mage.constants.ManaType;
 import mage.constants.SpellAbilityCastMode;
 import mage.constants.SpellAbilityType;
 import mage.game.Game;
+import mage.players.ManaPoolItem;
 
 /** Which part of a cost is being paid with mana. Whoever pays, or asks what could pay, says here which part it is. */
 public final class Paying {
@@ -33,6 +35,16 @@ public final class Paying {
      */
     public static void with(Mana usedManaToPay) {
         used = usedManaToPay;
+    }
+
+    /** With which mana this part of a spell's cost could be paid as though it were mana of a type, or null. */
+    public static ManaType asThough(ManaType type, ManaPoolItem mana, Ability paying, ManaCost part, Game game) {
+        with(part.getUsedManaToPay());
+        try {
+            return game.getContinuousEffects().asThoughMana(type, mana, paying.getSourceId(), paying, paying.getControllerId(), game);
+        } finally {
+            with(null);
+        }
     }
 
     /** A spell is being cast, and nothing was added to its costs yet. Perhaps they are something else than its mana cost. */

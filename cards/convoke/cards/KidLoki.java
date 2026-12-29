@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import mage.MageInt;
+import mage.MageObjectReference;
 import mage.abilities.Ability;
 import mage.abilities.common.DrawNthCardTriggeredAbility;
 import mage.abilities.common.SimpleStaticAbility;
@@ -94,15 +95,15 @@ class KidLokiEffect extends ContinuousEffectImpl {
 /** What each player has put +1/+1 counters on this turn. */
 class KidLokiWatcher extends Watcher {
 
-    private final Map<UUID, Set<String>> marked = new HashMap<>();
+    private final Map<UUID, Set<MageObjectReference>> marked = new HashMap<>();
 
     KidLokiWatcher() {
         super(WatcherScope.GAME);
     }
 
-    private static String key(Permanent permanent, Game game) {
+    private static MageObjectReference reference(Permanent permanent, Game game) {
         // One that enters with counters has them put on it before it is there.
-        return permanent.getId() + " " + (permanent.getZoneChangeCounter(game) + Entering.moves(permanent, game));
+        return new MageObjectReference(permanent, game, Entering.moves(permanent, game));
     }
 
     @Override
@@ -119,7 +120,7 @@ class KidLokiWatcher extends Watcher {
         }
         for (UUID playerId : game.getState().getPlayersInRange(permanent.getControllerId(), game)) {
             if (((CountersAddedEvent) event).hasCounters(CounterType.P1P1, playerId)) {
-                marked.computeIfAbsent(playerId, x -> new HashSet<>()).add(key(permanent, game));
+                marked.computeIfAbsent(playerId, x -> new HashSet<>()).add(reference(permanent, game));
             }
         }
     }
@@ -131,6 +132,6 @@ class KidLokiWatcher extends Watcher {
     }
 
     boolean put(UUID playerId, Permanent permanent, Game game) {
-        return marked.containsKey(playerId) && marked.get(playerId).contains(key(permanent, game));
+        return marked.containsKey(playerId) && marked.get(playerId).contains(reference(permanent, game));
     }
 }

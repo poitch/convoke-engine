@@ -67,7 +67,7 @@ class OgreEnforcerEffect extends ReplacementEffectImpl {
             return false;
         }
         Permanent permanent = game.getPermanent(event.getTargetId());
-        return permanent != null && !permanent.isDeathtouched() && Marks.most(permanent) < permanent.getToughness().getValue();
+        return permanent != null && !permanent.isDeathtouched() && !Marks.lethal(permanent, game);
     }
 
     @Override

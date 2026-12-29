@@ -72,7 +72,6 @@ public class SwirledWordsEffect extends ContinuousEffectImpl {
     private static void change(Spell spell, ObjectColor color, Game game) {
         if (color != null && !color.getDescription().equals(spell.swirled)) {
             spell.swirled = color.getDescription();
-            Words.keep(spell, game);
             Words.everyColor(color).change(spell, game);
         }
     }

@@ -43,9 +43,11 @@ public final class Marks {
         return permanent == null ? new MageObjectReference(source) : new MageObjectReference(permanent, game);
     }
 
-    /** The most that a single source has marked on it. */
-    public static int most(Permanent permanent) {
+    /** Whether a single source has marked lethal damage on a creature. How much that is can go by its power: Zilortha. */
+    public static boolean lethal(Permanent permanent, Game game) {
+        boolean power = game.getState().getActivePowerInsteadOfToughnessForDamageLethalityFilters().stream().anyMatch(filter -> filter.match(permanent, game));
+        int lethal = power ? Math.max(permanent.getPower().getValue(), 1) : permanent.getToughness().getValue();
         Map<MageObjectReference, Integer> marks = ((PermanentImpl) permanent).marks;
-        return marks == null ? 0 : marks.values().stream().mapToInt(Integer::intValue).max().orElse(0);
+        return marks != null && marks.values().stream().anyMatch(damage -> damage >= lethal);
     }
 }
