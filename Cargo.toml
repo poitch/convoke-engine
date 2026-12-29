@@ -1,0 +1,26 @@
+[package]
+name = "convoke-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+description = "A headless Magic: The Gathering rules server that runs XMage's card scripts on a small Rust virtual machine"
+
+[dependencies]
+indexmap = "2"
+rustc-hash = "2"
+serde_json = "1"
+regex = "1"
+smallvec = "1"
+# Protocol Buffers, for proto/convoke.proto. tools/proto makes src/proto.rs from it with the generator of
+# the same version, so the two are moved together.
+buffa = { version = "=0.9.2", default-features = false, features = ["std", "text"] }
+
+[profile.release]
+debug = 1
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+
+[profile.dev]
+opt-level = 1

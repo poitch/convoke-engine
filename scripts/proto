@@ -1,0 +1,10 @@
+#!/bin/sh
+# Writes src/proto.rs from proto/convoke.proto. Only needed after changing that file; it takes
+# protoc (https://protobuf.dev), which building the engine does not.
+set -e
+cd "$(dirname "$0")/.."
+out=$(mktemp)
+trap 'rm -f "$out"' EXIT
+protoc -I proto --include_source_info --descriptor_set_out="$out" convoke.proto
+cargo run --quiet --release --locked --manifest-path tools/proto/Cargo.toml -- "$out" src/proto.rs
+rustfmt --edition 2021 src/proto.rs 2>/dev/null || true
