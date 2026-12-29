@@ -2565,6 +2565,68 @@ mod tests {
     }
 
     #[test]
+    fn the_list_of_all_sets_is_whole_though_a_thought_is_broken_off_over_it() {
+        let dir = std::env::temp_dir().join(format!("java-Sets-{}", std::process::id()));
+        let write = |class: &str, text: &str| {
+            let to = dir.join(class);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::write(to, text).unwrap();
+        };
+        write("mage/cards/Sets.java", "package mage.cards;
+            import java.util.*;
+            public class Sets extends HashMap<String, ExpansionSet> {
+                private static final Sets instance = new Sets();
+                public static Sets getInstance() { return instance; }
+                public static void begin() {}
+            }");
+        write("mage/cards/ExpansionSet.java", "package mage.cards;
+            public class ExpansionSet {
+                public ExpansionSet(String name, String code, Object date, Object type) {}
+                public static Object buildDate(int year, int month, int day) { return null; }
+            }");
+        write("mage/constants/SetType.java", "package mage.constants; public enum SetType { EXPANSION; }");
+        for name in ["One", "Two"] {
+            write(&format!("mage/sets/{name}.java"), &format!("package mage.sets;
+                import mage.cards.ExpansionSet;
+                import mage.constants.SetType;
+                public class {name} extends ExpansionSet {{
+                    private static final {name} instance = new {name}();
+                    public static {name} getInstance() {{ for (int i = 0; i < 1000; i++) make(); return instance; }}
+                    static Object make() {{ return new Object(); }}
+                    private {name}() {{ super(\"{name}\", \"{name}\", ExpansionSet.buildDate(2026, 1, 1), SetType.EXPANSION); }}
+                }}"));
+        }
+        write("t/Asks.java", "package t;
+            import java.util.concurrent.*;
+            import mage.cards.Sets;
+            public class Asks {
+                // How many there are, and ten more if the thought was broken off.
+                int go() throws Exception {
+                    // A class that is not used before the thought is taken back as a whole.
+                    Sets.begin();
+                    FutureTask<Integer> task = new FutureTask<>(() -> Sets.getInstance().size());
+                    task.run();
+                    try { return task.get(); } catch (TimeoutException | ExecutionException e) { return Sets.getInstance().size() + 10; }
+                }
+            }");
+        let prog = Program::new(&[dir.clone()]);
+        // Each set takes some 3000 steps. It is broken off over the first, over the second, and not at all.
+        for (think, size) in [(1000, 12), (3000, 12), (100_000, 2)] {
+            let mut vm = Vm::new(prog.clone());
+            let c = vm.prog.find_str("t.Asks").unwrap();
+            let it = vm.construct(c, &[]).unwrap_or_else(|e| panic!("{}", vm.describe(&e)));
+            vm.roots.push(it.clone());
+            vm.think = think;
+            match vm.start(&it, intern("go"), &[]) {
+                Out::Done(V::Int(x)) => assert_eq!(x, size, "{think}"),
+                Out::Fail(e) => panic!("{think}: {}", vm.describe(&e)),
+                _ => panic!("{think}"),
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_look_has_a_time_of_its_own() {
         use std::time::{Duration, Instant};
         let mut vm = Vm::new(Program::new(&[]));
