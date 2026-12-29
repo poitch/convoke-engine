@@ -12,7 +12,6 @@ import mage.choices.Choice;
 import mage.choices.ChoiceImpl;
 import mage.constants.Duration;
 import mage.constants.Outcome;
-import mage.constants.RollDieType;
 import mage.game.Game;
 import mage.game.events.GameEvent;
 import mage.game.events.RollDiceEvent;
@@ -64,6 +63,13 @@ public final class Dice {
         return player.choose(Outcome.Benefit, choice, game) ? Integer.parseInt(choice.getChoice()) : lowest;
     }
 
+    /** Who chooses which roll of the planar die counts: PlayerImpl asks. It is whoever added the last one, if anybody did. */
+    public static Player chooser(Player roller, RollDiceEvent event, Game game) {
+        String choosers = event.getData();
+        Player player = choosers == null ? null : game.getPlayer(UUID.fromString(choosers.substring(choosers.lastIndexOf(',') + 1)));
+        return player == null ? roller : player;
+    }
+
     public static class OneMoreEffect extends ReplacementEffectImpl {
 
         public OneMoreEffect() {
@@ -88,8 +94,8 @@ public final class Dice {
 
         @Override
         public boolean applies(GameEvent event, Ability source, Game game) {
-            return ((RollDiceEvent) event).getRollDieType() == RollDieType.NUMERICAL
-                    && event.getTargetId().equals(getTargetPointer().getFirst(game, source));
+            // The planar die is one as well.
+            return event.getTargetId().equals(getTargetPointer().getFirst(game, source));
         }
 
         @Override

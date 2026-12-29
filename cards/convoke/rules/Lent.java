@@ -1,8 +1,11 @@
 package convoke.rules;
 
+import java.util.Set;
 import java.util.UUID;
+import mage.ApprovingObject;
 import mage.abilities.ActivatedAbility;
 import mage.abilities.SpellAbility;
+import mage.abilities.effects.AsThoughEffect;
 import mage.cards.Card;
 import mage.game.Game;
 
@@ -31,5 +34,22 @@ public final class Lent {
         } finally {
             game.getState().setValue(key, null);
         }
+    }
+
+    /** An effect that allows nothing by itself, but asks others whether they do. */
+    public interface PassesOn {
+
+        /** Those that allowed it when it last applied, if not the effect itself. */
+        Set<ApprovingObject> approving();
+    }
+
+    /** ContinuousEffects asks here who allows something: whatever does has to know, to count it. */
+    public static boolean passedOn(AsThoughEffect effect, Set<ApprovingObject> approving) {
+        if (!(effect instanceof PassesOn)) {
+            return false;
+        }
+        Set<ApprovingObject> found = ((PassesOn) effect).approving();
+        approving.addAll(found);
+        return !found.isEmpty();
     }
 }

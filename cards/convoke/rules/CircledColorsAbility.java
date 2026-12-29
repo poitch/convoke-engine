@@ -4,6 +4,7 @@ import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.UUID;
+import mage.abilities.Ability;
 import mage.abilities.StaticAbility;
 import mage.abilities.effects.common.InfoEffect;
 import mage.cards.Card;
@@ -22,7 +23,6 @@ import mage.players.Player;
  */
 public class CircledColorsAbility extends StaticAbility {
 
-    private static final String KEY = "circled colors ";
     private static final String[] NAMES = {"White", "Blue", "Black", "Red", "Green"};
     private static final String LETTERS = "WUBRG";
 
@@ -79,19 +79,13 @@ public class CircledColorsAbility extends StaticAbility {
                 boolean chosen = allowed.length() > 2 && player.choose(Outcome.Benefit, choice, game) && choice.getChoice() != null;
                 circled += chosen ? LETTERS.charAt(Arrays.asList(NAMES).indexOf(choice.getChoice())) : letters.charAt(0);
             }
-            game.getState().setValue(KEY + card.getId(), circled);
-            // Whatever copies such a card has the same circles, and is not that card.
-            game.getState().setValue(KEY, circled);
+            // They are on the card, so whatever copies it has them as well.
+            for (Ability ability : card.getAbilities()) {
+                if (ability instanceof CircledColorsManaAbility) {
+                    ((CircledColorsManaAbility) ability).circle(circled);
+                }
+            }
             game.informPlayers(player.getLogName() + " has circled {" + circled.charAt(0) + "} and {" + circled.charAt(1) + "} on " + card.getLogName());
         }
-    }
-
-    /** The colors on a card, as letters. */
-    static String circled(UUID objectId, Game game) {
-        Object circled = game.getState().getValue(KEY + objectId);
-        if (circled == null) {
-            circled = game.getState().getValue(KEY);
-        }
-        return circled == null ? "" : (String) circled;
     }
 }

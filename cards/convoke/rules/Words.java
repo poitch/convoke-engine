@@ -30,6 +30,8 @@ import mage.game.permanent.token.EmptyToken;
 import mage.game.permanent.token.Token;
 import mage.game.stack.Spell;
 import mage.players.Player;
+import mage.target.TargetImpl;
+import mage.target.Targets;
 import mage.util.CardUtil;
 import mage.util.Copyable;
 
@@ -48,6 +50,8 @@ public final class Words implements Copyable<Words> {
     private static final int NONE = -1;
     /** Where a game keeps what was changed: this and the id of a spell or an ability. */
     private static final String KEY = "changed words ";
+    /** This and the id of a spell's ability: the ability with the words it had. */
+    private static final String BEFORE = "words before ";
 
     private final int from;
     private final int to;
@@ -102,7 +106,6 @@ public final class Words implements Copyable<Words> {
                 return "Foxes";
             case SPHINX:
                 return "Sphinxes";
-            case WITCH:
             case LEECH:
                 return type.getDescription() + "es";
             default:
@@ -182,7 +185,8 @@ public final class Words implements Copyable<Words> {
     /** What has been changed in the text an ability comes from, or null. */
     private static List<Words> of(Ability ability, Game game) {
         Object changes = game.getState().getValue(KEY + ability.getId());
-        return (List<Words>) (changes == null ? game.getState().getValue(KEY + ability.getOriginalId()) : changes);
+        // On the stack an ability has an id of its own. A spell has not, but its copy does, and is not changed with it.
+        return (List<Words>) (changes == null && !(ability instanceof SpellAbility) ? game.getState().getValue(KEY + ability.getOriginalId()) : changes);
     }
 
     private void note(UUID id, List<Words> before, Game game) {
@@ -217,8 +221,49 @@ public final class Words implements Copyable<Words> {
     }
 
     /** The same with the words changed, or the very same thing if none of them is in it. */
-    private Object in(Object what) {
+    Object in(Object what) {
         return swap(what, false, from, to, fromType, toType, words);
+    }
+
+    /** Before a spell that has been cast is changed: its copies will have the text it has now. */
+    static void keep(Spell spell, Game game) {
+        for (SpellAbility ability : spell.getSpellAbilities()) {
+            if (game.getState().getValue(BEFORE + ability.getId()) == null) {
+                game.getState().setValue(BEFORE + ability.getId(), ability.copy());
+            }
+        }
+    }
+
+    /** A spell is copied: what it is without the changes, with the targets it has now. */
+    public static SpellAbility unchanged(SpellAbility ability, Game game) {
+        SpellAbility before = (SpellAbility) game.getState().getValue(BEFORE + ability.getId());
+        if (before == null) {
+            return ability;
+        }
+        before = before.copy();
+        for (UUID modeId : ability.getModes().getSelectedModes()) {
+            Targets now = ability.getModes().get(modeId).getTargets();
+            Targets targets = before.getModes().get(modeId).getTargets();
+            for (int i = 0; i < now.size(); i++) {
+                // One that has left since it was chosen is still that object, and no longer there.
+                ((TargetImpl) targets.get(i)).chosenAs((TargetImpl) now.get(i));
+            }
+        }
+        return before;
+    }
+
+    /** A card is cast. As a spell it goes by the id it had the last time, and has none of what was changed then. */
+    static void forget(Spell spell, Game game) {
+        for (UUID id : ids(spell)) {
+            drop(KEY + id, game);
+            drop(BEFORE + id, game);
+        }
+    }
+
+    private static void drop(String key, Game game) {
+        if (game.getState().getValue(key) != null) {
+            game.getState().setValue(key, null);
+        }
     }
 
     /** Changes the text of a spell for good. */
@@ -226,7 +271,17 @@ public final class Words implements Copyable<Words> {
         for (SpellAbility ability : spell.getSpellAbilities()) {
             swap(ability, true, from, to, fromType, toType, words);
         }
-        note(spell.getId(), (List<Words>) game.getState().getValue(KEY + spell.getId()), game);
+        for (UUID id : ids(spell)) {
+            note(id, (List<Words>) game.getState().getValue(KEY + id), game);
+        }
+    }
+
+    /** That of the spell, and those of its parts: the halves of a fused one, and what was spliced onto it. */
+    private static Set<UUID> ids(Spell spell) {
+        Set<UUID> ids = new LinkedHashSet<>();
+        ids.add(spell.getId());
+        spell.getSpellAbilities().forEach(ability -> ids.add(ability.getId()));
+        return ids;
     }
 
     /** What stands on a spell. */

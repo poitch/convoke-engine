@@ -40,6 +40,21 @@ public final class Stickers implements Copyable<Stickers> {
 
     private final Map<UUID, List<StickerSheet>> dealt = new LinkedHashMap<>();
     private final List<Stuck> stuck = new ArrayList<>();
+    private final List<Lost> lost = new ArrayList<>();
+
+    /** What something had on it when it went where stickers do not stay, and which object it was. */
+    private static final class Lost {
+
+        private final UUID on;
+        private final int zcc;
+        private final List<Stuck> stuck;
+
+        private Lost(UUID on, int zcc, List<Stuck> stuck) {
+            this.on = on;
+            this.zcc = zcc;
+            this.stuck = stuck;
+        }
+    }
 
     private Stickers() {
     }
@@ -47,6 +62,7 @@ public final class Stickers implements Copyable<Stickers> {
     private Stickers(final Stickers stickers) {
         this.dealt.putAll(stickers.dealt);
         this.stuck.addAll(stickers.stuck);
+        this.lost.addAll(stickers.lost);
     }
 
     @Override
@@ -146,8 +162,27 @@ public final class Stickers implements Copyable<Stickers> {
 
     /** The stickers of one kind on something. */
     public static List<Sticker> on(UUID id, StickerKind kind, Game game) {
+        return only(kind, on(id, game));
+    }
+
+    /** The stickers of one kind on what an ability is of, or that were on it when it lost them. */
+    public static List<Sticker> onSource(Ability source, StickerKind kind, Game game) {
+        Stickers all = of(game);
+        int zcc = source.getStackMomentSourceZCC();
+        if (all != null && zcc > 0) {
+            UUID on = main(source.getSourceId(), game);
+            for (Lost l : all.lost) {
+                if (l.on.equals(on) && l.zcc >= zcc) {
+                    return only(kind, l.stuck);
+                }
+            }
+        }
+        return on(source.getSourceId(), kind, game);
+    }
+
+    private static List<Sticker> only(StickerKind kind, List<Stuck> all) {
         List<Sticker> found = new ArrayList<>();
-        for (Stuck s : on(id, game)) {
+        for (Stuck s : all) {
             if (s.getSticker().getKind() == kind) {
                 found.add(s.getSticker());
             }
@@ -192,14 +227,14 @@ public final class Stickers implements Copyable<Stickers> {
         return card == null ? id : card.getMainCard().getId();
     }
 
-    /** What is on the battlefield of a card, or a token. */
+    /** What is on the battlefield of a card, or a token, unless it is phased out. */
     public static Permanent permanent(UUID on, Game game) {
         Permanent permanent = game.getPermanent(on);
         if (permanent == null) {
             Card card = game.getCard(on);
             permanent = card == null ? null : CardUtil.getPermanentFromCardPutToBattlefield(card, game);
         }
-        return permanent;
+        return permanent == null || !permanent.isPhasedIn() ? null : permanent;
     }
 
     // Names
@@ -440,10 +475,14 @@ public final class Stickers implements Copyable<Stickers> {
         }
         Stickers all = of(game);
         all.stuck.removeAll(mine);
-        if (to != Zone.HAND && to != Zone.LIBRARY && game.getCard(id) != null) {
-            for (Stuck s : mine) {
-                all.stick(new Stuck(UUID.randomUUID(), s.getSticker(), s.getOn(), s.getOwner(), s.getBefore()), game);
-            }
+        if (to == Zone.HAND || to == Zone.LIBRARY || game.getCard(id) == null) {
+            UUID on = mine.get(0).getOn();
+            // A card counts as another object already. A token does not.
+            all.lost.add(new Lost(on, game.getState().getZoneChangeCounter(on) - (game.getCard(id) == null ? 0 : 1), mine));
+            return;
+        }
+        for (Stuck s : mine) {
+            all.stick(new Stuck(UUID.randomUUID(), s.getSticker(), s.getOn(), s.getOwner(), s.getBefore()), game);
         }
     }
 }

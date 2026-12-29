@@ -1,9 +1,12 @@
 package convoke.rules;
 
 import java.util.UUID;
+import mage.abilities.effects.ReplacementEffect;
+import mage.constants.Outcome;
 import mage.game.Game;
+import mage.game.events.GameEvent;
 
-/** Creatures whose damage can't be dealt to something else instead this turn. RedirectionEffect asks here. */
+/** Creatures whose damage can't be dealt to something else instead this turn. */
 public final class StaysPut {
 
     private StaysPut() {
@@ -17,8 +20,12 @@ public final class StaysPut {
         game.getState().setValue(key(permanentId, game), game.getTurnNum());
     }
 
-    public static boolean is(UUID targetId, Game game) {
-        Object turn = game.getState().getValue(key(targetId, game));
+    /** Whether an effect doesn't apply for that reason. Those that move damage are marked as such. */
+    public static boolean from(ReplacementEffect effect, GameEvent event, Game game) {
+        if (event.getType() != GameEvent.EventType.DAMAGE_PERMANENT || effect.getOutcome() != Outcome.RedirectDamage) {
+            return false;
+        }
+        Object turn = game.getState().getValue(key(event.getTargetId(), game));
         return turn != null && (Integer) turn == game.getTurnNum();
     }
 }

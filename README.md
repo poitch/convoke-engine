@@ -5,7 +5,8 @@ priority, the stack and the cards, asks each player their questions, and lets
 others watch. The name is a working title.
 
 **Status: early, and it plays whole games.** On XMage as it was on 26 December 2026
-(`xmage.version`) it builds all 32,891 cards and passes 99% of XMage's own tests. The
+(`xmage.version`) it builds all 32,891 cards and passes 99% of XMage's own tests. It adds 178
+cards that XMage lacks, among them those for stickers and Attractions (see "Cards of its own"). The
 commands that check this come in a later change. Not there yet: matches of more than one game,
 and computer players that are cheap to run.
 
@@ -151,8 +152,9 @@ Building the engine does not.
 
 ## Cards of its own
 
-XMage lacks some cards, among them those with stickers and Attractions. `cards/` has the rules they
-need. The cards themselves are not here yet. [cards/README.md](cards/README.md) says more.
+XMage lacks some cards, among them those with stickers and Attractions. `cards/` has 178 of them,
+written the way XMage writes its own, and they are built into the engine.
+[cards/README.md](cards/README.md) says how, and what they do not do yet.
 
 ## Licence
 

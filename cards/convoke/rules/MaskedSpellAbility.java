@@ -42,7 +42,9 @@ public class MaskedSpellAbility extends SpellAbility {
         return new MaskedSpellAbility(this);
     }
 
-    public static boolean cast(Card card, Player player, Ability source, Game game) {
+    public static boolean cast(Card whole, Player player, Ability source, Game game) {
+        // What lies face down, and what it is once it is turned up, is the front face of a card with two.
+        Card card = BecomesFaceDownCreatureEffect.findDefaultCardSideForFaceDown(game, whole);
         String key = "PlayFromNotOwnHandZone" + card.getId();
         game.getState().setValue(key, Boolean.TRUE);
         boolean cast = player.cast(new MaskedSpellAbility(card, player.getId()), game, true, new ApprovingObject(source, game));
