@@ -309,8 +309,8 @@ fn everything(run: &Run) -> Vec<String> {
 
     report("the last to stay wins when the others give up", (|| {
         let v = t.view(&names[0])?["view"].take();
-        // The first stays, or the last if the first has lost already.
-        let stays = if left(&v, &names[0]) { names.len() - 1 } else { 0 };
+        // Some may have lost already.
+        let stays = names.iter().position(|n| !left(&v, n)).ok_or("nobody is left")?;
         for who in names.iter().filter(|n| **n != names[stays]) {
             t.send(who, "action", json!("CONCEDE"))?;
         }

@@ -2,11 +2,11 @@
 //! playing dials again and finds every game as it was.
 use crate::caller::{Crowd, Place};
 use crate::client::Caller;
-use crate::crash::{address, behind_router, diaries, is_played, replay, serve, Plays, Server, MOST_LATE, NAMES, RETURNS};
+use crate::crash::{address, behind_router, diaries, is_played, replay, serve, wants_key, Plays, Server, MOST_LATE, NAMES, RETURNS};
 use crate::game::Seat;
 use crate::ids;
 use crate::live::FAILED;
-use crate::proto::{self, reply, Pick};
+use crate::proto::{self, reply, Code, Pick};
 use serde_json::json;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -198,22 +198,27 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
     one.answer_and_go(n)?;
     one.settle()?;
     faults.extend(one.report.errors.keys().map(|e| format!("the last word of somebody who has gone: {e}")));
-    Caller::with(&server.at, "")?.ask(proto::Stop { game: one.tables[0].id.clone(), ..Default::default() })?;
 
-    // Nobody gets in without a key, and nothing is left once the games are stopped.
+    // Nobody gets into that game without its key.
     let mut w = Caller::with(&server.at, "")?;
-    let id = c.tables[0].id.clone();
-    let mut wrong = vec![("a wrong key", "nonsense".to_string(), id.clone()), ("a game of another engine", String::new(), ids::new("west"))];
-    wrong.extend(c.tables.get(1).map(|t| ("another game's key", t.keys[0].clone(), id)));
-    for (what, key, game) in wrong {
-        if w.ask(proto::Follow { r#as: 9, game, key, ..Default::default() }).is_ok() {
-            faults.push(format!("{what} is let in"));
+    let id = &one.tables[0].id;
+    for (what, key, game, code) in [
+        ("a wrong key", "nonsense", id.clone(), Code::CODE_NOT_ALLOWED),
+        ("another game's key", &c.tables[0].keys[0], id.clone(), Code::CODE_NOT_ALLOWED),
+        ("a game of another engine", "", ids::new("west"), Code::CODE_NO_GAME),
+    ] {
+        let r = w.reply(proto::Follow { r#as: 9, game, key: key.into(), ..Default::default() }, Duration::from_secs(20))?;
+        if r.error.code != code {
+            faults.push(format!("{what} is not refused with {code:?}: {:?}", r.error));
         }
     }
+    w.ask(proto::Stop { game: id.clone(), ..Default::default() })?;
+
+    // Nothing is left once the games are stopped.
     for t in &c.tables {
         let r = w.reply(proto::Stop { game: t.id.clone(), ..Default::default() }, Duration::from_secs(60))?;
         // A server that has started again is without those that had ended.
-        if r.error.is_set() && !(t.over.is_some() && r.error.code == proto::Code::CODE_NO_GAME) {
+        if r.error.is_set() && !(t.over.is_some() && r.error.code == Code::CODE_NO_GAME) {
             faults.push(format!("a game cannot be stopped: {}", r.error.text));
         }
     }
@@ -244,10 +249,9 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
             faults.push(what);
         }
     };
-    check(Caller::with(&engines[0].at, "").is_err() && Caller::with(&router.at, "").is_err() && Caller::with(&router.at, "no").is_err(), "nobody gets in without the engines' key, by the router either".into());
+    check([(&engines[0], ""), (&router, ""), (&router, "no")].into_iter().all(|(s, key)| wants_key(Caller::with(&s.at, key))), "nobody gets in without the engines' key, by the router either".into());
     let mut c = Crowd::sit(&router.at, &key, tables, seed)?;
     c.play_on(play)?;
-    let on = |c: &Crowd, n: &str| -> Vec<usize> { (0..c.tables.len()).filter(|t| ids::engine(&c.tables[*t].id) == Some(n) && c.tables[*t].over.is_none()).collect() };
     // Also those that are over by now.
     let spread: Vec<usize> = NAMES.iter().map(|n| c.tables.iter().filter(|t| ids::engine(&t.id) == Some(n)).count()).collect();
     check(spread.iter().all(|n| *n > 0), format!("{} games are spread over the engines: {spread:?}", tables.len()));
@@ -315,15 +319,16 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     check(stopped && noticed < Duration::from_secs(14) && on_again == its.len(), format!("west hangs, which is noticed after {noticed:.1?}, and {on_again} of its {} games go on when it does", its.len()));
 
     // At rest, so that what is shown can be compared. A game may end as it comes to that.
+    let easts = |c: &Crowd| -> Vec<usize> { (0..c.tables.len()).filter(|t| ids::engine(&c.tables[*t].id) == Some("east") && c.tables[*t].over.is_none()).collect() };
     loop {
         some(&mut c, &engines, 0)?;
         c.settle()?;
-        if !on(&c, "east").is_empty() {
+        if !easts(&c).is_empty() {
             break;
         }
     }
     let before = look(&c);
-    let seats: Vec<u32> = on(&c, "east").into_iter().flat_map(|t| (0..c.tables[t].keys.len()).map(move |i| Crowd::number(t, i))).collect();
+    let seats: Vec<u32> = easts(&c).into_iter().flat_map(|t| (0..c.tables[t].keys.len()).map(move |i| Crowd::number(t, i))).collect();
     let streams = |c: &Crowd| seats.iter().map(|n| c.views[n].stream).collect::<Vec<_>>();
     let (was, start) = (streams(&c), Instant::now());
     engines[0].kill();

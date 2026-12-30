@@ -1,5 +1,6 @@
 //! Players that sit at the other end of the wire and know only what they are sent. They answer
 //! without thinking; what they check is that whole games can be played through the protocol.
+use crate::crash::is_played;
 use crate::flags::{self, setting};
 use crate::game::{Rules, Seat, FREEFORM};
 use crate::ids;
@@ -169,33 +170,54 @@ pub fn own(what: &str) -> String {
 pub struct Booked {
     pub table: String,
     pub names: Vec<String>,
+    /// A table was asked for, and nobody has said yet which it is or why there is none.
+    /// `tour` leaves this out, as it waits for that reply and says itself if none comes.
+    pub opening: bool,
 }
 /// How long the reply to `createTable` may take once a run has no more time. Without it nobody can say which
 /// table to take away.
 pub const LATE: Duration = Duration::from_secs(5);
+/// How long `clear` goes on trying, as a server may be on its way back.
+const TRYING: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 /// Takes away every table that is still there, with whatever is played at it, and logs everybody out. Else the
 /// server keeps a table for a day, and a login for as long as it runs. This is by a connection of its own, as
 /// the one that was played over may be gone.
 pub fn clear(addr: &str, all: &[Booked]) -> Result<(), String> {
+    let until = Instant::now() + TRYING;
+    while let Err(why) = clear_now(addr, all) {
+        if Instant::now() > until {
+            return Err(why);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // These cannot be named, so they may still be there.
+    match all.iter().filter(|b| b.opening).count() {
+        0 => Ok(()),
+        n => Err(format!("{n} of the requests for a table got no reply")),
+    }
+}
+/// Tries that once. If something is refused, the rest is done all the same.
+fn clear_now(addr: &str, all: &[Booked]) -> Result<(), String> {
     let mut w = Wire::with(addr, setting("ENGINE_KEY")?.as_deref(), false)?;
     let mut open = HashSet::new();
     for b in all.iter().filter(|b| !b.table.is_empty()) {
+        // The owner was logged out if this was tried before, and a server that has started again may not know them.
+        open.insert(w.tell(json!({"op": "login", "user": b.names[0]}))?);
         open.insert(w.tell(json!({"op": "removeTable", "user": b.names[0], "tableId": b.table}))?);
     }
-    // Only now, as one name may be at several tables, and has to be logged in to take each away.
     for n in all.iter().flat_map(|b| &b.names) {
         open.insert(w.tell(json!({"op": "logout", "user": n}))?);
     }
-    let until = Instant::now() + Duration::from_secs(20);
+    let (until, mut fine) = (Instant::now() + Duration::from_secs(20), Ok(()));
     while !open.is_empty() {
         let r = w.read(until)?.ok_or("the server does not say that everything is taken away")?;
+        open.remove(&r["id"].as_u64().unwrap_or(0));
         // Most are gone by now where that is what was tried.
         if let Some(why) = refusal(&r).filter(|why| !why.starts_with("no table")) {
-            return Err(why);
+            fine = Err(why);
         }
-        open.remove(&r["id"].as_u64().unwrap_or(0));
     }
-    Ok(())
+    fine
 }
 
 /// Logs people in here and opens a table for them. Gives its id, and what is asked for each seat to
@@ -245,12 +267,12 @@ fn play_over(wire: Wire, tables: &[Vec<Seat>], seed: u64, until: Instant, booked
         }
         let (create, more) = table_requests(seats, &booked[t].names, &format!("table {t}"));
         joins.push(more);
+        booked[t].opening = true;
         waiting.insert(to.tell(create)?, ("createTable", t));
     }
     let (mut over, mut failed) = (vec![false; tables.len()], vec![false; tables.len()]);
     while (0..tables.len()).any(|t| !over[t] && !failed[t]) {
-        let opening = waiting.values().any(|w| w.0 == "createTable");
-        if Instant::now() >= if opening { until + LATE } else { until } {
+        if Instant::now() >= if booked.iter().any(|b| b.opening) { until + LATE } else { until } {
             break;
         }
         let Some(line) = from.next()? else { continue };
@@ -266,6 +288,9 @@ fn play_over(wire: Wire, tables: &[Vec<Seat>], seed: u64, until: Instant, booked
         if let Some(n) = v["id"].as_u64() {
             let r = &v["result"];
             let what = waiting.remove(&n);
+            if let Some(("createTable", t)) = what {
+                booked[t].opening = false;
+            }
             if let Some(e) = refusal(&v) {
                 *out.errors.entry(e.chars().take(300).collect()).or_default() += 1;
                 // Each of its seats may be refused.
@@ -315,10 +340,14 @@ fn play_over(wire: Wire, tables: &[Vec<Seat>], seed: u64, until: Instant, booked
             }
             "GAME_ERROR" => *out.errors.entry(d.as_str().unwrap_or("").lines().next().unwrap_or("").into()).or_default() += 1,
             "GAME_OVER" => {
-                if !std::mem::replace(&mut over[t], true) {
+                let end = d["message"].as_str().unwrap_or("");
+                if std::mem::replace(&mut over[t], true) {
+                } else if is_played(end) {
                     out.finished += 1;
                     out.turns += d["gameView"]["turn"].as_i64().unwrap_or(0);
-                    out.ends.push(d["message"].as_str().unwrap_or("").into());
+                    out.ends.push(end.into());
+                } else {
+                    *out.errors.entry(end.into()).or_default() += 1;
                 }
             }
             "GAME_INIT" | "GAME_UPDATE" => {
@@ -482,7 +511,14 @@ pub mod stand_in {
         out.write_all(format!("{v}\n").as_bytes())
     }
     pub fn over(user: &Value) -> Value {
-        json!({"user": user, "method": "GAME_OVER", "data": {"message": "Ren\u{e9} has won"}})
+        ended(user, "Ren\u{e9} has won")
+    }
+    fn ended(user: &Value, how: &str) -> Value {
+        json!({"user": user, "method": "GAME_OVER", "data": {"message": how}})
+    }
+    /// Loses every game as it begins.
+    pub fn loses(r: &Value, out: &mut TcpStream) -> bool {
+        r["op"] == "startMatch" && say(out, ended(&r["user"], crate::router::LOST)).is_ok()
     }
     pub fn hang_up(out: &TcpStream) -> bool {
         // It may have been before.
@@ -493,11 +529,14 @@ pub mod stand_in {
     pub fn of(heard: &[Value], op: &str, what: &str) -> Vec<String> {
         heard.iter().filter(|r| r["op"] == op).map(|r| r[what].as_str().unwrap().to_string()).collect()
     }
-    /// Whether these requests take away the tables and then log out everybody who was logged in by the others.
+    /// Whether these requests take away the tables, as their owners, and then log out everybody who was logged in by
+    /// the others.
     pub fn takes_away(heard: &[Value], before: &[Value], tables: &[&str]) -> bool {
-        let ops: Vec<&str> = heard.iter().map(|r| r["op"].as_str().unwrap()).collect();
         let (out, into) = (of(heard, "logout", "user"), of(before, "login", "user"));
-        ops[0] == "hello" && ops.iter().skip(1).is_sorted_by_key(|op| *op != "removeTable") && of(heard, "removeTable", "tableId") == tables && !into.is_empty() && into.iter().all(|n| out.contains(n))
+        // Each owner is logged in just before, or the table would stay.
+        let owned = |two: &[Value]| two[0]["op"] == "login" && two[1]["op"] == "removeTable" && two[0]["user"] == two[1]["user"];
+        let (first, last) = heard.split_at((1 + 2 * tables.len()).min(heard.len()));
+        first[0]["op"] == "hello" && first[1..].chunks_exact(2).all(owned) && of(heard, "removeTable", "tableId") == tables && last.iter().all(|r| r["op"] == "logout") && !into.is_empty() && into.iter().all(|n| out.contains(n))
     }
     pub fn two() -> Vec<Seat> {
         vec![Seat { name: "one".into(), deck: Default::default(), skill: None }; 2]
@@ -604,12 +643,44 @@ mod tests {
 
     #[test]
     fn what_cannot_be_taken_away_is_an_error() {
-        let all = [Booked { table: "1".into(), names: vec!["ann".into()] }];
+        let all = [Booked { table: "1".into(), names: vec!["ann".into()], ..Default::default() }];
         for (why, says) in [("no table 1", Ok(())), ("no table or game 1", Ok(())), ("not logged in: ann", Err("not logged in: ann".to_string()))] {
             let (at, engine) = engine(1, move |r, out| r["op"] == "removeTable" && say(out, json!({"id": r["id"], "ok": false, "error": why})).is_ok());
-            assert_eq!(clear(&at, &all), says);
+            assert_eq!(clear_now(&at, &all), says);
             engine.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_table_is_taken_away_once_its_server_is_back() {
+        // It is asked for and refused, as by a router, or the connection is lost over it.
+        let away: fn(&Value, &mut std::net::TcpStream) -> bool = |r, out| say(out, json!({"id": r["id"], "ok": false, "error": crate::router::AWAY})).is_ok();
+        for no in [away, |_, out| hang_up(out)] {
+            let mut first = true;
+            let (at, engine) = engine(3, move |r, out| r["op"] == "removeTable" && std::mem::take(&mut first) && no(r, out));
+            let r = play(&at, &[two(), two()], 1, soon()).unwrap();
+            assert_eq!((r.finished, r.errors), (2, [].into()));
+            let heard = engine.join().unwrap();
+            assert!(takes_away(&heard[2], &heard[0], &["1", "2"]), "{heard:?}");
+        }
+    }
+
+    #[test]
+    fn a_game_that_is_lost_is_an_error() {
+        let (at, engine) = engine(2, loses);
+        let r = play(&at, &[two()], 1, soon()).unwrap();
+        assert_eq!((r.finished, r.ends.len(), r.errors), (0, 0, [(crate::router::LOST.to_string(), 1)].into()));
+        engine.join().unwrap();
+    }
+
+    #[test]
+    fn a_table_that_nobody_can_name_is_an_error() {
+        let (at, engine) = engine(2, |r, out| r["op"] == "createTable" && hang_up(out));
+        let r = play(&at, &[two()], 1, soon()).unwrap();
+        let left = "not everything could be taken away: 1 of the requests for a table got no reply".to_string();
+        assert_eq!(r.errors, [(left, 1), ("the server closed the connection".into(), 1)].into());
+        let heard = engine.join().unwrap();
+        assert!(takes_away(&heard[1], &heard[0], &[]), "{heard:?}");
     }
 
     #[test]

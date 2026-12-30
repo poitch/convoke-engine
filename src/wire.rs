@@ -270,8 +270,11 @@ mod tests {
                     writeln!(to, "{e}").unwrap();
                 }
                 sent.send(()).unwrap();
-                // Until the other end hangs up.
-                let _ = std::io::Read::read(&mut to, &mut [0]);
+                // More once it is asked for, and then nothing until the other end hangs up.
+                let mut from = BufReader::new(to.try_clone().unwrap());
+                from.read_line(&mut String::new()).unwrap();
+                writeln!(to, "{}\n{}", json!({"user": "tour_2", "n": 5}), json!({"user": "tour_1_guest", "n": 6})).unwrap();
+                let _ = from.read_line(&mut String::new());
             });
             let mut w = Wire::open(&addr, "tour_1_").unwrap();
             // It all lies there. If this machine has no room for that, the rest comes as it is read.
@@ -279,6 +282,8 @@ mod tests {
             w.keep_up().unwrap();
             let heard: Vec<Value> = w.events.iter().map(|e| e["n"].clone()).collect();
             assert_eq!(heard, [3, 4]);
+            w.tell(json!({"op": "status"})).unwrap();
+            assert_eq!(w.read(Instant::now() + Duration::from_secs(5)).unwrap().unwrap()["n"], 6);
             // Nothing more comes, and it waits for that as before.
             let asked = Instant::now();
             assert_eq!(w.read(asked + Duration::from_millis(50)), Ok(None));

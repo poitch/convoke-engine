@@ -378,14 +378,14 @@ impl Crowd {
     }
     /// Asks for every game that nobody has said yet has begun, and gives the reasons why some do not.
     fn begin(&mut self, long: Duration) -> Res<Vec<String>> {
-        let (mut begun, mut refused) = (BTreeMap::new(), vec![]);
-        let r = self.begun(&mut begun, &mut refused, Instant::now() + long);
+        let mut begun = BTreeMap::new();
+        let r = self.begun(&mut begun, Instant::now() + long);
         // In the order in which they were asked for.
         self.tables.extend(begun.into_values());
-        r.map(|_| refused)
+        r
     }
-    fn begun(&mut self, begun: &mut BTreeMap<usize, Place>, refused: &mut Vec<String>, until: Instant) -> Res<()> {
-        let mut ids: FxHashMap<u32, usize> = Default::default();
+    fn begun(&mut self, begun: &mut BTreeMap<usize, Place>, until: Instant) -> Res<Vec<String>> {
+        let (mut ids, mut refused): (FxHashMap<u32, usize>, _) = (Default::default(), vec![]);
         for (t, start) in &self.starting {
             ids.insert(self.wire.tell(start.clone())?, *t);
         }
@@ -402,7 +402,7 @@ impl Crowd {
                 _ => refused.push(r.error.text.clone()),
             }
         }
-        Ok(())
+        Ok(refused)
     }
     /// Starts one more game, on the engine that this is a connection to, and plays until somebody there has
     /// answered.
@@ -710,9 +710,11 @@ impl Crowd {
         if let Some(o) = over {
             self.open.remove(&u.game);
             if self.tables[t].over.is_none() {
-                self.report.finished += 1;
-                self.report.turns += turns;
-                self.report.ends.push(format!("{} (won by {who})", o.text));
+                if is_played(&o.text) {
+                    self.report.finished += 1;
+                    self.report.turns += turns;
+                    self.report.ends.push(format!("{} (won by {who})", o.text));
+                }
                 self.tables[t].over = Some(o.text);
             }
             return Ok(());
@@ -771,6 +773,9 @@ pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> Res<
     if let Err(e) = c.play(until.saturating_duration_since(Instant::now()), true) {
         c.wrong(e);
     }
+    // Whatever else goes wrong, no game may be lost here.
+    let lost: Vec<String> = c.tables.iter().filter_map(|t| t.over.clone().filter(|end| t.gone || !is_played(end))).collect();
+    lost.into_iter().for_each(|end| c.wrong(end));
     if let Err(e) = c.leave() {
         c.wrong(e);
     }
@@ -859,6 +864,7 @@ pub fn bench(prog: &std::sync::Arc<crate::vm::program::Program>, start: &crate::
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bots::stand_in::two;
     use crate::{desk::framed, door};
     use std::io::{BufReader, Read, Write};
     use std::net::{Shutdown, TcpStream};
@@ -868,6 +874,8 @@ mod tests {
         HangUp,
         SayNothing,
         Refuse(Code),
+        /// Of a game that somebody follows, that it is over.
+        End(&'static str),
     }
     /// An engine that calls each game by its name, and gives its address. It takes so many connections, one after
     /// another, and in the end says which games it was told to stop by each.
@@ -891,6 +899,8 @@ mod tests {
                         assert_eq!(tokens.entry(x.name.clone()).or_insert(x.token.clone()), &x.token);
                         assert!(tokens.values().filter(|t| **t == x.token).count() == 1 && !x.token.is_empty());
                     }
+                    // The first game is over by the time that somebody follows it.
+                    let end = |x: &proto::Follow, how: &str| Some(Update { game: x.r#as, n: 1, stream: 1, over: proto::Over { text: how.into(), ..Default::default() }.into(), ..Default::default() });
                     let mut more = None;
                     match (odd(&what), what) {
                         (Some(Odd::HangUp), _) => {
@@ -903,8 +913,8 @@ mod tests {
                         (_, What::Hello(_)) => to.what = Some(proto::Welcome::default().into()),
                         (_, What::Start(x)) => to.what = Some(proto::Started { game: x.name.clone(), keys: vec!["one".into(), "two".into()], ..Default::default() }.into()),
                         (_, What::Stop(x)) => stopped.push(x.game.clone()),
-                        // The first game is over by then.
-                        (_, What::Follow(x)) if x.game == "table 0" => more = Some(Update { game: x.r#as, n: 1, stream: 1, over: proto::Over { text: "one has won".into(), ..Default::default() }.into(), ..Default::default() }),
+                        (Some(Odd::End(how)), What::Follow(x)) => more = end(&x, how),
+                        (_, What::Follow(x)) if x.game == "table 0" => more = end(&x, "one has won"),
                         (_, What::Follow(_)) => {}
                         (_, r) => panic!("{r:?}"),
                     }
@@ -926,9 +936,6 @@ mod tests {
     fn starts(r: &What, name: &str) -> bool {
         matches!(r, What::Start(x) if x.name == name)
     }
-    fn two() -> Vec<Seat> {
-        vec![Seat { name: "one".into(), deck: Default::default(), skill: None }; 2]
-    }
     fn soon() -> Instant {
         Instant::now() + Duration::from_secs(2)
     }
@@ -945,7 +952,7 @@ mod tests {
         // At the last that is said before they play.
         let (at, engine) = engine(2, once(|r| matches!(r, What::Follow(x) if x.game == "table 1" && x.key.is_empty()), Odd::HangUp));
         let r = play(&at, &[two(), two()], 1, soon()).unwrap();
-        assert!(!r.errors.is_empty() && !r.errors.keys().any(|e| e.contains("could be stopped")), "{:?}", r.errors);
+        assert!(r.errors.get("the server closed the connection") == Some(&1) && !r.errors.keys().any(|e| e.contains("could be stopped")), "{:?}", r.errors);
         assert_eq!(engine.join().unwrap(), [vec![], vec!["table 0", "table 1"]]);
     }
 
@@ -995,6 +1002,22 @@ mod tests {
         assert_eq!(c.leave(), Ok(()));
         drop(c);
         assert_eq!(next.join().unwrap(), [["table 0", "table 1"]]);
+    }
+
+    #[test]
+    fn a_game_that_is_lost_or_stopped_is_an_error() {
+        let (at, engine) = engine(1, |r| match r {
+            What::Follow(x) => Some(match x.game.as_str() {
+                "table 0" => Odd::End(crate::live::BROKEN),
+                "table 1" => Odd::End(crate::server::STOPPED),
+                _ => Odd::Refuse(Code::CODE_NO_GAME),
+            }),
+            _ => None,
+        });
+        let r = play(&at, &[two(), two(), two()], 1, soon()).unwrap();
+        assert_eq!((r.finished, r.errors), (0, [crate::live::BROKEN, crate::server::STOPPED, "CODE_NO_GAME"].map(|e| (e.to_string(), 1)).into()));
+        // The last is not there to be stopped.
+        assert_eq!(engine.join().unwrap(), [["table 0", "table 1"]]);
     }
 
     #[test]

@@ -467,7 +467,8 @@ fn take_down(args: &[String]) {
     }
     let prog = Program::new(&roots());
     let tables: Vec<Vec<Seat>> = tables(&f, &prog, n, seed);
-    let dir = std::env::temp_dir().join(format!("convoke-engine-crash-{}", std::process::id()));
+    // What an earlier run left there to be looked at stays as it is.
+    let dir = std::env::temp_dir().join(format!("convoke-engine-crash-{:x}", ids::random()));
     let (play, threads, kills) = (Duration::from_secs(f.num("--play", 5)), f.some("--threads", 3), f.num("--kills", 4) as usize);
     let r = match (f.has("--new"), routed) {
         (true, true) => cutoff::routed(&tables, seed, play, dir.clone(), threads),

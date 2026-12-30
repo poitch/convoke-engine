@@ -1,6 +1,7 @@
 //! Many tables played at once at a person's pace, against any server that speaks the bridge's
 //! protocol, and what that costs the server: processor time, memory, and how long players wait.
 use crate::bots::{clear, own, table_requests, Booked, Bot, LATE};
+use crate::crash::is_played;
 use crate::game::Seat;
 use crate::server::asks;
 use crate::vm::value::Heap;
@@ -69,16 +70,11 @@ fn seconds(time: &str) -> f64 {
     number(days) * 86400.0 + rest.split(':').fold(0.0, |t, p| t * 60.0 + number(p))
 }
 
-/// The first text given for a key, which in a message comes before its data.
-fn head<'a>(line: &'a str, key: &str) -> &'a str {
-    let at = line.find(key).map(|i| i + key.len());
-    at.and_then(|i| line[i..].find('"').map(|n| &line[i..i + n])).unwrap_or("")
-}
-
-/// What an event is called, which is near its start.
+/// What an event is called, which is near its start, before its data.
 fn method(line: &str) -> &str {
     // If a letter lies across the end of that, all of the line will do.
-    head(line.get(..400).unwrap_or(line), "\"method\":\"")
+    let start = line.get(..400).unwrap_or(line);
+    start.split_once("\"method\":\"").and_then(|(_, rest)| rest.split_once('"')).map_or("", |(name, _)| name)
 }
 
 #[derive(Default)]
@@ -96,6 +92,7 @@ struct Table {
 impl Table {
     /// Notes which table it is, if this is the reply that says so.
     fn opened(&mut self, reply: &Value) {
+        self.booked.opening = false;
         if let Some(id) = reply["result"]["tableId"].as_str() {
             self.booked.table = id.into();
         }
@@ -217,6 +214,9 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
         };
         if let Some(n) = v["id"].as_u64() {
             let what = waiting.remove(&n);
+            if let Some(t) = what {
+                at[t].opened(&v);
+            }
             if let Some(e) = refusal(&v) {
                 *out.errors.entry(e.chars().take(200).collect()).or_default() += 1;
                 if let Some(t) = what {
@@ -225,10 +225,10 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
                 continue;
             }
             let Some(t) = what else { continue };
-            at[t].opened(&v);
             if !at[t].steps.is_empty() {
                 let mut next = at[t].steps.remove(0);
                 next["tableId"] = json!(at[t].booked.table);
+                at[t].booked.opening = next["op"] == "createTable";
                 waiting.insert(to.tell(next)?, t);
             }
             continue;
@@ -243,8 +243,12 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
             }
             "GAME_ERROR" => *out.errors.entry(v["data"].to_string().chars().take(160).collect()).or_default() += 1,
             "GAME_OVER" => {
-                if !std::mem::replace(&mut at[t].over, true) {
+                let end = v["data"]["message"].as_str().unwrap_or("");
+                if std::mem::replace(&mut at[t].over, true) {
+                } else if is_played(end) {
                     out.ended += 1;
+                } else {
+                    *out.errors.entry(end.into()).or_default() += 1;
                 }
             }
             m if asks(m) => {
@@ -265,7 +269,7 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
     }
     // Of those that are only being opened it is still to be heard which they are.
     let until = Instant::now() + LATE;
-    while waiting.values().any(|t| at[*t].booked.table.is_empty()) {
+    while at.iter().any(|t| t.booked.opening) {
         let Ok((_, line)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) else { break };
         let v = serde_json::from_str::<Value>(&line).unwrap_or_default();
         if let Some(t) = v["id"].as_u64().and_then(|n| waiting.remove(&n)) {
@@ -278,7 +282,7 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bots::stand_in::{engine, hang_up, takes_away, two};
+    use crate::bots::stand_in::{engine, hang_up, loses, takes_away, two};
 
     fn plan(steady: u64) -> Plan {
         Plan { pids: vec![], pace: Duration::ZERO, warm: 0, steady: Duration::from_millis(steady), most: Duration::ZERO, seed: 1 }
@@ -286,11 +290,15 @@ mod tests {
 
     #[test]
     fn a_table_is_taken_away_however_the_run_ends() {
-        // Its two tables are over at once, the connection is lost, or the time is up while one opens.
+        // Its two tables are over at once, won or lost, the connection is lost, also while one opens, or the time is up
+        // while one does.
         let both = &["1", "2"][..];
-        let ends: [(_, fn(&Value, &mut std::net::TcpStream) -> bool, _, _); 3] = [
+        let ends: [(_, fn(&Value, &mut std::net::TcpStream) -> bool, _, _); 5] = [
             (2000, |_, _| false, 0, both),
+            (2000, loses, 1, both),
             (2000, |r, out| r["op"] == "startMatch" && r["tableId"] == "2" && hang_up(out), 1, both),
+            // That one cannot be named, which is an error of its own.
+            (2000, |r, out| r["op"] == "createTable" && hang_up(out), 2, &both[..0]),
             (1000, |r, _| r["op"] == "createTable" && { std::thread::sleep(Duration::from_millis(2000)); false }, 0, &both[..1]),
         ];
         for (steady, odd, errors, tables) in ends {

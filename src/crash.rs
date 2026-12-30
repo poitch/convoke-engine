@@ -139,9 +139,14 @@ pub const RETURNS: Duration = Duration::from_secs(180);
 /// How a game has ended whose table this took away, which is nothing its players hear.
 const TAKEN: &str = "its table was taken away";
 
-/// Whether a game that has ended like this was won by somebody or left by everybody, and not lost.
+/// Whether a game that has ended like this was won by somebody or left by everybody, and neither lost nor stopped.
 pub fn is_played(end: &str) -> bool {
-    ![router::LOST, router::ENDED, server::LOST].contains(&end) && !end.starts_with(BROKEN)
+    ![router::LOST, router::ENDED, server::LOST, server::STOPPED].contains(&end) && !end.starts_with(BROKEN)
+}
+
+/// Whether this was refused for want of the engines' key, and not for something else.
+pub fn wants_key<T>(r: Res<T>) -> bool {
+    r.is_err_and(|e| e.contains("wants its key"))
 }
 
 /// People at many tables, by either protocol, and how they play on while part of what is behind them is down.
@@ -646,7 +651,7 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
         }
     };
     let mut wire = router.dial()?;
-    let refused = |at: &str| -> Res<bool> { Ok(Wire::with(at, Some("not the key"), true).is_err() && Wire::with(at, None, true)?.ask(json!({"op": "status"})).is_err()) };
+    let refused = |at: &str| -> Res<bool> { Ok(wants_key(Wire::with(at, Some("not the key"), true)) && wants_key(Wire::with(at, None, true)?.ask(json!({"op": "status"})))) };
     check(refused(&engines[0].at)?, "an engine with a key says nothing without it".into());
     check(refused(&router.at)?, "and neither does the router in front of it".into());
     let names = ["<b>x</b>", "a_guest"].map(|u| wire.ask(json!({"op": "login", "user": u})).is_ok());
