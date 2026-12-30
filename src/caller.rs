@@ -1,7 +1,7 @@
 //! Bots that play whole games by the engine's own protocol, knowing only what they are sent, and
 //! somebody who looks on. The bots do not think. What they check is that every game can be played
 //! like this, and that what they have been sent adds up.
-use crate::bots::own;
+use crate::bots::{own, Waits};
 use crate::client::{said, Caller};
 use crate::crash::{is_played, Plays};
 use crate::game::{self, Seat};
@@ -290,8 +290,8 @@ pub struct Report {
     pub nowhere: BTreeMap<String, u32>,
     pub kinds: BTreeMap<String, u32>,
     pub ends: Vec<String>,
-    /// From an answer to the next question at the same table, whoever it is for, in microseconds, sorted.
-    pub waits: Vec<u64>,
+    /// From an answer to the next question at the same table, whoever it is for.
+    pub waits: Waits,
 }
 
 /// The number a bot has for a game it looks at a second time.
@@ -353,9 +353,8 @@ impl Plays for Crowd {
     fn answers(&self, table: usize) -> usize {
         self.tables[table].answers
     }
-    fn has_gone_on(&self, table: usize, before: usize) -> bool {
-        let t = &self.tables[table];
-        t.answers > before + 1 || t.is_played()
+    fn is_played(&self, table: usize) -> bool {
+        self.tables[table].is_played()
     }
     fn play_for(&mut self, long: Duration) -> Res<()> {
         self.play_on(long)
@@ -759,7 +758,7 @@ impl Crowd {
             }
         }
         if let Some(at) = self.tables[t].answered.take() {
-            self.report.waits.push(at.elapsed().as_micros() as u64);
+            self.report.waits.0.push(at.elapsed());
         }
         *self.report.kinds.entry(format!("{:?}", a.kind.as_known().unwrap_or_default())).or_default() += 1;
         self.open.insert(u.game);
@@ -782,6 +781,7 @@ pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> Res<
     if let Err(e) = c.play(until.saturating_duration_since(Instant::now()), true) {
         c.wrong(e);
     }
+    c.report.waits.end(c.tables.iter().filter(|t| t.over.is_none()).filter_map(|t| t.answered));
     // Whatever else goes wrong, no game may be lost here.
     let lost: Vec<String> = c.tables.iter().filter_map(|t| t.lost().map(String::from)).collect();
     lost.into_iter().for_each(|end| c.wrong(end));
@@ -793,7 +793,6 @@ pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> Res<
         out.errors.insert("the log never says which card it is about".into(), 1);
     }
     out.bytes = c.wire.bytes;
-    out.waits.sort_unstable();
     Ok(out)
 }
 
@@ -883,8 +882,10 @@ mod tests {
         HangUp,
         SayNothing,
         Refuse(Code),
-        /// Of a game that somebody follows, that it is over.
+        /// Of a game that somebody follows or answers in, that it is over.
         End(&'static str),
+        /// One question in that game.
+        Ask,
     }
     /// An engine that calls each game by its name, and gives its address. It takes so many connections, one after
     /// another, and in the end says which games it was told to stop by each.
@@ -909,7 +910,7 @@ mod tests {
                         assert!(tokens.values().filter(|t| **t == x.token).count() == 1 && !x.token.is_empty());
                     }
                     // The first game is over by the time that somebody follows it.
-                    let end = |x: &proto::Follow, how: &str| Some(Update { game: x.r#as, n: 1, stream: 1, over: proto::Over { text: how.into(), ..Default::default() }.into(), ..Default::default() });
+                    let end = |game: u32, n: u32, how: &str| Some(Update { game, n, stream: 1, over: proto::Over { text: how.into(), ..Default::default() }.into(), ..Default::default() });
                     let mut more = None;
                     match (odd(&what), what) {
                         (Some(Odd::HangUp), _) => {
@@ -922,8 +923,13 @@ mod tests {
                         (_, What::Hello(_)) => to.what = Some(proto::Welcome::default().into()),
                         (_, What::Start(x)) => to.what = Some(proto::Started { game: x.name.clone(), keys: vec!["one".into(), "two".into()], ..Default::default() }.into()),
                         (_, What::Stop(x)) => stopped.push(x.game.clone()),
-                        (Some(Odd::End(how)), What::Follow(x)) => more = end(&x, how),
-                        (_, What::Follow(x)) if x.game == "table 0" => more = end(&x, "one has won"),
+                        (Some(Odd::End(how)), What::Follow(x)) => more = end(x.r#as, 1, how),
+                        (Some(Odd::End(how)), What::Answer(x)) => more = end(x.game, 2, how),
+                        (Some(Odd::Ask), What::Follow(x)) => {
+                            let ask = Ask { q: 1, may_pass: true, ..Default::default() };
+                            more = Some(Update { game: x.r#as, n: 1, stream: 1, ask: ask.into(), ..Default::default() });
+                        }
+                        (_, What::Follow(x)) if x.game == "table 0" => more = end(x.r#as, 1, "one has won"),
                         (_, What::Follow(_)) => {}
                         (_, r) => panic!("{r:?}"),
                     }
@@ -1016,7 +1022,8 @@ mod tests {
     #[test]
     fn a_game_that_is_lost_or_stopped_is_an_error() {
         use crate::{live, router, server};
-        const ENDS: [&str; 7] = [live::BROKEN, server::STOPPED, server::ABANDONED, server::LOST, router::LOST, router::ENDED, door::GONE];
+        // An engine says more than `BROKEN` in two of them.
+        const ENDS: [&str; 9] = [live::BROKEN, "Game stopped by an error: no such card", "Game stopped by an error in the rules engine", server::STOPPED, server::ABANDONED, server::LOST, router::LOST, router::ENDED, door::GONE];
         let (at, engine) = engine(1, |r| match r {
             What::Follow(x) => Some(ENDS.get(x.game["table ".len()..].parse::<usize>().unwrap()).map_or(Odd::Refuse(Code::CODE_NO_GAME), |e| Odd::End(e))),
             _ => None,
@@ -1025,6 +1032,23 @@ mod tests {
         assert_eq!((r.finished, r.errors), (0, ENDS.into_iter().chain(["CODE_NO_GAME"]).map(|e| (e.to_string(), 1)).collect()));
         // The last is not there to be stopped.
         assert_eq!(engine.join().unwrap(), [(0..ENDS.len()).map(|t| format!("table {t}")).collect::<Vec<_>>()]);
+    }
+
+    #[test]
+    fn whoever_still_waits_when_it_ends_has_waited_that_long() {
+        // Nobody waits in a game that has ended with the answer.
+        for ends in [false, true] {
+            let (at, engine) = engine(1, move |r| match r {
+                What::Follow(x) if x.game == "table 1" && x.r#as % 2 == 0 => Some(Odd::Ask),
+                What::Answer(_) if ends => Some(Odd::End("two has won")),
+                What::Answer(_) => Some(Odd::SayNothing),
+                _ => None,
+            });
+            let r = play(&at, &[two(), two(), two()], 1, Instant::now() + Duration::from_millis(400)).unwrap();
+            assert_eq!((r.finished, r.waits.0.len()), if ends { (2, 0) } else { (1, 1) }, "{r:?}");
+            assert!(r.waits.0.iter().all(|w| *w > Duration::from_millis(100)), "{r:?}");
+            engine.join().unwrap();
+        }
     }
 
     #[test]

@@ -34,8 +34,8 @@ pub struct Report {
     pub lines: u64,
     pub bytes: u64,
     pub errors: BTreeMap<String, u32>,
-    /// From an answer to the next question of the same game, in microseconds, sorted.
-    pub waits: Vec<u64>,
+    /// From an answer to the next question of the same game.
+    pub waits: Waits,
     pub kinds: BTreeMap<String, u32>,
     pub ends: Vec<String>,
     /// A few messages of each kind, as they came.
@@ -233,28 +233,48 @@ pub fn open_table(w: &mut Wire, seats: &[Seat], names: &[String], title: &str, w
     Ok((id, joins))
 }
 
+/// How long the next question took to come, for each answer.
+#[derive(Debug, Default)]
+pub struct Waits(pub Vec<Duration>);
+impl Waits {
+    /// Takes in those who still wait in the end, by when they answered. The longest of them has waited for so
+    /// long at least, which may be longer than anybody else.
+    pub fn end(&mut self, since: impl Iterator<Item = Instant>) {
+        let longest = since.map(|s| s.elapsed()).max();
+        self.0.extend(longest.filter(|l| self.0.iter().all(|w| w < l)));
+    }
+    /// How long half of them took at the most, and so on. Without any there is nothing to say.
+    pub fn told(&self) -> Option<String> {
+        let mut all: Vec<f64> = self.0.iter().map(|w| w.as_secs_f64() * 1e3).collect();
+        all.sort_by(f64::total_cmp);
+        let of = |p: usize| all[all.len() * p / 100];
+        all.last().map(|most| format!("{:.1} ms (half) {:.1} (95%) {:.1} (99%) {most:.1} (most)", of(50), of(95), of(99)))
+    }
+}
+
 /// Plays these tables at once over one connection until they end or time runs out.
 pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> Result<Report, String> {
     let wire = Wire::open(addr, "")?;
     let mut out = Report { games: tables.len(), ..Default::default() };
     let own = own("bot");
     let mut booked: Vec<Booked> = tables.iter().enumerate().map(|(t, seats)| Booked { names: (0..seats.len()).map(|s| format!("{own}_{t}_{s}")).collect(), ..Default::default() }).collect();
+    let mut asked = HashMap::new();
     // If the connection goes down there is still something to report, and something to take away.
-    if let Err(e) = play_over(wire, tables, seed, until, &mut booked, &mut out) {
+    if let Err(e) = play_over(wire, tables, seed, until, &mut booked, &mut asked, &mut out) {
         *out.errors.entry(e).or_default() += 1;
     }
+    out.waits.end(asked.into_values());
     if let Err(e) = clear(addr, &booked) {
         *out.errors.entry(format!("not everything could be taken away: {e}")).or_default() += 1;
     }
-    out.waits.sort_unstable();
     Ok(out)
 }
-fn play_over(wire: Wire, tables: &[Vec<Seat>], seed: u64, until: Instant, booked: &mut [Booked], out: &mut Report) -> Result<(), String> {
+/// Leaves in `asked` when each game was answered that still owes the next question.
+fn play_over(wire: Wire, tables: &[Vec<Seat>], seed: u64, until: Instant, booked: &mut [Booked], asked: &mut HashMap<String, Instant>, out: &mut Report) -> Result<(), String> {
     let (mut to, mut from) = wire.ends();
     let mut rng = Heap::default();
     rng.seed(seed);
     let mut bots: HashMap<String, Bot> = HashMap::new();
-    let mut asked: HashMap<String, Instant> = HashMap::new();
     // Replies that move a table on: what was asked, for which table.
     let mut waiting: HashMap<u64, (&str, usize)> = HashMap::new();
     let mut joined = vec![0; tables.len()];
@@ -341,6 +361,7 @@ fn play_over(wire: Wire, tables: &[Vec<Seat>], seed: u64, until: Instant, booked
             "GAME_ERROR" => *out.errors.entry(d.as_str().unwrap_or("").lines().next().unwrap_or("").into()).or_default() += 1,
             "GAME_OVER" => {
                 let end = d["message"].as_str().unwrap_or("");
+                asked.remove(&bot.game);
                 if std::mem::replace(&mut over[t], true) {
                 } else if is_played(end) {
                     out.finished += 1;
@@ -361,7 +382,7 @@ fn play_over(wire: Wire, tables: &[Vec<Seat>], seed: u64, until: Instant, booked
             "CHATMESSAGE" | "JOINED_TABLE" | "SHOW_USERMESSAGE" | "GAME_UPDATE_AND_INFORM" | "GAME_INFORM_PERSONAL" => {}
             m if asks(m) => {
                 if let Some(t) = asked.remove(&bot.game) {
-                    out.waits.push(t.elapsed().as_micros() as u64);
+                    out.waits.0.push(t.elapsed());
                 }
                 let (kind, value) = bot.answer(m, d, &mut rng);
                 out.answers += 1;
@@ -520,6 +541,26 @@ pub mod stand_in {
     pub fn loses(r: &Value, out: &mut TcpStream) -> bool {
         r["op"] == "startMatch" && say(out, ended(&r["user"], crate::router::LOST)).is_ok()
     }
+    /// Asks one question in each game as it begins, and says no more after that.
+    pub fn asks_once(r: &Value, out: &mut TcpStream) -> bool {
+        r["op"] == "startMatch" && {
+            say(out, json!({"id": r["id"], "result": {}, "ok": true})).unwrap();
+            say(out, json!({"user": r["user"], "method": "START_GAME", "data": {"gameId": r["tableId"], "playerId": "p"}})).unwrap();
+            say(out, json!({"user": r["user"], "method": "GAME_ASK", "data": {}})).is_ok()
+        }
+    }
+    /// The same at the second table alone, where the game is over once that was answered. The first one never begins.
+    pub fn ends_one(r: &Value, out: &mut TcpStream) -> bool {
+        let one = r["op"] == "startMatch" && r["tableId"] == "1" && say(out, json!({"id": r["id"], "result": {}, "ok": true})).is_ok();
+        one || asks_once(r, out) || r["op"] == "send" && say(out, over(&r["user"])).is_ok()
+    }
+    /// Goes down a while after the first answer, which nobody hears of before that.
+    pub fn goes_down(r: &Value, out: &mut TcpStream) -> bool {
+        asks_once(r, out) || r["op"] == "send" && {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            hang_up(out)
+        }
+    }
     pub fn hang_up(out: &TcpStream) -> bool {
         // It may have been before.
         let _ = out.shutdown(Shutdown::Both);
@@ -671,6 +712,25 @@ mod tests {
         let r = play(&at, &[two()], 1, soon()).unwrap();
         assert_eq!((r.finished, r.ends.len(), r.errors), (0, 0, [(crate::router::LOST.to_string(), 1)].into()));
         engine.join().unwrap();
+    }
+
+    #[test]
+    fn whoever_still_waits_when_it_ends_has_waited_that_long() {
+        // Also if the connection is lost before that.
+        let ends = [(asks_once as fn(&Value, &mut std::net::TcpStream) -> bool, 400, 0, 0, 1), (ends_one, 400, 1, 0, 0), (goes_down, 60_000, 0, 1, 1)];
+        for (odd, most, finished, errors, waits) in ends {
+            let (at, engine) = engine(2, odd);
+            let r = play(&at, &[two(), two()], 1, Instant::now() + Duration::from_millis(most)).unwrap();
+            assert_eq!((r.finished, r.errors.len(), r.waits.0.len()), (finished, errors, waits), "{r:?}");
+            assert!(r.waits.0.iter().all(|w| *w > Duration::from_millis(100)), "{r:?}");
+            engine.join().unwrap();
+        }
+        // It is one more wait only if nobody has waited for longer.
+        let mut w = Waits(vec![Duration::from_secs(5), Duration::from_secs(1)]);
+        w.end([Instant::now()].into_iter());
+        assert_eq!(w.told().unwrap(), "5000.0 ms (half) 5000.0 (95%) 5000.0 (99%) 5000.0 (most)");
+        w.end([Instant::now(), Instant::now() - Duration::from_secs(7)].into_iter());
+        assert!(w.0.len() == 3 && w.0[2] >= Duration::from_secs(7) && Waits::default().told().is_none());
     }
 
     #[test]

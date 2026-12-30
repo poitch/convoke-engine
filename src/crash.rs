@@ -154,9 +154,13 @@ pub fn wants_key<T>(r: Res<T>) -> bool {
 pub trait Plays {
     /// How many answers from this table were taken.
     fn answers(&self, table: usize) -> usize;
+    /// Whether the game there was played to its end.
+    fn is_played(&self, table: usize) -> bool;
     /// Whether the game there has gone on since it had so many: one more that was taken leads to another
     /// question, which is answered as well, or to the end of the game.
-    fn has_gone_on(&self, table: usize, before: usize) -> bool;
+    fn has_gone_on(&self, table: usize, before: usize) -> bool {
+        self.answers(table) > before + 1 || self.is_played(table)
+    }
     fn play_for(&mut self, long: Duration) -> Res<()>;
 
     fn answered(&self, of: &[usize]) -> Vec<usize> {
@@ -238,8 +242,8 @@ impl Plays for Hub {
     fn answers(&self, table: usize) -> usize {
         self.games[table].answers
     }
-    fn has_gone_on(&self, table: usize, before: usize) -> bool {
-        self.answers(table) > before + 1 || self.games[table].is_played()
+    fn is_played(&self, table: usize) -> bool {
+        self.games[table].is_played()
     }
     fn play_for(&mut self, long: Duration) -> Res<()> {
         self.play(long)
@@ -930,4 +934,31 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     let odd: Vec<&String> = hub.refused.iter().filter(|e| ![router::AWAY, server::COMING, server::UNSEEN].contains(&e.as_str()) && !e.ends_with(", which has not come back")).collect();
     check(odd.is_empty(), format!("{} answers came at a bad moment, and no other was refused {odd:?}", hub.refused.len() - odd.len()));
     Ok(faults)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tables with so many answers each, and whether the game there was played to its end.
+    struct Still(Vec<(usize, bool)>);
+    impl Plays for Still {
+        fn answers(&self, table: usize) -> usize {
+            self.0[table].0
+        }
+        fn is_played(&self, table: usize) -> bool {
+            self.0[table].1
+        }
+        fn play_for(&mut self, _: Duration) -> Res<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_game_goes_on_with_a_second_answer_or_to_its_end() {
+        let mut s = Still(vec![(4, false), (5, false), (6, false), (4, true)]);
+        assert_eq!([0, 1, 2, 3].map(|t| s.has_gone_on(t, 4)), [false, false, true, true]);
+        assert_eq!(s.go_on(&[2, 3], &[4, 4], Duration::from_secs(60)).unwrap().0, 2);
+        assert_eq!(s.go_on(&[1, 2, 3], &[4, 4, 4], Duration::ZERO).unwrap().0, 2);
+    }
 }

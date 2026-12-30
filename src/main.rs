@@ -499,9 +499,9 @@ fn print_games(ends: &[String], kinds: &BTreeMap<String, u32>) {
     ends.iter().for_each(|e| println!("over: {e}"));
     println!("{}", kinds.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", "));
 }
-/// Of these times, which are sorted, the one that so many percent are below. In milliseconds.
-fn percentile(micros: &[u64], p: usize) -> f64 {
-    micros.get(micros.len() * p / 100).map_or(0.0, |w| *w as f64 / 1000.0)
+/// The end of a line, if anybody waited.
+fn waited(w: &bots::Waits) -> String {
+    w.told().map(|w| format!("; wait for the next question {w}")).unwrap_or_default()
 }
 /// Ends well if questions were answered and nothing went wrong.
 fn judge(answers: u64, errors: &BTreeMap<String, u32>) -> ! {
@@ -527,8 +527,8 @@ fn play_bots(args: &[String]) {
         r.nowhere.iter().filter(|n| *n.1 > 1 || f.has("--all")).for_each(|(e, n)| println!("{n:5}  led nowhere: {}", e.replace('\n', " / ").chars().take(300).collect::<String>()));
         print_games(&r.ends, &r.kinds);
         println!(
-            "{} of {} games finished, {} turns, the longest {}, {} answers in {:.1?}; {} updates, {} KB, {} of it for {} cards; {} whole, {} compared, {} resumed; {} answers led nowhere, {} loops, {} cards named in the log; next question after {:.1} ms (half), {:.1} ms (95%), {:.1} ms (99%)",
-            r.finished, r.games, r.turns, r.latest, r.answers, start.elapsed(), r.updates, r.bytes >> 10, r.card_bytes >> 10, r.cards, r.wholes, r.compared, r.resumed, r.nowhere.values().sum::<u32>(), r.loops, r.named, percentile(&r.waits, 50), percentile(&r.waits, 95), percentile(&r.waits, 99)
+            "{} of {} games finished, {} turns, the longest {}, {} answers in {:.1?}; {} updates, {} KB, {} of it for {} cards; {} whole, {} compared, {} resumed; {} answers led nowhere, {} loops, {} cards named in the log{}",
+            r.finished, r.games, r.turns, r.latest, r.answers, start.elapsed(), r.updates, r.bytes >> 10, r.card_bytes >> 10, r.cards, r.wholes, r.compared, r.resumed, r.nowhere.values().sum::<u32>(), r.loops, r.named, waited(&r.waits)
         );
         judge(r.answers, &r.errors);
     }
@@ -537,8 +537,8 @@ fn play_bots(args: &[String]) {
     print_errors(&r.errors);
     print_games(&r.ends, &r.kinds);
     println!(
-        "{} of {} games finished, {} turns, the longest {}, {} answers in {took:.1?}; {} lines, {} MB; next question after {:.1} ms (half), {:.1} ms (95%), {:.1} ms (99%)",
-        r.finished, r.games, r.turns, r.latest, r.answers, r.lines, r.bytes >> 20, percentile(&r.waits, 50), percentile(&r.waits, 95), percentile(&r.waits, 99)
+        "{} of {} games finished, {} turns, the longest {}, {} answers in {took:.1?}; {} lines, {} MB{}",
+        r.finished, r.games, r.turns, r.latest, r.answers, r.lines, r.bytes >> 20, waited(&r.waits)
     );
     if let Some(p) = save {
         write(&p, &r.samples.values().flatten().map(String::as_str).collect::<Vec<_>>().join("\n"));
@@ -563,15 +563,8 @@ fn load(args: &[String]) {
         seed,
     };
     let r = load::run(&at, &tables, &plan).unwrap_or_else(|e| stop(&e));
-    let of = |w: &[f64], p: usize| w.get(w.len() * p / 100).copied().unwrap_or(0.0);
-    let there = if r.ready.is_zero() { "never all there".into() } else { format!("there after {:.0} s at turn {:.1}", r.ready.as_secs_f64(), r.turn) };
     print_errors(&r.errors);
-    println!(
-        "{} tables, {} playing, {} over; {}; warming up {:.1} ms (half) {:.1} (95%) {:.1} (99%)\n{} answers {}; wait {:.1} ms (half) {:.1} (95%) {:.1} (99%) {:.1} (most); {} MB sent",
-        r.tables, r.live, r.ended, there, of(&r.warm, 50), of(&r.warm, 95), of(&r.warm, 99),
-        r.answers, r.cost().unwrap_or("until it was cut off".into()), of(&r.waits, 50), of(&r.waits, 95), of(&r.waits, 99), r.waits.last().unwrap_or(&0.0),
-        r.bytes >> 20
-    );
+    println!("{}", r.report());
     judge(r.answers, &r.errors);
 }
 
@@ -1014,12 +1007,10 @@ fn games(args: &[String]) {
     for n in prog.noted().iter().take(20) {
         println!("note: {n}");
     }
-    let sum = |g: fn(&Report) -> f64| all.iter().map(|r| g(&r.1)).sum::<f64>();
-    println!(
-        "\n{} games, {} turns, {} answers, {:.0}M calls, {:.2} ms an answer, {:.1?}",
-        all.len(), sum(|r| r.turns as f64), sum(|r| r.answers as f64), sum(|r| r.ops as f64) / 1e6,
-        sum(|r| r.time.as_secs_f64()) * 1000.0 / sum(|r| r.answers as f64), start.elapsed()
-    );
+    let sum = |g: fn(&Report) -> u64| all.iter().map(|r| g(&r.1)).sum::<u64>();
+    let answers = sum(|r| r.answers as u64);
+    let each = if answers == 0 { String::new() } else { format!(", {:.2} ms an answer", all.iter().map(|r| r.1.time.as_secs_f64()).sum::<f64>() * 1000.0 / answers as f64) };
+    println!("\n{} games, {} turns, {answers} answers, {}M calls{each}, {:.1?}", all.len(), sum(|r| r.turns as u64), sum(|r| r.ops) / 1_000_000, start.elapsed());
     std::process::exit((!all.iter().any(|r| r.1.was_played()) || all.iter().any(|r| r.1.went_wrong())) as i32);
 }
 
