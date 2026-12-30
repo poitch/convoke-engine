@@ -1,0 +1,15 @@
+#!/bin/bash
+# Play the games in tests/games again. They have to come out as they did, and look the same by both
+# protocols. What each is for, and how some went wrong once, is in tests/games/README.md.
+cd "$(dirname "$0")/.."
+exec scripts/build-host 'cargo build --release --message-format short 2>&1 | grep -E "^(error|src.*error)" -A12 | head -60; [ ${PIPESTATUS[0]} = 0 ] || exit 1
+T=$(mktemp -d); bad=0
+# With so little room that moves only fit because they are known to have ended.
+sed "1s/\"room\":[0-9]*/\"room\":100000/" tests/games/many-blocks.jsonl > $T/tight.jsonl
+for f in tests/games/*.jsonl $T/tight.jsonl; do for how in --quiet --doubt; do
+    (nice "$ENGINE" replay $f $how > $T/$(basename $f)$how 2>&1; echo $? > $T/$(basename $f)$how.exit) &
+done; done; wait
+for x in $T/*.exit; do o=${x%.exit}; n=$(sed -nE "s/.*at most ([0-9]+) objects.*/\1/p" $o)
+    case $o in */many-blocks*) [ "${n:-9999999}" -lt 800000 ] || { echo "it holds ${n:-nobody knows how many} objects" >> $o; echo 1 > $x; };; esac
+    if [ "$(cat $x)" = 0 ]; then echo "ok    $(basename $o), at most $n objects"; else bad=1; echo "FAIL  $(basename $o)"; tail -20 $o | cut -c1-300; fi; done
+rm -rf $T; exit $bad'

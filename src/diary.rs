@@ -98,6 +98,17 @@ impl Move {
     pub fn holds(&self) -> bool {
         matches!(self, Move::Watch | Move::Leave | Move::Settings(_)) || matches!(self, Move::Act(what, _) if STANDING.contains(&what.str()))
     }
+    /// As the game takes it, if it answers a question.
+    pub fn answer(&self, l: &Live) -> Option<Answer> {
+        Some(match self {
+            Move::Bool(b) => Answer::Bool(*b),
+            Move::Int(n) => Answer::Int(*n),
+            Move::Text(t) => Answer::Text(t.clone()),
+            Move::Named(id) => l.named(id),
+            Move::Mana(c, _) => Answer::Mana(*c, 0),
+            _ => return None,
+        })
+    }
     pub fn make(self, l: &mut Live, user: &str) {
         match self {
             Move::Bool(b) => l.answer(user, Answer::Bool(b)),
@@ -563,7 +574,6 @@ fn bytes(path: &Path) -> Result<Vec<u8>, Fault> {
     disk::patiently(|| std::fs::read(path)).map_err(|e| Fault::disk(path, e))
 }
 /// A diary that nobody is writing in.
-#[cfg(test)]
 pub fn read(path: &Path) -> Result<Past, Fault> {
     Past::read(&bytes(path)?)
 }

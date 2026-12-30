@@ -120,6 +120,8 @@ pub struct Config {
     /// Tables nobody has touched for this long are dropped, but for those whose game the next server may
     /// still have.
     pub idle: Duration,
+    /// Deals the same games every time. For tests.
+    pub seed: Option<u64>,
     /// What this engine is called among others that work together, or nothing. The ids it gives
     /// out start with it.
     pub name: String,
@@ -137,7 +139,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Config {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        Config { threads: cores.max(2), room: 2_000_000, think: 60_000_000, sleep: Duration::from_secs(10), idle: Duration::from_secs(24 * 3600), name: String::new(), key: None, players: false, diary: None, keep: false }
+        Config { threads: cores.max(2), room: 2_000_000, think: 60_000_000, sleep: Duration::from_secs(10), idle: Duration::from_secs(24 * 3600), seed: None, name: String::new(), key: None, players: false, diary: None, keep: false }
     }
 }
 
@@ -1660,7 +1662,7 @@ impl Server {
         let start = Start {
             rules: t.rules.clone(),
             seats: seats.into_iter().map(|(name, deck, skill)| Seat { name, deck, skill }).collect(),
-            seed: random(),
+            seed: self.config.seed.unwrap_or_else(random),
             secret: random() | 1,
             room: self.config.room,
             think: self.config.think,
@@ -2492,9 +2494,9 @@ mod tests {
 
             // By the old protocol.
             for key in [None, Some("no")] {
-                assert!(Wire::with(&at, key).is_err());
+                assert!(Wire::with(&at, key, false).is_err());
             }
-            let mut ann = Wire::with(&at, Some("the key")).unwrap();
+            let mut ann = Wire::with(&at, Some("the key"), false).unwrap();
             let status = ann.ask(json!({"op": "status"})).unwrap();
             assert_eq!((&status["router"], &status["up"], &status["games"]), (&json!(true), &json!(2), &json!(0)));
             ann.ask(json!({"op": "login", "user": "ann"})).unwrap();

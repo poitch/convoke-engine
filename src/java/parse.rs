@@ -9,13 +9,13 @@ pub fn parse(src: &str) -> R<File> {
     let toks = lex(src)?;
     let mut lines = vec![0u32];
     lines.extend(src.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i as u32 + 1));
-    let mut p = P { t: toks, i: 0, text: Arc::new(Text { src: src.into(), lines }) };
+    let mut p = P { t: toks, i: 0, text: Arc::new(Text { src: src.into(), lines }), marks: vec![] };
     let f = p.file();
     p.placed(f)
 }
 /// The statements of a method, from its `{` to its `}`.
 pub fn body(text: &Arc<Text>, (from, to): (u32, u32)) -> R<Vec<Stmt>> {
-    let mut p = P { t: lex_from(&text.src[..to as usize], from as usize)?, i: 0, text: text.clone() };
+    let mut p = P { t: lex_from(&text.src[..to as usize], from as usize)?, i: 0, text: text.clone(), marks: vec![] };
     let b = p.block();
     p.placed(b)
 }
@@ -24,6 +24,8 @@ struct P {
     t: Vec<Tok>,
     i: usize,
     text: Arc<Text>,
+    /// Annotations on what is being read.
+    marks: Vec<(Sym, Option<Sym>)>,
 }
 
 fn prim(n: Sym) -> bool {
@@ -142,10 +144,19 @@ impl P {
 
     fn annotation(&mut self) -> R<()> {
         self.need("@")?;
-        self.dotted()?;
+        let name = *self.dotted()?.last().unwrap();
+        let from = self.i;
         if self.is("(") {
             self.skip_parens();
         }
+        // `@Test(expected = X.class)` is the only argument anything needs.
+        let has = |n: &str| self.t[from..self.i].iter().any(|t| matches!(&t.t, T::Id(x) if x.str() == n));
+        let arg = if has("expected") {
+            self.t[from..self.i].iter().rev().filter_map(|t| if let T::Id(x) = &t.t { Some(*x) } else { None }).nth(1)
+        } else {
+            None
+        };
+        self.marks.push((name, arg));
         Ok(())
     }
     fn skip_parens(&mut self) {
@@ -164,7 +175,9 @@ impl P {
         }
     }
 
+    /// Leaves the annotations among them in `marks`.
     fn mods(&mut self) -> R<Mods> {
+        self.marks.clear();
         let mut out = 0;
         loop {
             if self.is("@") && !matches!(self.at(1), T::Id(n) if *n == s::interface) {
@@ -271,6 +284,7 @@ impl P {
         if kind != Kind::Class {
             mods |= m::STATIC;
         }
+        let marks = std::mem::take(&mut self.marks).into_iter().map(|m| m.0).collect();
         let name = self.ident()?;
         let tparams = self.tparams()?;
         let (mut ext, mut imps) = (None, vec![]);
@@ -285,7 +299,7 @@ impl P {
             imps = self.types()?;
         }
         let mut c = ClassDecl {
-            name, kind, mods, tparams, ext, imps, consts: vec![], fields: vec![], inits: vec![], methods: vec![], inners: vec![],
+            name, kind, mods, tparams, ext, imps, consts: vec![], fields: vec![], inits: vec![], methods: vec![], inners: vec![], marks,
         };
         self.class_body(&mut c)?;
         Ok(c)
@@ -300,7 +314,7 @@ impl P {
     fn anon(&mut self, ty: Ty) -> R<Arc<ClassDecl>> {
         let mut c = ClassDecl {
             name: s::empty, kind: Kind::Class, mods: 0, tparams: vec![], ext: Some(ty), imps: vec![], consts: vec![], fields: vec![],
-            inits: vec![], methods: vec![], inners: vec![],
+            inits: vec![], methods: vec![], inners: vec![], marks: vec![],
         };
         self.class_body(&mut c)?;
         Ok(Arc::new(c))
@@ -335,7 +349,9 @@ impl P {
     }
 
     fn member(&mut self, c: &mut ClassDecl) -> R<()> {
+        let from = self.t[self.i.min(self.t.len() - 1)].pos;
         let mut mods = self.mods()?;
+        let marks = std::mem::take(&mut self.marks);
         if self.is("{") {
             let body = self.block()?;
             c.inits.push(Init::Block { is_static: mods & m::STATIC != 0, body });
@@ -345,6 +361,7 @@ impl P {
             if c.kind == Kind::Interface {
                 mods |= m::STATIC;
             }
+            self.marks = marks;
             c.inners.push(Arc::new(self.class(mods)?));
             return Ok(());
         }
@@ -389,7 +406,7 @@ impl P {
             if body.is_none() {
                 mods |= m::ABSTRACT;
             }
-            c.methods.push(Method { name, mods, tparams, params, varargs, ret, body });
+            c.methods.push(Method { name, mods, tparams, params, varargs, ret, body, at: (from, self.t[self.i - 1].pos + 1), marks });
             return Ok(());
         }
         if c.kind == Kind::Interface {
@@ -1024,5 +1041,15 @@ mod tests {
         // A mistake in one is that method's, and is found when it is read.
         assert!(of(2).stmts().unwrap_err().starts_with("line 8:"));
         assert_eq!(f.classes[0].fields.len(), 1);
+    }
+
+    #[test]
+    fn annotations_belong_to_what_they_stand_on() {
+        let f = parse("package a;\n@Ignore public class A {\n  @Test(expected = X.class) @Deprecated public void f(@Null int n) { }\n  void g() { }\n  @Before static class In { }\n  class Bare { }\n}\nclass B { }\n").unwrap();
+        let on = |c: &ClassDecl| c.marks.iter().map(|m| m.str()).collect::<Vec<_>>().join(" ");
+        let a = &f.classes[0];
+        assert_eq!([on(a), on(&a.inners[0]), on(&a.inners[1]), on(&f.classes[1])], ["Ignore", "Before", "", ""]);
+        assert_eq!(a.methods[0].marks, [(intern("Test"), Some(intern("X"))), (intern("Deprecated"), None)]);
+        assert!(a.methods[1].marks.is_empty());
     }
 }

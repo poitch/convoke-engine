@@ -19,7 +19,7 @@ FROM debian:bookworm-slim AS xmage
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY xmage.version /tmp/
 COPY scripts/sources /tmp/
-RUN /tmp/sources /opt/xmage "$(cat /tmp/xmage.version)" && rm -rf /opt/xmage/.git
+RUN /tmp/sources /opt/xmage "$(cat /tmp/xmage.version)" && rm -rf /opt/xmage/.git /opt/xmage/Mage.Tests
 
 FROM debian:bookworm-slim
 COPY --from=build /src/target/release/convoke-engine /usr/local/bin/

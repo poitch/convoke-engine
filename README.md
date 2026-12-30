@@ -6,9 +6,8 @@ others watch. The name is a working title.
 
 **Status: early, and it plays whole games.** On XMage as it was on 26 December 2026
 (`xmage.version`) it builds all 32,891 cards and passes 99% of XMage's own tests. It adds 178
-cards that XMage lacks, among them those for stickers and Attractions (see "Cards of its own"). The
-commands that check this come in a later change. Not there yet: matches of more than one game,
-and computer players that are cheap to run.
+cards that XMage lacks, among them those for stickers and Attractions (see "Cards of its own"). Not
+there yet: matches of more than one game, and computer players that are cheap to run.
 
 ## Why
 
@@ -184,14 +183,41 @@ goes to the engine that is least busy, and stays there.
 | `route <host:port>...` | stand in front of several engines as if they were one; `ENGINES` can name them too, `--port n`, `--wait secs` |
 | `status` | how an engine or a router is doing, `--at host:port` |
 | `drain` | have an engine take no new tables, `--at host:port`; `--undo` |
+| `replay <diary>` | a game from its diary again, for finding out what went wrong in it; `--quiet` as a server does it, `--doubt` comparing what the two protocols show |
+| `listen <host:port> <game> [key]` | follow a game and print what is said in it; `--raw` has every message, as text |
+| `play <deck>...` | one game with nobody thinking, printing its log |
+| `games <deck>...` | many of those at once, for crashes |
+| `bots <deck>...` | games over the wire, on this server or `--at host:port` |
+| `tour <deck>...` | watching, reconnecting, undo, skipping, chat and conceding, over the wire |
+| `crash <deck>...` | kill a server with games on, over and over, and check that every one comes back as it was; `--routed` with three engines behind a router. Whoever kills `crash` itself, or `tour --new`, has to stop the servers it had started |
+| `load <deck>... --at host:port` | many tables at a person's pace, for the waits, CPU and memory of a server (`--pids`) |
+| `bench <deck>...` | time per answer, with everything four players are sent |
+| `test [name part]...` | XMage's own tests, and ours, for 55 seconds or `--secs n`; `--known failing.txt` for those that may fail |
+| `cards [name part]...` | build every card |
+| `check [package]...` | a list of the Java this engine does not understand |
+| `natives [--against natives.txt]` | the Java it stands in for, and what changed there |
 
 `status` and `drain` ask the engine at `BRIDGE_HOST` and `BRIDGE_PORT` unless there is an `--at`. What
 `serve` or `route` cannot make sense of, on the command line or in the environment, keeps it from
-starting.
+starting. `convoke-engine` alone lists every flag.
 
-For finding mistakes in the engine, `CHECK=1` runs the Java behind each shortcut of `src/vm/fast.rs` as
-well, and stops where the two differ. `STRESS=20000` packs a game away and takes it out again each time
-it waits for somebody, and while it is set up after every 20,000 new objects. That must change nothing.
+Whatever looks for mistakes, all but `check`, ends with an exit code of 1 if it found one or had nothing to
+look at. `test` does so too if it did not get to all of the tests.
+
+`bots`, `crash` and `tour` speak the bridge's protocol, and with `--new` the engine's own.
+
+`--random` in place of decks makes some up. A deck is a text file with lines like
+`1 Sol Ring`, its commanders under `Commander` and its sticker sheets under `Stickers`.
+Attractions can stand anywhere among the cards.
+
+`CHECK=1` with any of these runs the Java behind each shortcut of `src/vm/fast.rs` as well, and
+stops where the two differ. `STRESS=20000` packs a game away and takes it out again each
+time it waits for somebody, and while it is set up after every 20,000 new objects. That
+must change nothing. `WEIGH=1` with `play` says what its memory goes on.
+
+`scripts/replays` plays the games in `tests/games` again. `scripts/record` makes them anew, all but one,
+which a newer XMage needs: a diary only fits the cards it was played with. See
+[tests/games/README.md](tests/games/README.md).
 
 `src/proto.rs` is made from `proto/convoke.proto` by `scripts/proto`, which needs `protoc`.
 Building the engine does not.
@@ -201,6 +227,16 @@ Building the engine does not.
 XMage lacks some cards, among them those with stickers and Attractions. `cards/` has 178 of them,
 written the way XMage writes its own, and they are built into the engine.
 [cards/README.md](cards/README.md) says how, and what they do not do yet.
+
+## Following XMage
+
+`scripts/follow` fetches XMage's newest release beside the one in use, lists the
+cards that are new or changed, runs `cards`, `natives`, `check` and `test` on it, and writes a
+report. It changes nothing: a person reads the report and then moves
+`xmage.version`, `natives.txt` and `failing.txt`, and records `tests/games` again.
+
+`tools/missing_cards.py` lists the cards that XMage lacks, most played first. It compares a checkout with
+Scryfall's "oracle cards" file, and its first lines say how.
 
 ## Licence
 

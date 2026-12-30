@@ -99,9 +99,19 @@ pub fn engines(said: &[String]) -> Res<Vec<String>> {
     Ok(all)
 }
 
-/// What an engine is told that is to find mistakes in itself: CHECK=1, and STRESS=n.
-pub fn trials() -> Res<(bool, usize)> {
-    Ok((is_on("CHECK", setting("CHECK")?.as_deref())?, Flags(&[]).number("", "STRESS")?.unwrap_or(0)))
+/// What an engine is told that is to find mistakes in itself.
+#[derive(Default)]
+pub struct Trials {
+    /// CHECK=1: runs the Java behind each shortcut as well.
+    pub check: bool,
+    /// STRESS=n: packs a game away whenever it waits.
+    pub stress: usize,
+    /// TRIP=1: two answers bring it down. See `live::trips`.
+    pub trip: bool,
+}
+pub fn trials() -> Res<Trials> {
+    let on = |name| is_on(name, setting(name)?.as_deref());
+    Ok(Trials { check: on("CHECK")?, stress: Flags(&[]).number("", "STRESS")?.unwrap_or(0), trip: on("TRIP")? })
 }
 
 /// Where this machine finds what listens on that address and port.

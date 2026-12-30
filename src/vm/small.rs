@@ -119,6 +119,9 @@ impl<T> Thin<T> {
         *self = v.into();
         r
     }
+    pub fn bytes(&self) -> usize {
+        if self.0.is_null() { 0 } else { Self::layout(self.capacity()).size().next_multiple_of(16) }
+    }
 }
 impl<T> Drop for Thin<T> {
     fn drop(&mut self) {
@@ -379,6 +382,9 @@ impl Fields {
             }
         }
     }
+    pub fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
 }
 impl From<Vec<V>> for Fields {
     fn from(v: Vec<V>) -> Fields {
@@ -551,6 +557,12 @@ impl Omap {
     pub fn place(&mut self, to: &impl Fn(H) -> H) {
         let all = std::mem::take(self).into_entries();
         *self = all.into_iter().map(|(k, (a, b))| (k.moved(to), (a.moved(to), b.moved(to)))).collect();
+    }
+    pub fn bytes(&self) -> usize {
+        match self.rep() {
+            Rep::Few(l) => l.bytes(),
+            Rep::Many(m) => size_of::<Many>() + m.capacity() * (size_of::<Entry>() + 8) + (m.capacity() * 8 / 7 + 1).next_power_of_two() * 9,
+        }
     }
 }
 impl Default for Omap {

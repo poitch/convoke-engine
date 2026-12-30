@@ -17,6 +17,7 @@ use crate::vm::value::V;
 use buffa::Message;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// How much of the log somebody who comes later is sent.
@@ -164,6 +165,20 @@ pub struct Desk {
     checking: bool,
 }
 
+/// Time spent on reading questions, on reading the game, and on what to send, and how often. For the
+/// benchmark, in nanoseconds.
+static SPENT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The same in milliseconds.
+pub fn spent() -> [u64; 4] {
+    let n = |i: usize| SPENT[i].load(Ordering::Relaxed);
+    [n(0) / 1_000_000, n(1) / 1_000_000, n(2) / 1_000_000, n(3)]
+}
+fn spend(on: usize, since: &mut std::time::Instant) {
+    let now = std::time::Instant::now();
+    SPENT[on].fetch_add((now - *since).as_nanos() as u64, Ordering::Relaxed);
+    *since = now;
+}
+
 /// A panic while something was held does not spoil it for good. What one game did would otherwise
 /// be the end of all the others.
 pub fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -221,7 +236,7 @@ fn words(t: &str, id: impl Fn(&str) -> Option<u32>, player: impl Fn(&str) -> u32
 
 impl Desk {
     pub fn new(open: bool) -> Desk {
-        Desk { open, checking: flags::trials().unwrap_or_default().0, ..Default::default() }
+        Desk { open, checking: flags::trials().unwrap_or_default().check, ..Default::default() }
     }
     /// Begins the game, or begins it again. Whoever follows it goes on following.
     pub fn begin(&mut self, seats: &[u32], names: &[String], secret: u64) {
@@ -436,7 +451,6 @@ impl Desk {
         }
     }
     /// What somebody has who looks from here, with all the cards, and what things are called there.
-    #[cfg(test)]
     pub fn seen(&self, eye: usize) -> (State, FxHashMap<u32, u32>) {
         let e = &self.eyes[eye];
         (State { cards: e.all_cards(&self.known), ..e.now.clone() }, e.numbers.clone())
@@ -484,6 +498,7 @@ impl Desk {
             self.forget(need);
             return Ok(None);
         }
+        let mut at = std::time::Instant::now();
         let asked = to.map_or(0, |i| 1 << i);
         let (moment, mut open, shown) = {
             let mut r = Reader::new(vm, game, &mut self.known, &self.seats, self.open, need)?;
@@ -496,6 +511,7 @@ impl Desk {
                 o.ask.player = if whose == at { 0 } else { whose };
                 (open, extra) = (Some(o), x);
             }
+            spend(0, &mut at);
             let moment = r.read(&extra, asked, q.map_or(0, |q| q.1))?;
             if let Some(o) = &mut open {
                 ask::name_unseen(&mut r, o, |id| moment.sees(asked, id))?;
@@ -507,7 +523,10 @@ impl Desk {
                 return Ok(Some(said));
             }
         }
+        spend(1, &mut at);
         self.show_these(need, moment, open.as_ref().zip(q.map(|q| q.2)), to);
+        spend(2, &mut at);
+        SPENT[3].fetch_add(1, Ordering::Relaxed);
         Ok(None)
     }
     /// Sends these eyes what is new to them now that the game has been read. Not before that is there

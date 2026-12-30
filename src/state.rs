@@ -1,6 +1,6 @@
 //! What changes from one `State` to the next, and how a client puts it back together. See
-//! proto/convoke.proto for the rules; this is them in code, for the server and its checks.
-use crate::proto::{Ask, Object, Player, State};
+//! proto/convoke.proto for the rules; this is them in code, for the server, the bot and the checks.
+use crate::proto::{Ask, Card, Object, Player, State};
 use buffa::MessageField;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -190,6 +190,11 @@ pub fn renumber_ask(a: &mut Ask, f: &mut impl FnMut(u32) -> u32) {
         c.to.iter_mut().for_each(&mut one);
         c.pile.iter_mut().for_each(&mut one);
     }
+}
+
+/// The card a number stands for, in a state that has it.
+pub fn card(s: &State, id: u32) -> Option<&Card> {
+    s.cards.iter().find(|c| c.id == id)
 }
 
 #[cfg(test)]

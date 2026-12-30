@@ -138,7 +138,7 @@ impl Router {
     /// Asks an engine how it is doing, every second for as long as it answers.
     fn follow(&self, i: usize) -> End {
         let e = &self.engines[i];
-        let mut wire = match Wire::with(&e.at, self.key.as_deref()) {
+        let mut wire = match Wire::with(&e.at, self.key.as_deref(), false) {
             Ok(w) => w,
             Err(why) => return End::Down(why),
         };
