@@ -29,8 +29,8 @@ cargo run --release -- serve            # 127.0.0.1:17200
 An engine reads a card when a game first needs it. So leave those sources as they are while it runs,
 and give a newer version a directory of its own.
 
-There is no password, unless you set `ENGINE_KEY`. Convoke sends it if it has the same one set.
-Set `BRIDGE_HOST` to listen elsewhere only where nothing but your own
+There is no password, unless you set `ENGINE_KEY`. Convoke and a router (see below) send it if
+they have the same one set. Set `BRIDGE_HOST` to listen elsewhere only where nothing but your own
 server can reach it.
 
 It speaks two protocols on that port, and tells them apart by how a client begins:
@@ -63,6 +63,19 @@ docker run -d --name engine --restart unless-stopped -p 127.0.0.1:17200:17200 \
 The image is about 380 MB: the engine, and the part of XMage's source that it reads. The
 games that are on are in the volume, so a new container with the same volume goes on with
 them. `docker stop` kills it at once, which loses nothing.
+
+Several engines behind a router (see below) can share a network:
+
+```sh
+export ENGINE_KEY=...
+docker network create games
+docker run -d --name east --restart unless-stopped --network games -e ENGINE_KEY \
+    -e ENGINE_NAME=east -v east:/var/lib/convoke-engine convoke-engine
+docker run -d --name west --restart unless-stopped --network games -e ENGINE_KEY \
+    -e ENGINE_NAME=west -v west:/var/lib/convoke-engine convoke-engine
+docker run -d --name router --restart unless-stopped --network games -e ENGINE_KEY \
+    -e ENGINES=east:17200,west:17200 -p 127.0.0.1:17200:17200 convoke-engine convoke-engine route
+```
 
 ## When it goes down
 
@@ -110,9 +123,6 @@ games on, asleep and coming back, how busy the threads were over the last ten se
 time, the memory in use, and how many games the next one may have that are not on here (`forNext`).
 `status` fails when the server does not answer, so it serves as a health check.
 
-One engine should carry a thousand games or so on a machine like a Mac mini (reckoned from
-500 measured).
-
 ## Upgrading
 
 `convoke-engine drain` has an engine take no new tables. When `status` says it has no games, stop
@@ -127,17 +137,49 @@ above.
 
 ## Several engines
 
-An engine started with `--name east` has that in front of the ids of its tables and games
-(`east.5f3c0a9e-…`). So several can share a directory for diaries, and whoever uses them knows whose
-a game is. Names are up to 32 letters, digits, dashes and underscores. A router that puts several
-behind one address comes in a later change.
+One engine should carry a thousand games or so on a machine like a Mac mini (reckoned from
+500 measured), so most people need no more. For those who do:
+
+```sh
+export ENGINE_KEY=...        # on every machine, the same
+# on one machine, and on another with --name west
+BRIDGE_HOST=0.0.0.0 convoke-engine serve --name east --diary /srv/games
+# in front of them, beside your own server
+convoke-engine route east.lan:17200 west.lan:17200
+```
+
+The router speaks what an engine speaks, so a client only needs its address. A new table
+goes to the engine that is least busy, and stays there.
+
+- **Names** are up to 32 letters, digits, dashes and underscores. An engine's name is in
+  front of the ids of its tables and games (`east.5f3c0a9e-…`), which is how the router
+  knows where a request belongs. Engines may share a directory for diaries.
+- **An engine goes down:** the others play on, and its own games go on when it is started
+  again. By the engine's own protocol, whoever follows a game there loses the connection to the
+  router, dials again and follows their games again, as after any lost connection. Everybody
+  else stays connected, and what they ask of that engine is refused until it is back. By the
+  bridge's protocol nobody has to do anything. If the engine stays away for ten minutes
+  (`--wait secs`), or has lost a game when it comes back, players hear that the game is lost.
+- **The router goes down:** start it again. That is also how to add an engine. All it forgets
+  is which engine it lately asked to begin a game, in case somebody asks for the same game again.
+- **Upgrading:** one engine after the other, as above. `drain` is asked of the engine itself
+  (`--at east.lan:17200`), and the router sends new tables to the others meanwhile. The router's own
+  `status` shows every engine, and why one of them is not in use.
+- **Moving an engine:** start one with the same name and files at another address that
+  the router knows.
+- **The key** keeps strangers out, but it and the games travel unencrypted. Engines
+  belong on a private network or a VPN. The router asks its own clients for the same key, by
+  either protocol. One that says none is let in as a player, by the new protocol, if the engines
+  have `ENGINE_PLAYERS=1`. Like an engine, it only listens on its own machine unless `BRIDGE_HOST`
+  says otherwise.
 
 ## Commands
 
 | | |
 |---|---|
 | `serve` | host games; `--port n` or `BRIDGE_PORT`, `--threads n`, `--name name` or `ENGINE_NAME`, `--diary dir` or `ENGINE_DIARY`, `--keep`, and `--sleep secs` for how long a game waits before it is packed away |
-| `status` | how an engine is doing, `--at host:port` |
+| `route <host:port>...` | stand in front of several engines as if they were one; `ENGINES` can name them too, `--port n`, `--wait secs` |
+| `status` | how an engine or a router is doing, `--at host:port` |
 | `drain` | have an engine take no new tables, `--at host:port`; `--undo` |
 
 `status` and `drain` ask the engine at `BRIDGE_HOST` and `BRIDGE_PORT` unless there is an `--at`. What

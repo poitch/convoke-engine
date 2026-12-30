@@ -16,7 +16,9 @@ pub mod post;
 #[rustfmt::skip]
 #[allow(clippy::all)]
 pub mod proto;
+pub mod relay;
 pub mod round;
+pub mod router;
 pub mod see;
 pub mod server;
 pub mod squash;

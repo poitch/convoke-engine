@@ -1,6 +1,7 @@
 use convoke_engine::flags::{self, setting, Flags};
 use convoke_engine::game;
 use convoke_engine::ids;
+use convoke_engine::router;
 use convoke_engine::server;
 use convoke_engine::vm::program::Program;
 use convoke_engine::wire;
@@ -19,10 +20,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("serve") => done(serve(&args[1..])),
+        Some("route") => done(route(&args[1..])),
         Some("status") => done(ask(&args[1..], &[], |_| serde_json::json!({"op": "status"}))),
         Some("drain") => done(ask(&args[1..], &["--undo"], |f| serde_json::json!({"op": "drain", "on": !f.has("--undo")}))),
         _ => {
-            eprintln!("usage: convoke-engine serve [--port n] [--threads n] [--sleep secs] [--name name] [--diary dir [--keep]] | status [--at host:port] | drain [--at host:port] [--undo]");
+            eprintln!("usage: convoke-engine serve [--port n] [--threads n] [--sleep secs] [--name name] [--diary dir [--keep]] | route <host:port>... [--port n] [--wait secs] | status [--at host:port] | drain [--at host:port] [--undo]");
             std::process::exit(2);
         }
     }
@@ -62,7 +64,7 @@ fn serve(args: &[String]) -> Result<(), String> {
     if cards == 0 || prog.data.tokens().all.is_empty() {
         return Err(format!("no {} found; set XMAGE_SRC to a checkout of XMage's sources", if cards == 0 { "cards" } else { "tokens" }));
     }
-    let (on, at) = listen(place, config.key.is_some())?;
+    let (on, at) = listen("engine", place, config.key.is_some())?;
     let (name, threads) = (config.name.clone(), config.threads);
     let s = server::Server::new(prog, config)?;
     println!("[engine] {cards} cards read in {:.1?}; {} is listening on {at} with {threads} threads", start.elapsed(), ids::called(&name));
@@ -81,13 +83,30 @@ fn place(f: &Flags) -> Result<(String, u16), String> {
     Ok((setting("BRIDGE_HOST")?.unwrap_or("127.0.0.1".into()), f.number("--port", "BRIDGE_PORT")?.unwrap_or(17200)))
 }
 /// `keyed` if whoever connects needs the key.
-fn listen((host, port): (String, u16), keyed: bool) -> Result<(std::net::TcpListener, std::net::SocketAddr), String> {
+fn listen(who: &str, (host, port): (String, u16), keyed: bool) -> Result<(std::net::TcpListener, std::net::SocketAddr), String> {
     let on = std::net::TcpListener::bind((host.as_str(), port)).map_err(|e| format!("cannot listen on {host}:{port}: {e}"))?;
     let at = on.local_addr().map_err(|e| format!("{host}:{port}: {e}"))?;
     if !keyed && !at.ip().is_loopback() {
-        eprintln!("[engine] other machines can reach {at} and there is no ENGINE_KEY, so whoever does may start, see and stop every game");
+        eprintln!("[{who}] other machines can reach {at} and there is no ENGINE_KEY, so whoever does may start, see and stop every game");
     }
     Ok((on, at))
+}
+/// Stands in front of the engines at these addresses as if it were one.
+fn route(args: &[String]) -> Result<(), String> {
+    let mut to: Vec<String> = args.iter().take_while(|a| !a.starts_with("--")).cloned().collect();
+    let f = Flags::new(&args[to.len()..], &["--port", "--wait"], &[])?;
+    if to.is_empty() {
+        to = setting("ENGINES")?.unwrap_or_default().split([',', ' ']).filter(|a| !a.is_empty()).map(String::from).collect();
+    }
+    if to.is_empty() {
+        return Err("name the engines: convoke-engine route <host:port>...".into());
+    }
+    let wait = f.number("--wait", "")?.unwrap_or(600);
+    let key = setting("ENGINE_KEY")?;
+    let (on, at) = listen("router", place(&f)?, key.is_some())?;
+    println!("[router] listening on {at}, in front of {}", to.join(", "));
+    router::Router::new(to, key, Duration::from_secs(wait)).listen(on);
+    Ok(())
 }
 fn done(r: Result<(), String>) {
     r.unwrap_or_else(|e| stop(&e))
