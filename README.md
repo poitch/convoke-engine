@@ -212,7 +212,7 @@ XMage only writes to its own log counts for `play`, `games` and our own tests.
 cannot say which sticker sheets are with a deck, so without `--new` they refuse one that has any, as `load`
 does. `bots`, `load` and, without `--new`, `tour` can be sent to a server with `--at`. They play only at
 tables of their own there, and take those away in the end. If somebody interrupts them, the tables stay
-until they have been idle for a day.
+until they have been idle for a day, or for an hour if their game is over.
 
 `--random` in place of decks makes some up. A deck is a text file with lines like `1 Sol Ring`: its
 commanders under `Commander`, its sticker sheets under `Stickers`, with or without a number, and

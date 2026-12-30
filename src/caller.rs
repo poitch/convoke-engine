@@ -347,11 +347,16 @@ pub struct Crowd {
     starting: BTreeMap<usize, proto::Start>,
     /// Now and then looks a second time, or lets go and comes back.
     pub restless: bool,
+    /// Whether they may be hung up on while they play, as a router does when an engine goes down.
+    pub may_be_cut: bool,
     trace: bool,
 }
 impl Plays for Crowd {
     fn answers(&self, table: usize) -> usize {
         self.tables[table].answers
+    }
+    fn has_ended(&self, table: usize) -> bool {
+        self.tables[table].over.is_some()
     }
     fn is_played(&self, table: usize) -> bool {
         self.tables[table].is_played()
@@ -367,7 +372,7 @@ impl Crowd {
         rng.seed(seed);
         let mut c = Crowd {
             at: at.into(), key: key.into(), wire: Caller::with(at, key)?, tables: vec![], views: Default::default(), rng, report: Report { games: tables.len(), ..Default::default() },
-            bots: Default::default(), open: Default::default(), said: Default::default(), last: Default::default(), asked: Default::default(), away: vec![], starting: Default::default(), restless: false, trace: talk()?.trace,
+            bots: Default::default(), open: Default::default(), said: Default::default(), last: Default::default(), asked: Default::default(), away: vec![], starting: Default::default(), restless: false, may_be_cut: false, trace: talk()?.trace,
         };
         if let Err(why) = c.start(tables).and_then(|_| c.follow()) {
             return Err(c.leave().map_or_else(|left| format!("{why}; {left}"), |_| why.clone()));
@@ -537,37 +542,40 @@ impl Crowd {
         }
         Ok(())
     }
-    /// The same, starting over whenever the connection is gone.
+    /// The same, starting over whenever the connection is gone, which is an error unless that may be.
     pub fn play_on(&mut self, long: Duration) -> Res<()> {
         let until = Instant::now() + long;
         while Instant::now() < until && !self.is_over() {
-            if self.play(until - Instant::now(), true).is_err() {
+            if let Err(e) = self.play(until - Instant::now(), true) {
+                if !(self.may_be_cut && self.wire.gone) {
+                    self.wrong(e);
+                }
                 self.again()?;
             }
         }
         Ok(())
     }
-    /// Listens until nothing more comes, with every question left open.
+    /// Listens until nothing more comes, with every question left open. A reply is waited for, and a move that
+    /// takes long, and it is an error if one does not come.
     pub fn settle(&mut self) -> Res<()> {
-        let until = Instant::now() + returns();
+        let (start, most) = (Instant::now(), returns());
         loop {
-            // Those that are open are kept to be answered later.
-            let open = std::mem::take(&mut self.open);
             match self.wire.packet(Instant::now() + Duration::from_millis(1200))? {
                 Some(packet::What::Reply(r)) => self.reply(*r)?,
                 Some(packet::What::Update(u)) => self.update(*u)?,
-                // A move that takes long is waited for.
-                None if Instant::now() < until && (!self.asked.is_empty() || self.tables.iter().any(|t| t.answered.is_some() && t.over.is_none())) => {}
-                None if self.away.is_empty() => {
-                    self.open.extend(open);
-                    return Ok(());
-                }
                 None => {
+                    let replies = self.asked.len() + self.said.len() + self.away.len();
+                    let moves = self.tables.iter().filter(|t| t.answered.is_some() && t.over.is_none()).count();
+                    if replies + moves == 0 {
+                        return Ok(());
+                    }
+                    if start.elapsed() > most {
+                        return Err(format!("after {most:.1?} there is no reply to {replies} requests, and nobody is asked next in {moves} games"));
+                    }
                     let late = std::mem::take(&mut self.away);
                     late.into_iter().try_for_each(|a| self.follow_one(a.1))?;
                 }
             }
-            self.open.extend(open);
         }
     }
     fn answer(&mut self, n: u32) -> Res<()> {
@@ -608,7 +616,10 @@ impl Crowd {
     /// Answers the question this seat has, and is gone at once.
     pub fn answer_and_go(&mut self, n: u32) -> Res<()> {
         self.answer(n)?;
-        self.wire.tell(proto::Unfollow { game: n, ..Default::default() }).map(|_| ())
+        self.wire.tell(proto::Unfollow { game: n, ..Default::default() })?;
+        // They do not hear it if they are asked next.
+        self.tables[Crowd::place(n).0].answered = None;
+        Ok(())
     }
     fn say(&mut self, n: u32, a: Ask, picks: Vec<Pick>, until: u32, always: u32, times: u32) -> Res<()> {
         self.tables[Crowd::place(n).0].answered = Some(Instant::now());
@@ -655,6 +666,8 @@ impl Crowd {
                 }
                 self.bots.entry(n).or_default().words = r.error.words.clone();
                 self.open.insert(n);
+                // The same question stands.
+                self.tables[Crowd::place(n).0].answered = None;
             }
             // It was answered before the connection was gone.
             Some(_) if code == Code::CODE_TOO_LATE && self.report.redialled + self.report.resumed as u32 > 0 => {}
@@ -881,11 +894,15 @@ mod tests {
     enum Odd {
         HangUp,
         SayNothing,
+        /// Something that is no packet, and to nothing that was asked.
+        Noise,
+        /// The usual, but it takes this long.
+        Late(Duration),
         Refuse(Code),
         /// Of a game that somebody follows or answers in, that it is over.
         End(&'static str),
         /// One question in that game.
-        Ask,
+        Ask(Kind),
     }
     /// An engine that calls each game by its name, and gives its address. It takes so many connections, one after
     /// another, and in the end says which games it was told to stop by each.
@@ -901,6 +918,8 @@ mod tests {
                 let mut from = BufReader::new(out.try_clone().unwrap());
                 from.read_exact(&mut [0; door::MAGIC.len()]).unwrap();
                 let mut stopped = vec![];
+                // Whoever is there may have hung up first. What they sent before that is still read.
+                let mut put = |b: &[u8]| drop(out.write_all(&framed(b)));
                 while let Ok(Some(b)) = door::read(&mut from, 1 << 20) {
                     let r = proto::Request::decode_from_slice(&b).unwrap();
                     let (what, mut to) = (r.what.unwrap(), proto::Reply { id: r.id, ..Default::default() });
@@ -914,27 +933,31 @@ mod tests {
                     let mut more = None;
                     match (odd(&what), what) {
                         (Some(Odd::HangUp), _) => {
-                            // Whoever is there may have hung up first.
-                            let _ = out.shutdown(Shutdown::Both);
+                            let _ = from.get_ref().shutdown(Shutdown::Both);
                             break;
                         }
                         (Some(Odd::SayNothing), _) => continue,
+                        (Some(Odd::Noise), _) => {
+                            put(&[0xFF; 3]);
+                            continue;
+                        }
+                        (Some(Odd::Late(long)), _) => std::thread::sleep(long),
                         (Some(Odd::Refuse(code)), _) => to.error = proto::Error { code: code.into(), text: format!("{code:?}"), ..Default::default() }.into(),
                         (_, What::Hello(_)) => to.what = Some(proto::Welcome::default().into()),
                         (_, What::Start(x)) => to.what = Some(proto::Started { game: x.name.clone(), keys: vec!["one".into(), "two".into()], ..Default::default() }.into()),
                         (_, What::Stop(x)) => stopped.push(x.game.clone()),
                         (Some(Odd::End(how)), What::Follow(x)) => more = end(x.r#as, 1, how),
                         (Some(Odd::End(how)), What::Answer(x)) => more = end(x.game, 2, how),
-                        (Some(Odd::Ask), What::Follow(x)) => {
-                            let ask = Ask { q: 1, may_pass: true, ..Default::default() };
-                            more = Some(Update { game: x.r#as, n: 1, stream: 1, ask: ask.into(), ..Default::default() });
+                        (Some(Odd::Ask(kind)), What::Follow(x)) => {
+                            let ask = Ask { q: 1, kind: kind.into(), may_pass: true, ..Default::default() };
+                            more = Some(Update { game: x.r#as, n: 1, stream: 1, state: proto::State { whole: true, ..Default::default() }.into(), ask: ask.into(), ..Default::default() });
                         }
                         (_, What::Follow(x)) if x.game == "table 0" => more = end(x.r#as, 1, "one has won"),
-                        (_, What::Follow(_)) => {}
+                        (_, What::Follow(_) | What::Unfollow(_)) => {}
                         (_, r) => panic!("{r:?}"),
                     }
                     for what in [Some(to.into()), more.map(Into::into)].into_iter().flatten() {
-                        out.write_all(&framed(&Packet { what: Some(what), ..Default::default() }.encode_to_vec())).unwrap();
+                        put(&Packet { what: Some(what), ..Default::default() }.encode_to_vec());
                     }
                 }
                 stopped
@@ -1049,7 +1072,7 @@ mod tests {
         // Nobody waits in a game that has ended with the answer.
         for ends in [false, true] {
             let (at, engine) = engine(1, move |r| match r {
-                What::Follow(x) if x.game == "table 1" && x.r#as % 2 == 0 => Some(Odd::Ask),
+                What::Follow(x) if x.game == "table 1" && x.r#as % 2 == 0 => Some(Odd::Ask(Kind::KIND_PRIORITY)),
                 What::Answer(_) if ends => Some(Odd::End("two has won")),
                 What::Answer(_) => Some(Odd::SayNothing),
                 _ => None,
@@ -1059,6 +1082,63 @@ mod tests {
             assert!(r.waits.0.iter().all(|w| *w > Duration::from_millis(100)), "{r:?}");
             engine.join().unwrap();
         }
+    }
+
+    #[test]
+    fn whoever_plays_is_hung_up_on_only_where_that_may_be() {
+        // What comes in place of a packet is an error there as well.
+        for (noise, may, wrong) in [(false, true, 0), (false, false, 1), (true, true, 1), (true, false, 1)] {
+            let mut first = Some(if noise { Odd::Noise } else { Odd::HangUp });
+            let (at, engine) = engine(2, move |r| match r {
+                What::Follow(_) => Some(Odd::Ask(Kind::KIND_PRIORITY)),
+                What::Answer(_) => first.take().or(Some(Odd::End("two has won"))),
+                _ => None,
+            });
+            let mut c = Crowd::sit(&at, "", &[two()], 1).unwrap();
+            c.may_be_cut = may;
+            c.play_on(Duration::from_secs(20)).unwrap();
+            // Either way they go on by another connection.
+            assert!(c.is_over() && c.report.redialled == 1, "{:?}", c.report);
+            // How a connection ends is told in more than one way.
+            let errors = &c.report.errors;
+            assert!(errors.values().sum::<u32>() == wrong && errors.keys().all(|e| e.starts_with("not a packet") == noise), "{may} {errors:?}");
+            drop(c);
+            engine.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn whoever_answers_and_goes_waits_for_the_reply_and_no_longer() {
+        // More than it takes to be sure that nothing else comes.
+        let (at, engine) = engine(1, |r| match r {
+            What::Follow(_) => Some(Odd::Ask(Kind::KIND_PRIORITY)),
+            What::Answer(_) => Some(Odd::Late(Duration::from_millis(1500))),
+            _ => None,
+        });
+        let mut c = Crowd::sit(&at, "", &[two()], 1).unwrap();
+        c.settle().unwrap();
+        c.answer_and_go(1).unwrap();
+        let start = Instant::now();
+        c.settle().unwrap();
+        assert!(c.report.answers == 1 && start.elapsed() < Duration::from_secs(60), "{} after {:?}", c.report.answers, start.elapsed());
+        drop(c);
+        engine.join().unwrap();
+    }
+
+    #[test]
+    fn nobody_waits_for_the_next_question_while_the_last_one_stands() {
+        let (at, engine) = engine(1, |r| match r {
+            What::Follow(_) => Some(Odd::Ask(Kind::KIND_WORD)),
+            What::Answer(_) => Some(Odd::Refuse(Code::CODE_BAD_ANSWER)),
+            _ => None,
+        });
+        let mut c = Crowd::sit(&at, "", &[two()], 1).unwrap();
+        c.play(Duration::from_millis(200), true).unwrap();
+        let start = Instant::now();
+        c.settle().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(60) && c.report.answers == 0 && !c.last.is_empty(), "{:?} {:?}", start.elapsed(), c.report);
+        drop(c);
+        engine.join().unwrap();
     }
 
     #[test]

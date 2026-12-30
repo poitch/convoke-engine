@@ -192,8 +192,8 @@ pub const LATE: Duration = Duration::from_secs(5);
 /// How long `clear` goes on trying, as a server may be on its way back.
 const TRYING: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 /// Takes away every table that is still there, with whatever is played at it, and logs everybody out. Else the
-/// server keeps a table for a day, and a login for as long as it runs. This is by a connection of its own, as
-/// the one that was played over may be gone.
+/// server keeps a table for a day, or for an hour if its game is over, and a login for as long as it runs. This
+/// is by a connection of its own, as the one that was played over may be gone.
 pub fn clear(addr: &str, all: &[Booked]) -> Result<(), String> {
     let until = Instant::now() + TRYING;
     while let Err(why) = clear_now(addr, all) {
