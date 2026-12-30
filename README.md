@@ -208,7 +208,7 @@ nothing to look at. `test` does so too if it did not get to all of the tests.
 `bots`, `crash` and `tour` speak the bridge's protocol, and with `--new` the engine's own. The bridge's
 cannot say which sticker sheets are with a deck, so without `--new` they refuse one that has any, as `load`
 does. On a server that is named with `--at` they play only at tables of their own, and take those away in
-the end.
+the end. If somebody interrupts them, those tables stay until they have been idle for a day.
 
 `--random` in place of decks makes some up. A deck is a text file with lines like
 `1 Sol Ring`, its commanders under `Commander` and its sticker sheets under `Stickers`.

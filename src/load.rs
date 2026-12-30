@@ -220,6 +220,10 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
         }
         while let Some(first) = due.first_entry().filter(|d| d.key().0 <= now) {
             let (t, user, d) = first.remove();
+            // The game may have ended while they thought.
+            if at[t].over {
+                continue;
+            }
             let Some(bot) = bots.get_mut(&user) else { continue };
             let (kind, value) = bot.answer(d["method"].as_str().unwrap_or(""), &d["data"], &mut rng);
             let say = json!({"op": "send", "user": user, "gameId": bot.game, "kind": kind, "value": value, "playerId": bot.id});
@@ -332,6 +336,8 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
                 let think = if at[t].answers < plan.warm { Duration::ZERO } else { plan.pace.mul_f64(0.5 + (rng.random() >> 44) as f64 / (1u64 << 20) as f64) };
                 count += 1;
                 Bot::trim(&mut v["data"]);
+                // Asked again, as by a server that came back, they answer that alone.
+                due.retain(|_, d| d.1 != user);
                 due.insert((came + think, count), (t, user, v));
             }
             _ => {}
@@ -356,7 +362,7 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bots::stand_in::{asks_once, ends_one, engine, goes_down, hang_up, loses, say, takes_away, two};
+    use crate::bots::stand_in::{asks_once, ends_one, engine, goes_down, hang_up, loses, over, say, takes_away, two};
 
     fn plan(steady: u64) -> Plan {
         Plan { pids: vec![], pace: Duration::ZERO, warm: 0, steady: Duration::from_millis(steady), most: Duration::from_secs(60), seed: 1 }
@@ -427,6 +433,20 @@ mod tests {
         engine.join().unwrap();
         let said: Vec<Value> = rx.iter().collect();
         assert!(said.iter().all(|s| s["gameId"] == "1" && s["playerId"] == "p") && said.iter().any(|s| s["value"] == "card"), "{said:?}");
+    }
+
+    #[test]
+    fn a_question_that_does_not_wait_any_more_is_not_answered() {
+        // While they think, the first game ends, and in the second one they are asked again.
+        let more = |r: &Value, out: &mut std::net::TcpStream| {
+            let next = if r["tableId"] == "1" { over(&r["user"]) } else { json!({"user": r["user"], "method": "GAME_ASK", "data": {}}) };
+            asks_once(r, out) && say(out, next).is_ok()
+        };
+        let (at, engine) = engine(2, more);
+        let r = run(&at, &[two(), two()], &Plan { pace: Duration::from_millis(400), ..plan(500) }).unwrap();
+        let heard = engine.join().unwrap().concat();
+        assert_eq!(heard.iter().filter(|h| h["op"] == "send").map(|h| &h["gameId"]).collect::<Vec<_>>(), ["2"]);
+        assert!(r.ended == 1 && r.errors.is_empty(), "{:?}", r.errors);
     }
 
     #[test]

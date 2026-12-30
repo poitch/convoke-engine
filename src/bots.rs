@@ -7,7 +7,7 @@ use crate::ids;
 use crate::server::{asks, TABLE_REMOVED};
 use crate::vm::value::Heap;
 use crate::wire::{refusal, Wire};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -78,7 +78,7 @@ impl Bot {
         self.last = sig.clone();
         let stuck = self.same > 60;
         let options = &d["options"];
-        let playable = view["canPlayObjects"]["objects"].as_object().cloned().unwrap_or_else(Map::new);
+        let playable = || view["canPlayObjects"]["objects"].as_object().into_iter().flatten();
         let has = |o: &Value, k: &str| o[k].as_array().is_some_and(|a| !a.is_empty());
         let no = ("boolean", json!(false));
         match method {
@@ -87,7 +87,7 @@ impl Bot {
                 if stuck {
                     return no;
                 }
-                let mut from: Vec<&String> = playable.iter().filter(|(_, o)| has(o, "basicPlayAbilities") || has(o, "basicCastAbilities") || has(o, "other")).map(|x| x.0).collect();
+                let mut from: Vec<&String> = playable().filter(|(_, o)| has(o, "basicPlayAbilities") || has(o, "basicCastAbilities") || has(o, "other")).map(|x| x.0).collect();
                 while !from.is_empty() {
                     let id = from.swap_remove(below(from.len()));
                     let n = self.tried.entry(id.clone()).or_default();
@@ -119,7 +119,7 @@ impl Bot {
                 ("uuid", json!(from[below(from.len())]))
             }
             "GAME_PLAY_MANA" => {
-                let from: Vec<&String> = playable.iter().filter(|(_, o)| has(o, "basicManaAbilities")).map(|x| x.0).collect();
+                let from: Vec<&String> = playable().filter(|(_, o)| has(o, "basicManaAbilities")).map(|x| x.0).collect();
                 if from.is_empty() || self.same > from.len() + 3 { no } else { ("uuid", json!(from[self.same % from.len()])) }
             }
             "GAME_PLAY_XMANA" => ("boolean", json!(true)),
