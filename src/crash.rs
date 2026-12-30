@@ -435,6 +435,11 @@ pub fn diaries(dir: &Path, engine: &str) -> Vec<PathBuf> {
     let all = std::fs::read_dir(dir.join(format!("engine-{engine}")));
     all.into_iter().flatten().flatten().map(|f| f.path()).filter(|f| f.extension().is_some_and(|x| x == "jsonl")).collect()
 }
+/// What there is to say if east gave a diary up.
+pub fn given_up(dir: &Path) -> Option<String> {
+    let lost = dir.join("engine-east/lost");
+    lost.exists().then(|| format!("a diary was given up, in {}", lost.display()))
+}
 fn line(l: &Value) -> String {
     format!("{} {} {}", l["time"], l["turnInfo"], l["message"])
 }
@@ -694,9 +699,7 @@ pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, p
     if s["tables"] != json!(0) || left > 0 {
         faults.push(format!("with every table removed there are {} tables and {left} diaries", s["tables"]));
     }
-    if dir.join("engine-east/lost").exists() {
-        faults.push(format!("a diary was given up, in {}", dir.join("engine-east/lost").display()));
-    }
+    faults.extend(given_up(dir));
     Ok(())
 }
 
@@ -770,7 +773,8 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
     // The games of an engine that are on. Most may be over by now, so new ones begin there until it has so
     // many.
     let mut late = 0;
-    let mut some = |hub: &mut Hub, engine: &mut Server, name: &str, n: usize| -> Res<Vec<usize>> {
+    let mut some = |hub: &mut Hub, engines: &mut [Server], i: usize, n: usize| -> Res<Vec<usize>> {
+        let name = NAMES[i];
         loop {
             let its = on(hub, name);
             if its.len() >= n {
@@ -780,7 +784,7 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
                 return Err(format!("{name} has {} games on where {n} are needed, though {late} more have begun", its.len()));
             }
             // The router would choose where.
-            let new = seat(&mut engine.dial()?, &tables[..1], &format!("late_{late}"), false)?;
+            let new = seat(&mut engines[i].dial()?, &tables[..1], &format!("late_{late}"), false)?;
             late += 1;
             for user in new.iter().flat_map(|g| &g.names) {
                 hub.wire.ask(json!({"op": "login", "user": user}))?;
@@ -794,13 +798,13 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
     for (i, n) in NAMES.iter().enumerate() {
         // Something has to be on elsewhere too. While that begins, the last one here may end.
         let (its, others) = loop {
-            let its = some(hub, &mut engines[i], n, 1)?;
+            let its = some(hub, engines, i, 1)?;
             let others: Vec<usize> = (0..hub.games.len()).filter(|g| hub.games[*g].end.is_none() && !its.contains(g)).collect();
             if !others.is_empty() {
                 break (its, others);
             }
             let next = (i + 1) % NAMES.len();
-            some(hub, &mut engines[next], NAMES[next], 1)?;
+            some(hub, engines, next, 1)?;
         };
         engines[i].kill();
         its.iter().for_each(|g| hub.games[*g].note("-- killed".into()));
@@ -814,7 +818,7 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
     }
 
     // One hangs, which looks like a machine that lost its power, and then goes on.
-    let its = some(hub, &mut engines[1], "west", 1)?;
+    let its = some(hub, engines, 1, 1)?;
     let stopped = engines[1].signal("-STOP");
     let (start, mut seen) = (Instant::now(), false);
     // Somebody asks for one of its games before anybody knows that, and gives up after ten seconds.
@@ -873,7 +877,7 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
     loop {
         hub.settle()?;
         let Some(i) = NAMES.iter().position(|n| on(hub, n).is_empty()) else { break };
-        some(hub, &mut engines[i], NAMES[i], 1)?;
+        some(hub, engines, i, 1)?;
     }
     let before = hub.look()?;
     let asked: HashSet<usize> = (0..hub.games.len()).filter(|i| hub.games[*i].asked.is_some()).collect();
@@ -921,7 +925,7 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
 
     // The owner of a table takes it away. This router has only been asked for its game.
     let mut its = loop {
-        some(hub, &mut engines[0], "east", 2)?;
+        some(hub, engines, 0, 2)?;
         // What was just answered may end one.
         hub.settle()?;
         let its = on(hub, "east");
@@ -974,7 +978,7 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
     check(ends.iter().flatten().all(|e| is_played(e)), format!("and nobody hears that of one that was taken away before: {ends:?}"));
 
     // One is taken away while the router hears nothing, from an engine that has just started again.
-    let mut its = some(hub, &mut engines[1], "west", 2)?;
+    let mut its = some(hub, engines, 1, 2)?;
     let gone = its.remove(0);
     let before = hub.answered(&its);
     let stopped = router.signal("-STOP");
@@ -990,7 +994,7 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
     check(stopped && went == its.len() && end.is_some_and(is_played), format!("a table is taken away while the router hears nothing: {went} of the other {} games go on, and nobody is told that this one is lost: {end:?}", its.len()));
 
     // One is to be upgraded.
-    some(hub, &mut engines[1], "west", 2)?;
+    some(hub, engines, 1, 2)?;
     // East has none of its games any more, and the next ones would go there.
     let mut direct = engines[0].dial()?;
     direct.ask(json!({"op": "drain"}))?;
@@ -1006,8 +1010,8 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
 
     // West goes down and never comes back.
     let (its, last) = loop {
-        some(hub, &mut engines[2], "attic_2", 2)?;
-        some(hub, &mut engines[1], "west", 1)?;
+        some(hub, engines, 2, 2)?;
+        some(hub, engines, 1, 1)?;
         hub.settle()?;
         let (its, last) = (on(hub, "west"), on(hub, "attic_2"));
         if !its.is_empty() && !last.is_empty() {

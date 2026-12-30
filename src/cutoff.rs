@@ -2,7 +2,7 @@
 //! playing dials again and finds every game as it was.
 use crate::caller::Crowd;
 use crate::client::Caller;
-use crate::crash::{address, behind_router, diaries, none_on, replay, returns, serve, Behind, Faults, Plays, Server, MOST_LATE, NAMES};
+use crate::crash::{address, behind_router, diaries, given_up, none_on, replay, returns, serve, Behind, Faults, Plays, Server, MOST_LATE, NAMES};
 use crate::game::Seat;
 use crate::ids;
 use crate::live::FAILED;
@@ -280,9 +280,7 @@ pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, p
     if s.games != 0 || left > 0 || !c.is_over() {
         faults.push(format!("with every game stopped there are {} games and {left} diaries, and {heard} of {} tables were told", s.games, on.len()));
     }
-    if dir.join("engine-east/lost").exists() {
-        faults.push(format!("a diary was given up, in {}", dir.join("engine-east/lost").display()));
-    }
+    faults.extend(given_up(dir));
     Ok(())
 }
 

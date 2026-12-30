@@ -11,6 +11,7 @@ use crate::vm::value::Heap;
 use crate::wire::dial;
 use buffa::Message;
 use std::io::{Read, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
@@ -75,7 +76,9 @@ pub fn run(seats: &[Seat], seed: u64) -> Faults {
     for (who, at) in [("the engine", &engine.at), ("the router", &router.at)] {
         println!("== {who}");
         let mut check = |ok: bool, what: &str| faults.check(ok, what.into());
-        if let Err(e) = tour(at, &key, seats, seed, &mut check) {
+        // What an engine says that these do not expect can bring them down, too.
+        let done = catch_unwind(AssertUnwindSafe(|| tour(at, &key, seats, seed, &mut check)));
+        if let Err(e) = done.unwrap_or_else(|_| Err("a check fell over what it was told".into())) {
             check(false, &format!("it stopped: {e}"));
         }
     }
@@ -202,8 +205,12 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
     check(all.iter().all(|c| *c == [FINE; 2]), "but they do from a seat");
 
     // What they see.
-    let mut views = Views::new();
-    let asked = hear(&mut views, &mut player, 1500)?;
+    let mut views: Views = (1..=seats.len() as u32).chain([90]).map(|n| (n, View::default())).collect();
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut asked = vec![];
+    while asked.is_empty() && Instant::now() < until {
+        asked = hear(&mut views, &mut player, 1500)?;
+    }
     let [(seat, ask)] = &asked[..] else { return Err(format!("{} are asked something", asked.len())) };
     let (seat, ask) = (*seat, ask.clone());
     let sat: Vec<&str> = views[&seat].state.players.iter().filter_map(|p| p.name.as_deref()).collect();
@@ -237,8 +244,9 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
         }
     }
     let own: Vec<_> = (1..=seats.len() as u32).map(|n| hands(&views[&n])).collect();
-    let whose: std::collections::BTreeSet<u32> = own.iter().flatten().map(|x| x.0).collect();
-    check(own.iter().all(|h| h.len() == 1) && whose.len() == seats.len() && hands(&views[&90]).is_empty(), &format!("every seat sees its own hand and no other, and whoever watches sees none: {own:?}"));
+    // The players are listed as they sit.
+    let is_own = |(i, h): (usize, &Vec<(u32, usize)>)| h.len() == 1 && views[&90].state.players.get(i).is_some_and(|p| p.id == h[0].0);
+    check(own.iter().enumerate().all(is_own) && hands(&views[&90]).is_empty(), &format!("every seat sees its own hand and no other, and whoever watches sees none: {own:?}"));
 
     // Whose turn it is, once round the table, and who is asked after whom while all of them pass.
     let mut turns: Vec<(u32, u32)> = vec![];
@@ -454,8 +462,14 @@ impl<'a> Duel<'a> {
         }
         Ok(Duel { host, game: game.game.clone(), views: Views::new(), done: [u32::MAX; 4], seen: vec![], passing: Default::default(), notices: vec![], updates: 0, until: Instant::now() + Duration::from_secs(60) })
     }
+    /// Stops the game, and leaves nothing of it to be heard by whoever has the connection next.
     fn stop(self) -> Res<()> {
-        self.host.code(proto::Stop { game: self.game, ..Default::default() }).map(|_| ())
+        self.host.code(proto::Stop { game: self.game, ..Default::default() })?;
+        for n in 1..=self.done.len() as u32 {
+            self.host.code(proto::Unfollow { game: n, ..Default::default() })?;
+        }
+        self.host.updates.clear();
+        Ok(())
     }
     /// The next question that is open.
     fn next(&mut self) -> Res<(u32, Ask)> {
@@ -1135,13 +1149,13 @@ fn alone(at: &str, key: &str, host: &mut Caller, seats: &[Seat], seed: u64, chec
     let (mut tries, mut slowest) = (0, Duration::ZERO);
     while tries < 6 && !c.is_over() && began.elapsed() < Duration::from_secs(40) {
         go(&mut c, 150, true)?;
-        let v = &c.views[&1];
+        let Some(v) = c.views.get(&1) else { continue };
         if v.ask.is_some() || v.state.turn.number < 2 || v.state.turn.active == v.state.players[0].id {
             continue;
         }
         let asked = Instant::now();
         host.code(proto::Follow { r#as: 20, game: game.clone(), key: watch.clone(), ..Default::default() })?;
-        while host.updates.is_empty() && asked.elapsed() < Duration::from_secs(10) {
+        while !host.updates.iter().any(|u| u.game == 20 && u.state.whole) && asked.elapsed() < Duration::from_secs(10) {
             if let Some(packet::What::Update(u)) = host.packet(Instant::now() + Duration::from_millis(50))? {
                 host.updates.push_back(*u);
             }
@@ -1152,20 +1166,16 @@ fn alone(at: &str, key: &str, host: &mut Caller, seats: &[Seat], seed: u64, chec
         tries += 1;
     }
     check(tries > 0 && slowest < Duration::from_millis(200), &format!("whoever comes while the computers are at it is shown the table: {tries} times, {slowest:.1?} at the most"));
-    check(c.report.errors.is_empty(), &format!("and nothing goes wrong meanwhile {:?}", c.report.errors));
-    c.wire.code(proto::Concede { game: 1, ..Default::default() })?;
+    // Its reply comes among the updates.
+    c.wire.tell(proto::Concede { game: 1, ..Default::default() })?;
     let left = Instant::now();
     while !c.is_over() && left.elapsed() < Duration::from_secs(20) {
-        while let Some(u) = c.wire.updates.pop_front() {
-            c.views.get_mut(&1).unwrap().take(&u);
-        }
-        if c.views[&1].over.is_some() {
-            break;
-        }
         go(&mut c, 100, false)?;
     }
-    let over = c.views[&1].over.clone();
+    // Whoever hears of it first.
+    let over = c.views.values().find_map(|v| v.over.clone());
     check(over.as_ref().is_some_and(|o| o.winners.is_empty() && o.text.contains("Only computers")), &format!("without people the game is over, after {:.1?}: {:?}", left.elapsed(), over.map(|o| o.text)));
+    check(c.report.errors.is_empty(), &format!("and nothing went wrong in that {:?}", c.report.errors));
     host.code(proto::Stop { game, ..Default::default() })?;
     Ok(())
 }

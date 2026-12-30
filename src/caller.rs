@@ -658,6 +658,10 @@ impl Crowd {
             }
             return Ok(());
         }
+        if let Some(x) = was.as_ref().filter(|_| !matches!(code, Code::CODE_TOO_LATE | Code::CODE_AWAY)) {
+            // The question stands, so no other is on its way.
+            self.tables[Crowd::place(x.n).0].answered = None;
+        }
         match was {
             // Not every word can be chosen, so one of those that can is said next.
             Some(Said { n, ask, .. }) if ask.kind == Kind::KIND_WORD && code == Code::CODE_BAD_ANSWER => {
@@ -666,8 +670,6 @@ impl Crowd {
                 }
                 self.bots.entry(n).or_default().words = r.error.words.clone();
                 self.open.insert(n);
-                // The same question stands.
-                self.tables[Crowd::place(n).0].answered = None;
             }
             // It was answered before the connection was gone.
             Some(_) if code == Code::CODE_TOO_LATE && self.report.redialled + self.report.resumed as u32 > 0 => {}
@@ -1127,18 +1129,20 @@ mod tests {
 
     #[test]
     fn nobody_waits_for_the_next_question_while_the_last_one_stands() {
-        let (at, engine) = engine(1, |r| match r {
-            What::Follow(_) => Some(Odd::Ask(Kind::KIND_WORD)),
-            What::Answer(_) => Some(Odd::Refuse(Code::CODE_BAD_ANSWER)),
-            _ => None,
-        });
-        let mut c = Crowd::sit(&at, "", &[two()], 1).unwrap();
-        c.play(Duration::from_millis(200), true).unwrap();
-        let start = Instant::now();
-        c.settle().unwrap();
-        assert!(start.elapsed() < Duration::from_secs(60) && c.report.answers == 0 && !c.last.is_empty(), "{:?} {:?}", start.elapsed(), c.report);
-        drop(c);
-        engine.join().unwrap();
+        for kind in [Kind::KIND_WORD, Kind::KIND_PRIORITY] {
+            let (at, engine) = engine(1, move |r| match r {
+                What::Follow(_) => Some(Odd::Ask(kind)),
+                What::Answer(_) => Some(Odd::Refuse(Code::CODE_BAD_ANSWER)),
+                _ => None,
+            });
+            let mut c = Crowd::sit(&at, "", &[two()], 1).unwrap();
+            c.play(Duration::from_millis(200), true).unwrap();
+            let start = Instant::now();
+            c.settle().unwrap();
+            assert!(start.elapsed() < Duration::from_secs(60) && c.report.answers == 0 && !c.last.is_empty(), "{kind:?} {:?} {:?}", start.elapsed(), c.report);
+            drop(c);
+            engine.join().unwrap();
+        }
     }
 
     #[test]
