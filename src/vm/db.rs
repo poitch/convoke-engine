@@ -420,10 +420,14 @@ pub const NATIVES: &[(&str, &str, Native)] = &[
         if !vm.call(&all, intern("isEmpty"), &[])?.truthy() {
             return Ok(all);
         }
+        // All of them are made before the first is put there. If that is broken off, the list is still empty.
         let p = vm.prog.clone();
+        let mut sets = vec![];
         for s in &p.data.cards().sets {
-            let x = super::host::call_static(vm, s.class.str(), "getInstance", &[])?;
-            vm.call(&all, intern("put"), &[V::str(&s.code), x])?;
+            sets.push((V::str(&s.code), super::host::call_static(vm, s.class.str(), "getInstance", &[])?));
+        }
+        for (code, set) in sets {
+            vm.call(&all, intern("put"), &[code, set])?;
         }
         Ok(all)
     }),

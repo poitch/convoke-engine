@@ -236,7 +236,7 @@ impl Page {
     }
 }
 
-type Statics = Option<Arc<Vec<V>>>;
+pub type Statics = Option<Arc<Vec<V>>>;
 
 /// How to put one thing back.
 #[derive(Clone)]
@@ -375,6 +375,17 @@ impl Heap {
     pub fn set_static(&mut self, place: u32, i: u16, v: V) {
         self.log_statics(place);
         Arc::make_mut(self.statics[place as usize].as_mut().unwrap())[i as usize] = v;
+    }
+    /// Takes the static fields of every class back to what they were then; a class that was not initialized then
+    /// is not now either. The objects they hold are not looked into. What is in `then` has to have been among
+    /// the roots of every sweep since.
+    pub fn restore_statics(&mut self, then: Vec<Statics>) {
+        for (place, old) in then.into_iter().chain(std::iter::repeat(None)).take(self.statics.len()).enumerate() {
+            if self.statics[place].as_ref().map(Arc::as_ptr) != old.as_ref().map(Arc::as_ptr) {
+                self.log_statics(place as u32);
+                self.statics[place] = old;
+            }
+        }
     }
     fn log_statics(&mut self, place: u32) {
         if !self.marks.is_empty() {

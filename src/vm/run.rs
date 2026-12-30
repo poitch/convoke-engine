@@ -92,7 +92,7 @@ pub struct Vm {
     /// What a card takes for the current hour (UTC): the one in which the game was dealt, so that a game
     /// run again goes the same way.
     pub hour: i32,
-    /// The step and the number of objects at which the one thinking now has to stop.
+    /// What there is to know of the one thinking now: when they have to stop, and what to put back then.
     thought: Option<Thought>,
     found: Found,
     /// Runs the Java of whatever is done natively as well, and compares.
@@ -105,12 +105,16 @@ pub struct Vm {
 /// How far a computer player has come with thinking. A game that is played again from its diary has
 /// other garbage lying around, and still has to stop them at the same thought. So the first sweep
 /// comes as soon as they begin, and nothing goes by what was there before it.
-#[derive(Clone, Copy)]
 struct Thought {
     /// The step at which it is enough.
     ops: u64,
     /// How many objects there were to begin with, once that is known.
     base: Option<usize>,
+    /// The static fields of every class to begin with. The real game shares them with those that are thought
+    /// through.
+    kept: Vec<Statics>,
+    /// Whether something was thrown at it out of nowhere, be it in an initializer or in a `finally`.
+    cut: bool,
 }
 
 /// What a player sends back.
@@ -284,7 +288,7 @@ impl Vm {
     /// less where the room would run out first.
     fn due(&self) -> bool {
         let (made, left) = (self.heap.allocs, self.heap.live_after_gc);
-        match self.thought {
+        match &self.thought {
             Some(t) => t.base.is_none() || made > self.room / 8,
             None => made > 200_000 && (made > left * 2 || self.heap.len() > self.room / 4 * 3 && made > self.room / 8),
         }
@@ -678,20 +682,28 @@ impl Vm {
         r
     }
     /// Lets a computer player think, and says whether they were stopped. They look in on
-    /// `thought_enough` themselves; if they do not, they are stopped where they are.
+    /// `thought_enough` themselves; if they do not, they are stopped where they are. That can be anywhere,
+    /// so the static fields of every class are then what they were before. Not so what was changed inside an
+    /// object that one of them holds, such as a map: that stays, so it should be whole after every step. The
+    /// only ones known not to be are the lists that a set makes its boosters from.
     pub fn thinking(&mut self, f: impl FnOnce(&mut Vm) -> R<V>) -> (R<V>, bool) {
         if self.think == 0 || self.thought.is_some() {
             return (f(self), false);
         }
         // Every position looked at is a copy of the game.
-        self.thought = Some(Thought { ops: self.ops + self.think, base: None });
+        self.thought = Some(Thought { ops: self.ops + self.think, base: None, kept: self.heap.statics.clone(), cut: false });
         // From here on it is looked at every so many steps.
         self.look_up = self.ops;
         let r = f(self);
         let late = self.thought_enough();
-        // Next to nothing of it is needed any more.
-        if let Some(base) = self.thought.take().and_then(|t| t.base) {
-            self.heap.recount(base);
+        if let Some(t) = self.thought.take() {
+            if t.cut {
+                self.heap.restore_statics(t.kept);
+            }
+            // Next to nothing of it is needed any more.
+            if let Some(base) = t.base {
+                self.heap.recount(base);
+            }
         }
         match r {
             Err(Exc::Throw(_)) if late => (Ok(V::Null), true),
@@ -701,7 +713,7 @@ impl Vm {
         }
     }
     pub fn thought_enough(&self) -> bool {
-        self.thought.is_some_and(|t| self.ops > t.ops || t.base.is_some_and(|b| self.heap.len() > b + self.room / 2))
+        self.thought.as_ref().is_some_and(|t| self.ops > t.ops || t.base.is_some_and(|b| self.heap.len() > b + self.room / 2))
     }
     /// Looks at the game for someone outside it. What is made on the way is taken back, and its ids
     /// are not the game's, so that who looks and how often makes no difference to how it goes.
@@ -1255,7 +1267,7 @@ impl Vm {
         self.ops += 1;
         // Far deeper than any game goes, and about where Java gives up.
         if self.frames.len() > 6000 {
-            return Err(self.throw(jc::StackOverflowError, ""));
+            return Err(self.cut(jc::StackOverflowError));
         }
         if self.ops < self.look_up {
             return Ok(());
@@ -1265,12 +1277,18 @@ impl Vm {
     #[cold]
     fn check(&mut self) -> R<()> {
         self.look_up = self.ops + 1024;
-        if let Some(t) = self.thought {
-            if self.ops > t.ops + self.think / 2 || t.base.is_some_and(|b| self.heap.len() > b + self.room / 4 * 3) {
-                return Err(self.throw(jc::InterruptedException, ""));
-            }
+        if self.thought.as_ref().is_some_and(|t| self.ops > t.ops + self.think / 2 || t.base.is_some_and(|b| self.heap.len() > b + self.room / 4 * 3)) {
+            return Err(self.cut(jc::InterruptedException));
         }
         if self.ops & 0xFFFF < 1024 { self.limits() } else { Ok(()) }
+    }
+    /// Throws something at whatever Java is running, wherever that is.
+    #[cold]
+    fn cut(&mut self, what: Cls) -> Exc {
+        if let Some(t) = &mut self.thought {
+            t.cut = true;
+        }
+        self.throw(what, "")
     }
     /// Whether there are memory and time left.
     fn limits(&self) -> R<()> {
@@ -1876,7 +1894,8 @@ impl Vm {
     pub fn gc(&mut self) {
         let stack = std::mem::take(&mut self.stack);
         let ev: Vec<V> = self.events.iter().flat_map(|e| e.args.iter().cloned()).chain(self.roots.iter().cloned()).collect();
-        self.heap.collect(stack.iter().chain(&ev));
+        let kept = self.thought.iter().flat_map(|t| t.kept.iter().flatten().flat_map(|s| s.iter()));
+        self.heap.collect(stack.iter().chain(&ev).chain(kept));
         if let Some(t) = &mut self.thought {
             t.base.get_or_insert(self.heap.live_after_gc);
         }
@@ -2458,6 +2477,153 @@ mod tests {
         assert!(matches!(thinks(&mut vm, Exc::Throw(V::Null)), (Ok(V::Null), true)));
         assert!(matches!(thinks(&mut vm, Exc::Late("out of memory".into())), (Err(Exc::Late(_)), false)));
         assert!(matches!(thinks(&mut vm, Exc::Fatal("broken".into())), (Err(Exc::Fatal(_)), false)));
+    }
+
+    #[test]
+    fn classes_keep_what_they_did_when_a_thought_is_broken_off() {
+        let dir = std::env::temp_dir().join(format!("java-Thinks-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("t")).unwrap();
+        let whole = "package t;
+            import java.util.*;
+            public class Whole {
+                static List<String> words = new ArrayList<>();
+                static { for (int i = 0; i < 5000; i++) words.add(\"swamp\"); }
+            }";
+        let thinks = "package t;
+            import java.util.*;
+            import java.util.concurrent.*;
+            public class Thinks {
+                static List<String> words = new ArrayList<>(Arrays.asList(\"swamp\"));
+                void spin(int n) { for (int i = 0; i < n; i++) make(); }
+                Object make() { return new Object(); }
+                int deep(int n) { return deep(n + 1) + 1; }
+                void other() { words = new ArrayList<>(Arrays.asList(\"island\")); }
+                void think(String how) {
+                    switch (how) {
+                        case \"starts a class\":
+                            Whole.words.size();
+                            break;
+                        case \"puts it back\":
+                            List<String> before = words;
+                            other();
+                            try { make(); } finally { spin(5000); words = before; }
+                            break;
+                        case \"is swept meanwhile\":
+                            other();
+                            spin(50000);
+                            break;
+                        case \"takes much room\":
+                            other();
+                            List<Object> all = new ArrayList<>();
+                            for (int i = 0; i < 50000; i++) all.add(make());
+                            break;
+                        case \"goes too deep\":
+                            other();
+                            deep(0);
+                            break;
+                        case \"goes on\":
+                            other();
+                            try { spin(5000); } catch (Exception e) {}
+                            break;
+                        default:
+                            other();
+                    }
+                }
+                String go(String how) throws Exception {
+                    FutureTask<Integer> task = new FutureTask<>(() -> { think(how); return 1; });
+                    task.run();
+                    try { task.get(); } catch (TimeoutException | ExecutionException e) {}
+                    return words + \" \" + Whole.words.size();
+                }
+            }";
+        std::fs::write(dir.join("t/Whole.java"), whole).unwrap();
+        std::fs::write(dir.join("t/Thinks.java"), thinks).unwrap();
+        let prog = Program::new(&[dir.clone()]);
+        // How many steps there are for it, and how much room.
+        for (how, think, room, word) in [
+            ("starts a class", 1000, 1_000_000, "swamp"),
+            ("puts it back", 1000, 1_000_000, "swamp"),
+            ("is swept meanwhile", 60_000, 8000, "swamp"),
+            ("takes much room", 1_000_000, 8000, "swamp"),
+            ("goes too deep", 1_000_000, 1_000_000, "swamp"),
+            ("goes on", 1000, 1_000_000, "swamp"),
+            // One that comes to its end may leave something, such as what it has looked up.
+            ("ends", 1000, 1_000_000, "island"),
+        ] {
+            let mut vm = Vm::new(prog.clone());
+            let c = vm.prog.find_str("t.Thinks").unwrap();
+            let it = vm.construct(c, &[]).unwrap_or_else(|e| panic!("{}", vm.describe(&e)));
+            vm.roots.push(it.clone());
+            (vm.think, vm.room) = (think, room);
+            match vm.start(&it, intern("go"), &[V::str(how)]) {
+                Out::Done(V::Str(x)) => assert_eq!(*x, format!("[{word}] 5000"), "{how}"),
+                Out::Fail(e) => panic!("{how}: {}", vm.describe(&e)),
+                _ => panic!("{how}"),
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_list_of_all_sets_is_whole_though_a_thought_is_broken_off_over_it() {
+        let dir = std::env::temp_dir().join(format!("java-Sets-{}", std::process::id()));
+        let write = |class: &str, text: &str| {
+            let to = dir.join(class);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::write(to, text).unwrap();
+        };
+        write("mage/cards/Sets.java", "package mage.cards;
+            import java.util.*;
+            public class Sets extends HashMap<String, ExpansionSet> {
+                private static final Sets instance = new Sets();
+                public static Sets getInstance() { return instance; }
+                public static void begin() {}
+            }");
+        write("mage/cards/ExpansionSet.java", "package mage.cards;
+            public class ExpansionSet {
+                public ExpansionSet(String name, String code, Object date, Object type) {}
+                public static Object buildDate(int year, int month, int day) { return null; }
+            }");
+        write("mage/constants/SetType.java", "package mage.constants; public enum SetType { EXPANSION; }");
+        for name in ["One", "Two"] {
+            write(&format!("mage/sets/{name}.java"), &format!("package mage.sets;
+                import mage.cards.ExpansionSet;
+                import mage.constants.SetType;
+                public class {name} extends ExpansionSet {{
+                    private static final {name} instance = new {name}();
+                    public static {name} getInstance() {{ for (int i = 0; i < 1000; i++) make(); return instance; }}
+                    static Object make() {{ return new Object(); }}
+                    private {name}() {{ super(\"{name}\", \"{name}\", ExpansionSet.buildDate(2026, 1, 1), SetType.EXPANSION); }}
+                }}"));
+        }
+        write("t/Asks.java", "package t;
+            import java.util.concurrent.*;
+            import mage.cards.Sets;
+            public class Asks {
+                // How many there are, and ten more if the thought was broken off.
+                int go() throws Exception {
+                    // A class that is not used before the thought is taken back as a whole.
+                    Sets.begin();
+                    FutureTask<Integer> task = new FutureTask<>(() -> Sets.getInstance().size());
+                    task.run();
+                    try { return task.get(); } catch (TimeoutException | ExecutionException e) { return Sets.getInstance().size() + 10; }
+                }
+            }");
+        let prog = Program::new(&[dir.clone()]);
+        // Each set takes some 3000 steps. It is broken off over the first, over the second, and not at all.
+        for (think, size) in [(1000, 12), (3000, 12), (100_000, 2)] {
+            let mut vm = Vm::new(prog.clone());
+            let c = vm.prog.find_str("t.Asks").unwrap();
+            let it = vm.construct(c, &[]).unwrap_or_else(|e| panic!("{}", vm.describe(&e)));
+            vm.roots.push(it.clone());
+            vm.think = think;
+            match vm.start(&it, intern("go"), &[]) {
+                Out::Done(V::Int(x)) => assert_eq!(x, size, "{think}"),
+                Out::Fail(e) => panic!("{think}: {}", vm.describe(&e)),
+                _ => panic!("{think}"),
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
