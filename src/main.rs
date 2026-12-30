@@ -477,20 +477,19 @@ fn take_down(args: &[String]) {
     // What an earlier run left there to be looked at stays as it is.
     let dir = std::env::temp_dir().join(format!("convoke-engine-crash-{:x}", ids::random()));
     let (play, threads, kills) = (Duration::from_secs(f.num("--play", 5)), f.some("--threads", 3), f.num("--kills", 4) as usize);
+    let mut faults = vec![];
     let r = match (f.has("--new"), routed) {
-        (true, true) => cutoff::routed(&tables, seed, play, dir.clone(), threads),
-        (true, false) => cutoff::run(&tables, seed, kills, play, dir.clone(), threads),
-        (false, true) => crash::routed(&tables, seed, play, dir.clone(), threads),
-        (false, false) => crash::run(&tables, seed, kills, play, dir.clone(), threads),
+        (true, true) => cutoff::routed(&mut faults, &tables, seed, play, &dir, threads),
+        (true, false) => cutoff::run(&mut faults, &tables, seed, kills, play, &dir, threads),
+        (false, true) => crash::routed(&mut faults, &tables, seed, play, &dir, threads),
+        (false, false) => crash::run(&mut faults, &tables, seed, kills, play, &dir, threads),
     };
-    ended(r, &dir);
-}
-fn ended(r: Result<Vec<String>, String>, dir: &Path) {
-    let faults = r.unwrap_or_else(|e| vec![e]);
+    // What kept it from going on may have come of what was found before.
+    faults.extend(r.err());
     faults.iter().for_each(|e| println!("FAIL  {e}"));
     if faults.is_empty() {
         println!("ok");
-        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(&dir);
     } else {
         println!("the diaries are in {}", dir.display());
     }
@@ -575,17 +574,6 @@ fn load(args: &[String]) {
     judge(r.answers, &r.errors);
 }
 
-/// Stops if an error came up in this game, which was told then, or if it stands still although there
-/// is `more` to play.
-fn fair(l: &convoke_engine::live::Live, more: bool) {
-    if l.went_wrong() {
-        stop("an error came up in the game");
-    }
-    if more && !l.is_over() {
-        stop("the game did not go on");
-    }
-}
-
 /// How fast one game goes with everything its players would be sent, and where the time goes.
 fn bench(args: &[String]) {
     let f = Flags::decks(args, &["--ai", "--skill", "--answers", "--secs", "--think"], &["--new", "--profile"]);
@@ -594,10 +582,28 @@ fn bench(args: &[String]) {
     let loaded = setting("LOADED").unwrap_or_else(|e| stop(&e));
     let until = std::time::Instant::now() + Duration::from_secs(f.num("--secs", 50));
     let prog = Program::new(&roots());
-    let print_loaded = || {
+    // Before what is told of so many answers: whether there was more to play.
+    let played = |n: u64| {
+        let more = n < most && std::time::Instant::now() < until;
+        if n == 0 {
+            stop("nobody was asked anything");
+        }
         if let Some(v) = &loaded {
             println!("files, classes, linked, methods, run: {:?}", prog.loaded());
             prog.read_files().iter().filter(|p| p.to_string_lossy().contains(v.as_str())).for_each(|p| println!("{}", p.display()));
+        }
+        more
+    };
+    // After it: what went wrong. An error was told when it came up.
+    let end = |mut live: convoke_engine::live::Live, more: bool| {
+        if profile {
+            println!("{}", live.vm().profile_text());
+        }
+        if live.went_wrong() {
+            stop("an error came up in the game");
+        }
+        if more && !live.is_over() {
+            stop("the game did not go on");
         }
     };
     let work = || {
@@ -606,17 +612,10 @@ fn bench(args: &[String]) {
         let config = server::Config::default();
         let start = diary::Start { rules: game::Rules::commander(seats.len()), seats, seed, secret: 1, room: config.room, think: f.num("--think", config.think), at: 0 };
         if f.has("--new") {
-            let (n, took, bytes, mut live) = caller::bench(&prog, &start, seed, most, until, profile).unwrap_or_else(|e| stop(&e));
-            let more = n < most && std::time::Instant::now() < until;
-            if n == 0 {
-                stop("nobody was asked anything");
-            }
-            print_loaded();
+            let (n, took, bytes, live) = caller::bench(&prog, &start, seed, most, until, profile).unwrap_or_else(|e| stop(&e));
+            let more = played(n);
             println!("{n} answers: {:.1} ms and {:.1} KB each; {:?}", took.as_secs_f64() * 1e3 / n as f64, bytes as f64 / 1024.0 / n as f64, convoke_engine::desk::spent());
-            if profile {
-                println!("{}", live.vm().profile_text());
-            }
-            return fair(&live, more);
+            return end(live, more);
         }
         let (b, mut live) = bots::bench(
             |send| {
@@ -628,20 +627,13 @@ fn bench(args: &[String]) {
             },
             seed, most, until,
         );
-        let more = b.answers < most && std::time::Instant::now() < until;
-        if b.answers == 0 {
-            stop("nobody was asked anything");
-        }
-        print_loaded();
+        let more = played(b.answers);
         let v: Vec<f64> = convoke_engine::live::VIEWS.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6).collect();
         let (ms, n) = (b.took.as_secs_f64() * 1e3, b.answers as f64);
         println!(
             "{} answers to turn {}{}: {:.1} ms each; of which {:.1} plain views, {:.1} views with what can be played, {:.1} writing them; {} views, {} KB an answer; {} objects; print {:016x}",
             b.answers, b.turn, if b.over { ", over" } else { "" }, ms / n, v[0] / n, v[1] / n, v[2] / n, v[3] * 1e6, b.bytes as usize / 1024 / n as usize, live.vm().heap.len(), b.print
         );
-        if profile {
-            println!("{}", live.vm().profile_text());
-        }
         #[cfg(feature = "count")]
         for calls in [false, true] {
             let mut all: Vec<_> = live.vm().counts.iter().filter(|c| c.0.starts_with('>') == calls).collect();
@@ -649,7 +641,7 @@ fn bench(args: &[String]) {
             println!("{} in all, an answer:", all.iter().map(|c| *c.1).sum::<u64>() / b.answers);
             all.iter().take(60).for_each(|c| println!("{:9} {}", c.1 / b.answers, c.0));
         }
-        fair(&live, more);
+        end(live, more);
     };
     deep(work);
 }

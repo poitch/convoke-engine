@@ -268,20 +268,24 @@ fn everything(run: &Run) -> Vec<String> {
     })());
 
     report("a player can skip to their next turn", (|| {
-        let e = t.until("a main phase", 40, main_phase)?;
-        let who = of(&e, "user").to_string();
-        let turn = e["data"]["gameView"]["turn"].as_i64().unwrap_or(0);
-        t.send(&who, "action", json!("PASS_PRIORITY_UNTIL_MY_NEXT_TURN"))?;
-        // Combat and forced choices still ask. Priority does not.
-        let e = t.until("their next priority", 45, |e| question(e) && (of(e, "user") == who && of(&e["data"], "message").starts_with("Play ") || left(&e["data"]["gameView"], &who)))?;
-        let v = &e["data"]["gameView"];
-        if left(v, &who) {
-            t.wire.events.push_front(e.clone());
-            return Ok(format!("not seen, as {who} lost before that, on turn {}", v["turn"]));
+        // Whoever does may lose before that, and then it is up to another.
+        for _ in 0..seats.len() {
+            let e = t.until("a main phase", 40, main_phase)?;
+            let who = of(&e, "user").to_string();
+            let turn = e["data"]["gameView"]["turn"].as_i64().unwrap_or(0);
+            t.send(&who, "action", json!("PASS_PRIORITY_UNTIL_MY_NEXT_TURN"))?;
+            // Combat and forced choices still ask. Priority does not.
+            let e = t.until("their next priority", 45, |e| question(e) && (of(e, "user") == who && of(&e["data"], "message").starts_with("Play ") || left(&e["data"]["gameView"], &who)))?;
+            let v = &e["data"]["gameView"];
+            if left(v, &who) {
+                t.wire.events.push_front(e.clone());
+                continue;
+            }
+            t.send(&who, "boolean", json!(false))?;
+            let on = v["turn"].as_i64().unwrap_or(0);
+            return if on > turn && of(v, "activePlayerId") == t.ids[&who] { Ok(format!("from turn {turn} to {on}")) } else { Err(format!("asked again on turn {on}, after turn {turn}: {}", e["data"]["message"])) };
         }
-        t.send(&who, "boolean", json!(false))?;
-        let on = v["turn"].as_i64().unwrap_or(0);
-        if on > turn && of(v, "activePlayerId") == t.ids[&who] { Ok(format!("from turn {turn} to {on}")) } else { Err(format!("asked again on turn {on}, after turn {turn}: {}", e["data"]["message"])) }
+        Err("everybody who did so lost before that".into())
     })());
 
     report("the watcher was kept up to date, and never saw a hand", (|| {

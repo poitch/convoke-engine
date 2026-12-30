@@ -132,18 +132,26 @@ pub fn replay(diary: &Path) -> Res<()> {
         Some(end) if end.success() => return Ok(()),
         _ => {}
     }
-    Err(reason(&all).into())
+    Err(reason(&all))
 }
 /// The first thing that `replay` found wrong, of all that it says.
-fn reason(all: &str) -> &str {
-    let is = |l: &&str| l.starts_with("after move") || l.starts_with("error: ") || l.contains(": GAME_ERROR ");
-    all.lines().find(is).or(all.lines().last()).unwrap_or("it says nothing")
+fn reason(all: &str) -> String {
+    let mut lines = all.lines().skip_while(|l| !(l.starts_with("after move") || l.starts_with("error: ") || l.contains(": GAME_ERROR ") || l.contains(PANICKED)));
+    match lines.next() {
+        // What happened is in the line after the one that says where.
+        Some(l) if l.contains(PANICKED) => format!("{l} {}", lines.next().unwrap_or_default()),
+        Some(l) => l.into(),
+        None => all.lines().last().unwrap_or("it says nothing").into(),
+    }
 }
+const PANICKED: &str = " panicked at ";
 
 /// Games have to be back by then. With computers in them that takes as long as those have thought.
 pub const RETURNS: Duration = Duration::from_secs(180);
-/// What is wrong if every game was over before the first kill.
-pub const NONE_ON: &str = "no game was on when the server was killed, so none could come back";
+/// What is wrong with something that needs a game to look at, if there is none any more.
+pub fn none_on(what: &str) -> String {
+    format!("{what}: every game was over by then, so none could come back")
+}
 /// How a game has ended whose table this took away, which is nothing its players hear.
 const TAKEN: &str = "its table was taken away";
 
@@ -385,13 +393,10 @@ fn short(v: &Value) -> String {
     v.to_string().chars().take(120).collect()
 }
 
-/// Makes a move in this game that the engine cannot survive. The game is to be as if it had not been
-/// made, and the others as if nothing had happened.
+/// Makes a move in this game that the engine cannot survive, once every game waits for somebody. The
+/// game is to be as if it had not been made, and the others as if nothing had happened.
 fn trip(hub: &mut Hub, server: &mut Server, what: &str, i: usize) -> Res<String> {
-    hub.settle()?;
-    let Some(q) = hub.games[i].asked.clone() else {
-        return if hub.games[i].is_played() { Ok(format!("not tried, since game {i} is over")) } else { Err(format!("game {i} waits for nobody: {:?}", hub.games[i].end)) };
-    };
+    let q = hub.games[i].asked.clone().ok_or_else(|| format!("game {i} waits for nobody: {:?}", hub.games[i].end))?;
     let (before, falls, user) = (hub.look()?, hub.games[i].falls, of(&q, "user").to_string());
     hub.wire.tell(json!({"op": "send", "user": user, "gameId": hub.games[i].id, "kind": "string", "value": format!("trip {what}")}))?;
     let mut starts = 0;
@@ -475,12 +480,11 @@ fn changed(before: &[Vec<Value>], after: &[Vec<Value>]) -> Vec<String> {
     out
 }
 
-/// Plays these tables and kills the server under them, `kills` times and once more at rest. Gives
-/// what went wrong.
-pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: PathBuf, threads: u64) -> Res<Vec<String>> {
-    let mut server = Server::start(&address()?, &serve("east", &dir, threads), None, false)?;
+/// Plays these tables and kills the server under them, `kills` times and once more at rest. What went
+/// wrong comes into `faults`, also if it cannot go on after that.
+pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: &Path, threads: u64) -> Res<()> {
+    let mut server = Server::start(&address()?, &serve("east", dir, threads), None, false)?;
     let mut hub = hub(server.dial()?, tables, seed)?;
-    let mut faults = vec![];
     for k in 0..=kills {
         let rest = k == kills;
         hub.play(play)?;
@@ -494,8 +498,8 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
             hub.play(Duration::from_millis(more))?;
         }
         let on = hub.games.iter().filter(|g| g.end.is_none()).count();
-        if k == 0 && on == 0 {
-            faults.push(NONE_ON.into());
+        if (k == 0 || rest) && on == 0 {
+            faults.push(none_on(&format!("kill {}", k + 1)));
         }
         server.kill();
         let down = Instant::now();
@@ -557,14 +561,21 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
     }
     if faults.is_empty() {
         hub.play(play)?;
-        for (what, of) in [("thread", 0), ("server", hub.games.len() - 1)] {
+        for what in ["thread", "server"] {
+            hub.settle()?;
+            // The first that is on, and then the last.
+            let mut on = (0..hub.games.len()).filter(|i| hub.games[*i].end.is_none());
+            let Some(of) = (if what == "thread" { on.next() } else { on.next_back() }) else {
+                faults.push(none_on(&format!("a move that brings down the {what}")));
+                continue;
+            };
             match trip(&mut hub, &mut server, what, of) {
                 Ok(more) => println!("a move that brings down the {what}: {more}"),
                 Err(e) => {
                     faults.push(format!("a move that brings down the {what}: {e}"));
                     if what == "server" {
                         // There may be nothing left to talk to.
-                        return Ok(faults);
+                        return Ok(());
                     }
                 }
             }
@@ -616,14 +627,14 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
     if shown > 0 {
         faults.push(format!("{shown} messages came of games whose tables were removed"));
     }
-    let (s, left) = (hub.wire.ask(json!({"op": "status"}))?, diaries(&dir, "east").len());
+    let (s, left) = (hub.wire.ask(json!({"op": "status"}))?, diaries(dir, "east").len());
     if s["tables"] != json!(0) || left > 0 {
         faults.push(format!("with every table removed there are {} tables and {left} diaries", s["tables"]));
     }
     if dir.join("engine-east/lost").exists() {
         faults.push(format!("a diary was given up, in {}", dir.join("engine-east/lost").display()));
     }
-    Ok(faults)
+    Ok(())
 }
 
 /// How an engine is started whose games are written down in this directory.
@@ -655,10 +666,9 @@ pub fn behind_router(dir: &Path, threads: u64, wait: u64) -> Res<(Vec<Server>, S
 
 /// Plays these tables on three engines behind a router, and takes down each part of that in turn.
 /// The players hold one connection, to the router, and are never told of the rest.
-pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, threads: u64) -> Res<Vec<String>> {
+pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: Duration, dir: &Path, threads: u64) -> Res<()> {
     const WAIT: u64 = 12;
-    let (mut engines, mut router, _) = behind_router(&dir, threads, WAIT)?;
-    let mut faults: Vec<String> = vec![];
+    let (mut engines, mut router, _) = behind_router(dir, threads, WAIT)?;
     let mut check = |ok: bool, what: String| {
         println!("{}  {what}", if ok { "ok  " } else { "FAIL" });
         if !ok {
@@ -912,7 +922,9 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     drop(direct);
 
     // It never comes back.
-    let last = on(&hub, "attic_2");
+    let last = some(&mut hub, &mut engines[2], "attic_2", 1)?;
+    let total = |hub: &Hub| hub.answered(&last).iter().sum::<usize>();
+    let before = total(&hub);
     engines[1].kill();
     let start = Instant::now();
     hub.play(Duration::from_millis(500))?;
@@ -923,17 +935,16 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     check(n == its.len() && start.elapsed().as_secs() >= WAIT, format!("west stays away, and {n} of {} games are said to be lost after {:.1?}", its.len(), start.elapsed()));
 
     // Its games may all be over by now, or end meanwhile, which the router hears of within a second.
-    let total = |hub: &Hub| hub.answered(&last).iter().sum::<usize>();
-    let (before, start) = (total(&hub), Instant::now());
+    let start = Instant::now();
     let (s, left, after) = loop {
         hub.play(Duration::from_millis(1000))?;
         let s = hub.wire.ask(json!({"op": "status"}))?;
         let (left, after) = (on(&hub, "attic_2").len(), total(&hub));
-        if s["games"] == json!(left) && (left == 0 || after > before) || start.elapsed() > RETURNS {
+        if s["games"] == json!(left) && after > before || start.elapsed() > RETURNS {
             break (s, left, after);
         }
     };
-    check((left == 0 || after > before) && s["up"] == json!(2) && s["games"] == json!(left), format!("attic_2 never noticed: {} answers in its {} games, and the router counts {} games on {} engines", after - before, last.len(), s["games"], s["up"]));
+    check(after > before && s["up"] == json!(2) && s["games"] == json!(left), format!("attic_2 never noticed: {} answers in its {} games, and the router counts {} games on {} engines", after - before, last.len(), s["games"], s["up"]));
     let others = hub.games.iter().enumerate().filter(|(i, g)| !meant.contains(i) && !g.is_played());
     let odd: Vec<String> = others.filter_map(|(i, g)| Some(format!("game {i}: {}", g.end.as_ref()?))).collect();
     check(odd.is_empty(), format!("no game was lost but those that were meant to be {odd:?}"));
@@ -943,7 +954,7 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     // An engine may also be given up while they answer.
     let odd: Vec<&String> = hub.refused.iter().filter(|e| ![router::AWAY, server::COMING, server::UNSEEN].contains(&e.as_str()) && !e.ends_with(", which has not come back")).collect();
     check(odd.is_empty(), format!("{} answers came at a bad moment, and no other was refused {odd:?}", hub.refused.len() - odd.len()));
-    Ok(faults)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -956,7 +967,10 @@ mod tests {
         for first in ["after move 3 the game is not what it was", "error: it broke", "ann: GAME_ERROR \"it broke\""] {
             assert_eq!(reason(&format!("said\n{first}\nerror: more\n{end}\n")), first);
         }
-        assert_eq!((reason(&format!("said\n{end}\n")), reason("")), (end, "it says nothing"));
+        // This is how a panic is told.
+        let panic = ["thread 'game' (71) panicked at src/desk.rs:8:5:", "it broke", "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"];
+        assert_eq!(reason(&format!("said\n\n{}\n", panic.join("\n"))), panic[..2].join(" "));
+        assert_eq!((&*reason(&format!("said\n{end}\n")), &*reason("")), (end, "it says nothing"));
     }
 
     /// Tables with so many answers each, and whether the game there was played to its end.

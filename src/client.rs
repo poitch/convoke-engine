@@ -67,6 +67,8 @@ impl Caller {
     }
     /// Asks for something and waits this long for the reply. The updates that come before it are kept.
     pub fn reply(&mut self, what: impl Into<What>, long: Duration) -> Res<proto::Reply> {
+        let what = what.into();
+        let name = format!("{what:?}").split('(').next().unwrap_or_default().to_string();
         let id = self.tell(what)?;
         let until = Instant::now() + long;
         while let Some(p) = self.packet(until)? {
@@ -76,7 +78,7 @@ impl Caller {
                 packet::What::Update(u) => self.updates.push_back(*u),
             }
         }
-        Err("no reply".into())
+        Err(format!("no reply to {name} within {long:?}"))
     }
 }
 

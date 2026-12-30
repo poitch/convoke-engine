@@ -1005,6 +1005,16 @@ mod tests {
     }
 
     #[test]
+    fn whoever_gets_no_reply_hears_what_to() {
+        let (at, engine) = engine(1, |r| matches!(r, What::Follow(_)).then_some(Odd::SayNothing));
+        let mut w = Caller::with(&at, "").unwrap();
+        let r = w.reply(proto::Follow { r#as: 1, game: "table 0".into(), ..Default::default() }, Duration::from_millis(100));
+        assert_eq!(r.unwrap_err(), "no reply to Follow within 100ms");
+        drop(w);
+        engine.join().unwrap();
+    }
+
+    #[test]
     fn a_game_is_stopped_once_there_is_a_server_again() {
         let (at, first) = engine(1, |r| matches!(r, What::Stop(_)).then_some(Odd::HangUp));
         let mut c = Crowd::sit(&at, "", &[two(), two()], 1).unwrap();
