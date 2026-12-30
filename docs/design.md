@@ -123,6 +123,7 @@ the same machine runs them, and each replacement has to keep them passing.
   them every second, and which games a client has it hears in passing. Losing one costs a
   client no more than dialling again. It remembers for an hour where it sent a request to
   begin a game, as whoever never heard the answer asks again and must not get a second game.
+  A request that was still waiting for one engine when another got the next goes there too.
   An engine that takes no new tables may say so before the router has asked again, and then
   the next one is tried.
 - A client has connections of its own, so an engine sees the same as without a router, and
@@ -132,7 +133,8 @@ the same machine runs them, and each replacement has to keep them passing.
   an engine, it hangs up on that engine for its clients too, on those that are older.
 - By the bridge's protocol the router reads which game or table a message is about, and from
   a few replies and events who hears of it from then on: that somebody sat down or got up,
-  that a game began, is over or gone, or that somebody watches or does not any more.
+  that a game began, is over, goes on after all or is gone, or that somebody watches or does
+  not any more.
 - When an engine goes down, a client of the bridge's protocol stays connected. What it asks
   about a game there is refused until the engine is back, with the advice to try again in a
   moment. Only a snapshot waits some seconds for that. The router then asks what has become

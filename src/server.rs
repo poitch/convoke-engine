@@ -102,6 +102,10 @@ const PROMPTS: &[&str] = &[
     "GAME_ASK", "GAME_TARGET", "GAME_SELECT", "GAME_CHOOSE_ABILITY", "GAME_CHOOSE_PILE", "GAME_CHOOSE_CHOICE", "GAME_PLAY_MANA", "GAME_PLAY_XMANA",
     "GAME_GET_AMOUNT", "GAME_GET_MULTI_AMOUNT", "GAME_UPDATE_AND_INFORM", "GAME_OVER",
 ];
+/// Whether an event shows somebody a game that is on. One that is over is shown by `GAME_OVER`.
+pub fn shows(method: &str) -> bool {
+    matches!(method, "GAME_INIT" | "GAME_UPDATE") || method != "GAME_OVER" && PROMPTS.contains(&method)
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -1877,6 +1881,8 @@ impl Server {
         let table = lock(&self.tables).get(id).filter(|t| t.keys.is_none()).cloned();
         match (t, table) {
             (Some(t), _) if t.keys.is_some() || t.is_for(&u).is_err() => reply(Ok(of_fate(fate::CLOSED))),
+            // They know how it ended, and are not shown that once more.
+            (Some(t), _) if r["over"] == true && t.over.load(Ordering::Relaxed) => reply(Ok(of_fate(fate::OVER))),
             (Some(t), _) => self.look(peer, &t, Waiting { since: Instant::now(), user: u, router: true, reply }),
             (None, Some(t)) if t.started.load(Ordering::Relaxed) => self.has_begun(peer, &t, u, reply),
             (None, Some(_)) => reply(Ok(of_fate(fate::ON))),
@@ -2281,8 +2287,12 @@ mod tests {
     }
     /// What a router is told of a game.
     fn fate_for(s: &Arc<Server>, user: &str, game: &str) -> String {
+        fate_by(s, 0, user, game, false)
+    }
+    /// The same by a connection of this number, and whether that user has heard of the end.
+    fn fate_by(s: &Arc<Server>, peer: u64, user: &str, game: &str, over: bool) -> String {
         let (said, done) = channel();
-        s.fate(0, &json!({"user": user, "gameId": game}), Box::new(move |r| said.send(r).unwrap()));
+        s.fate(peer, &json!({"user": user, "gameId": game, "over": over}), Box::new(move |r| said.send(r).unwrap()));
         let said: Value = serde_json::from_str(&done.recv().unwrap().unwrap()).unwrap();
         said["fate"].as_str().unwrap().into()
     }
@@ -2354,8 +2364,8 @@ mod tests {
         };
         assert_eq!(again(), ["ann", "bob", "eve", "max"]);
         // Ann and Bob play, and are shown the game for as long as there is one, though Bob gives it up.
-        for u in ["ann", "eve"] {
-            looks_on(&s, "stopWatching", u, &t);
+        for (u, said) in [("ann", json!({"done": true})), ("eve", json!({"done": true, "left": true}))] {
+            assert_eq!(looks_on(&s, "stopWatching", u, &t).0, said);
         }
         s.leave("bob".into(), t.clone(), false, Box::new(|r| assert!(r.is_ok())));
         assert_eq!(again(), ["ann", "bob", "max"]);
@@ -2396,6 +2406,31 @@ mod tests {
         settled(&s, &t);
         assert!(lock(&t.gone).iter().eq(["ann"]));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_router_that_asks_about_a_game_is_shown_it_if_its_connection_is_newer() {
+        let (s, t, game) = seated();
+        let first = overheard(&s);
+        s.callback(&t, "ann", "GAME_ASK", "{\"message\":\"a\"}");
+        t.told.store(s.newest(), Ordering::SeqCst);
+        lock(&first).clear();
+        let next = overheard(&s);
+        let heard = |x: &Mutex<Vec<Value>>| std::mem::take(&mut *lock(x)).iter().map(|e| (e["user"].clone(), e["method"].clone(), e["data"]["message"].clone())).collect::<Vec<_>>();
+        let asks = |peer: u64, over: bool| (fate_by(&s, peer, "ann", &game, over), heard(&first), heard(&next));
+        let of = |method: &str, text: &str| (json!("ann"), json!(method), json!(text));
+        // The one that was there has the question already, and so has the other after that.
+        for (peer, shown) in [(1, vec![]), (2, vec![of("GAME_ASK", "a")]), (2, vec![])] {
+            assert_eq!(asks(peer, false), (fate::ON.into(), vec![], shown), "{peer}");
+        }
+        // Whoever has heard that it is over is shown it if it is not, and only then.
+        t.told.store(1, Ordering::SeqCst);
+        assert_eq!(asks(2, true), (fate::ON.into(), vec![], vec![of("GAME_ASK", "a")]));
+        s.callback(&t, "ann", "GAME_OVER", "{\"message\":\"b\"}");
+        t.told.store(1, Ordering::SeqCst);
+        (heard(&first), heard(&next));
+        assert_eq!(asks(2, true), (fate::OVER.into(), vec![], vec![]));
+        assert_eq!(asks(2, false), (fate::OVER.into(), vec![], vec![of("GAME_OVER", "b")]));
     }
 
     #[test]
@@ -2659,8 +2694,12 @@ mod tests {
         let (more, new) = (ids::new(""), dir.join("engine/fates.new"));
         std::fs::create_dir(&new).unwrap();
         s.became(&more, fate::REMOVED);
+        let written = || std::fs::read_to_string(dir.join("engine/fates")).unwrap().lines().map(|l| l.split_once(' ').unwrap().0.to_string()).collect::<Vec<_>>();
+        // What was there still is.
+        assert_eq!(written(), [&removed, &left, &stopped].map(String::from));
         std::fs::remove_dir(&new).unwrap();
-        s.diaries.as_ref().unwrap().catch_up(&lock(&s.fates));
+        s.beat(&[]);
+        assert_eq!(written(), [&removed, &left, &stopped, &more].map(String::from));
         // The next one cannot read this diary.
         let unread = ids::new("");
         std::fs::create_dir(dir.join(format!("engine/{unread}.jsonl"))).unwrap();
@@ -2673,6 +2712,8 @@ mod tests {
         }
         assert_eq!(fates(&s, &[&removed, &left, &more, &old, &lost, &on]), [fate::REMOVED, fate::DROPPED, fate::REMOVED, fate::DROPPED, fate::LOST, fate::LOST]);
         assert_eq!(fates(&s, &[&ended, &stopped]), [fate::DROPPED, fate::DROPPED]);
+        // And what has become of these since is written over what was left there.
+        assert!([&old, &ended].iter().all(|g| written().contains(g)) && !new.exists(), "{:?}", written());
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(dir.join("engine/fates")).unwrap().permissions()) & 0o777, 0o600);
         // The one after that may, unless somebody ends the game.
@@ -2972,7 +3013,10 @@ mod tests {
             }
             assert_eq!(lock(&told).len(), 1);
             assert!(t.over.load(Ordering::Relaxed) && !t.away() && lock(&s.tables).is_empty());
-            let by_old = std::mem::take(&mut *lock(&said)).into_iter().filter(|e| e["method"] != TABLE_REMOVED).map(|e| format!("{} {} {}", e["user"], e["method"], e["data"]["message"]));
+            // Routers hear that it is gone, by the old protocol.
+            let (gone, by_old): (Vec<_>, Vec<_>) = std::mem::take(&mut *lock(&said)).into_iter().partition(|e| e["method"] == TABLE_REMOVED);
+            assert_eq!(gone.len(), t.keys.is_none() as usize);
+            let by_old = by_old.into_iter().map(|e| format!("{} {} {}", e["user"], e["method"], e["data"]["message"]));
             let mut all: Vec<String> = by_old.chain(lock(&heard).iter().map(|u| u.over.text.clone())).collect();
             all.sort();
             let want = match (removed, t.keys.is_some()) {

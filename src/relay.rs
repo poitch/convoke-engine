@@ -268,6 +268,12 @@ impl Relay {
             Place::Nowhere(why) => no(Code::CODE_FULL, why),
         }
     }
+    /// The same for a request that one engine is not to have after all.
+    fn start_again(self: &Arc<Relay>, id: u32, token: &str, body: &[u8]) {
+        if let Err(e) = self.start(id, token, body) {
+            say(&self.out, id, Err(e));
+        }
+    }
     /// Has an engine send no more of a game. That it has done so is not passed on. One that there is no
     /// connection to sends nothing.
     fn unfollow(&self, i: usize, game: u32) {
@@ -301,10 +307,7 @@ impl Relay {
                 // It was told so in the last second. There may be others.
                 self.router.closes(i);
                 drop(all);
-                if let Err(e) = self.start(r.id, token, body) {
-                    say(&self.out, r.id, Err(e));
-                }
-                return;
+                return self.start_again(r.id, token, body);
             }
             if let Some((game, was)) = all.answered(i, r.id, !r.error.is_set()) {
                 self.unfollow(was, game);
@@ -335,8 +338,8 @@ impl Relay {
             }
             l.is = Is::Opening(vec![]);
         }
-        if matches!(l.is, Is::Open(_)) {
-            self.router.sent(by.token(), i);
+        if matches!(l.is, Is::Open(_)) && !self.router.sends(by.token(), i) {
+            return no(Code::CODE_AWAY, "another engine was asked for the same meanwhile");
         }
         l.send(body)?;
         l.asked.push((id, by));
@@ -373,9 +376,13 @@ impl Relay {
             Is::Opening(first) => first,
             _ => vec![],
         };
-        l.asked.iter().for_each(|a| self.router.sent(a.1.token(), i));
-        first.iter().try_for_each(|b| l.send(b))?;
+        let (here, elsewhere): (Vec<_>, Vec<_>) = std::mem::take(&mut l.asked).into_iter().partition(|a| self.router.sends(a.1.token(), i));
+        l.asked = here;
+        let elsewhere: Vec<_> = elsewhere.into_iter().filter_map(|(id, by)| if let By::Host(token, body) = by { Some((id, token, body)) } else { None }).collect();
+        let sent = first.iter().filter(|b| elsewhere.iter().all(|x| x.2 != **b)).try_for_each(|b| l.send(b));
         drop(l);
+        elsewhere.iter().for_each(|(id, token, body)| self.start_again(*id, token, body));
+        sent?;
         let pass = move || {
             me.pass(i, from, &own);
             let _ = own.shutdown(Shutdown::Both);
@@ -498,11 +505,18 @@ mod tests {
         (c, heard)
     }
     fn client_that(hears: impl Fn(packet::What) + Send + Sync + 'static) -> Arc<Relay> {
+        client_of(1, hears)
+    }
+    fn client_of(engines: usize, hears: impl Fn(packet::What) + Send + Sync + 'static) -> Arc<Relay> {
         let out: Out = Arc::new(move |b| hears(Packet::decode_from_slice(&b[4..]).unwrap().what.unwrap()));
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let socket = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-        let router = Arc::new(Router::of(vec!["127.0.0.1:1".into()], None, Duration::from_secs(60)));
-        Arc::new(Relay { router, out, socket, hello: Default::default(), lines: vec![Default::default()], follows: Default::default() })
+        let router = Arc::new(Router::of(vec!["127.0.0.1:1".into(); engines], None, Duration::from_secs(60)));
+        Arc::new(Relay { router, out, socket: pair().0, hello: Default::default(), lines: (0..engines).map(|_| Default::default()).collect(), follows: Default::default() })
+    }
+    /// A connection, and its other end.
+    fn pair() -> (TcpStream, TcpStream) {
+        let on = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let one = TcpStream::connect(on.local_addr().unwrap()).unwrap();
+        (one, on.accept().unwrap().0)
     }
 
     #[test]
@@ -579,6 +593,45 @@ mod tests {
         }
         assert!(lock(&c.lines[0]).asked.is_empty());
         assert_eq!(lock(&heard).iter().map(|r| r.error.text.clone()).collect::<Vec<_>>(), ["it says no", "no engine takes new tables now"]);
+    }
+
+    #[test]
+    fn a_game_that_another_engine_was_asked_for_meanwhile_does_not_begin_here_too() {
+        for again in [true, false] {
+            let answers: Arc<Mutex<Vec<packet::What>>> = Default::default();
+            let to = answers.clone();
+            let c = client_of(2, move |what| lock(&to).push(what));
+            for (i, name) in ["a", "b"].iter().enumerate() {
+                c.router.heard(i, serde_json::json!({"name": name, "closing": false, "threads": 1})).unwrap();
+            }
+            // One engine takes long to answer, and three requests wait for it.
+            let body = |id: u32| Request { id, ..Default::default() }.encode_to_vec();
+            assert_eq!(c.router.start("one"), Place::At(0));
+            let asked = vec![(1, By::Client), (2, By::Host("one".into(), body(2))), (3, By::Host("two".into(), body(3)))];
+            *lock(&c.lines[0]) = Line { is: Is::Opening([1, 2, 3].map(body).into()), asked, own: 0 };
+            lock(&c.lines[1]).is = Is::Opening(vec![]);
+            // The host asks for a game once more, by another connection that cannot be made. Then the next time
+            // it may be the other engine's, and somebody else has asked that one.
+            c.router.forget("one", None);
+            if again {
+                c.router.closes(0);
+                assert_eq!(c.router.start("one"), Place::At(1));
+            }
+            let (to, mut engine) = pair();
+            c.opened(0, BufReader::new(to.try_clone().unwrap()), to).unwrap();
+            let waits = |i: usize| lock(&c.lines[i]).asked.iter().map(|a| a.0).collect::<Vec<_>>();
+            let (here, there) = if again { (vec![1, 3], vec![2]) } else { (vec![1, 2, 3], vec![]) };
+            assert_eq!((waits(0), waits(1)), (here.clone(), there.clone()));
+            let Is::Opening(first) = &lock(&c.lines[1]).is else { panic!("it was not to be made") };
+            assert_eq!(*first, there.into_iter().map(body).collect::<Vec<_>>());
+            // Nor is it sent there now that there is a connection.
+            let late = c.give(0, 4, By::Host("one".into(), body(4)), &body(4));
+            assert_eq!(late.map_err(|e| e.code), if again { Err(Code::CODE_AWAY) } else { Ok(false) });
+            engine.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let got = here.iter().copied().chain((!again).then_some(4)).map(|_| request(&read(&mut engine, 1 << 20).unwrap().unwrap()).unwrap().id);
+            assert_eq!(got.collect::<Vec<_>>(), if again { here } else { vec![1, 2, 3, 4] });
+            assert!(lock(&answers).is_empty());
+        }
     }
 
     #[test]
