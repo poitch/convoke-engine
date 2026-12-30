@@ -39,7 +39,7 @@ pub const LOST: &str = "The game server went down and this game was lost";
 pub const ENDED: &str = "This game is over";
 /// An engine that does not say what has become of a game is asked again after this.
 const AGAIN: Duration = Duration::from_secs(5);
-/// What was sent on a connection before it was lost has been read after this.
+/// What an engine sent on a connection before it hung up has been read after this.
 const READ: Duration = Duration::from_secs(1);
 /// What is said at a table that an engine does not have any more, or will not have again.
 const NO_TABLE: &str = "This table is gone";
@@ -49,9 +49,10 @@ struct Seen {
     /// Its name, once it has said it.
     name: Option<String>,
     up: bool,
-    /// When the router's own connection to it was last lost. Those of clients that are older are not to be
-    /// trusted: a machine that lost its power does not hang up, and once it is back it does not know them.
-    parted: Option<Instant>,
+    /// When the router's own connection to it was last lost, and how long there may be something to be read
+    /// after that. Those of clients that are older are not to be trusted: a machine that lost its power does
+    /// not hang up, and once it is back it does not know them.
+    parted: Option<(Instant, Duration)>,
     /// When it came up or went down.
     since: Instant,
     /// Every reason there was since then not to use it, the latest last.
@@ -141,17 +142,13 @@ impl Router {
             Ok(w) => w,
             Err(why) => return End::Down(why),
         };
-        let parted = |end| {
-            lock(&e.seen).parted = Some(Instant::now());
-            end
-        };
         loop {
             let given = e.given.load(Ordering::SeqCst);
             let until = Instant::now() + Duration::from_secs(SILENT);
             let status = match wire.tell(json!({"op": "status"})).and_then(|_| wire.read(until)) {
                 Ok(Some(mut r)) => r["result"].take(),
-                Ok(None) => return parted(End::Silent),
-                Err(_) => return parted(End::Closed),
+                Ok(None) => return self.parted(i, End::Silent),
+                Err(_) => return self.parted(i, End::Closed),
             };
             if let Err(why) = self.heard(i, status) {
                 return End::Down(why);
@@ -159,9 +156,16 @@ impl Router {
             e.given.fetch_sub(given, Ordering::SeqCst);
             // Nothing comes by itself. It is read all the same, to know at once when the engine hangs up.
             if wire.read(Instant::now() + Duration::from_secs(1)).is_err() {
-                return parted(End::Closed);
+                return self.parted(i, End::Closed);
             }
         }
+    }
+    /// The router's own connection to this engine is lost.
+    fn parted(&self, i: usize, end: End) -> End {
+        // Whoever waits for one that says nothing any more has waited long enough.
+        let read = if matches!(end, End::Silent) { Duration::ZERO } else { READ };
+        lock(&self.engines[i].seen).parted = Some((Instant::now(), read));
+        end
     }
     /// The engine at this address has answered. Fails if it is of no use.
     pub fn heard(&self, i: usize, status: Value) -> Result<(), String> {
@@ -364,7 +368,7 @@ impl Router {
     }
     /// Whether a client's connection of that age is from before the router lost its own to this engine.
     pub fn is_stale(&self, i: usize, began: Instant) -> bool {
-        lock(&self.engines[i].seen).parted.is_some_and(|at| began < at && at.elapsed() > READ)
+        lock(&self.engines[i].seen).parted.is_some_and(|(at, read)| began < at && at.elapsed() >= read)
     }
 
     /// Answers clients once it has tried every engine, as it would send them away for nothing.
@@ -1265,7 +1269,7 @@ mod tests {
         let (to, _engine) = pair();
         lock(&c.lines[0]).out = Some(to);
         let is_cut = |began: Option<Instant>, parted: Option<Instant>| {
-            (lock(&c.lines[0]).began, lock(&c.router.engines[0].seen).parted) = (began, parted);
+            (lock(&c.lines[0]).began, lock(&c.router.engines[0].seen).parted) = (began, parted.map(|at| (at, READ)));
             c.tick();
             let l = lock(&c.lines[0]);
             let mut at = l.out.as_ref().unwrap();
@@ -1277,6 +1281,14 @@ mod tests {
         assert!(!is_cut(ago(9000), ago(1)));
         // The engine has answered since, which says nothing of this one.
         assert!(is_cut(ago(9000), ago(5000)));
+        // There is nothing to be read from one that is silent, and somebody may be waiting for it.
+        let is_stale = |end: End| {
+            let before = Instant::now();
+            std::thread::sleep(Duration::from_millis(1));
+            c.router.parted(0, end);
+            (c.router.is_stale(0, before), c.router.is_stale(0, Instant::now()))
+        };
+        assert_eq!((is_stale(End::Closed), is_stale(End::Silent)), ((false, false), (true, false)));
     }
 
     #[test]
@@ -1305,7 +1317,7 @@ mod tests {
         assert!(matches!(hears(json!({"name": "a"})), End::Closed));
         // That is known at once, and not when it is next asked: what connects to it from then on is fine.
         assert!(before.elapsed() < Duration::from_secs(1));
-        assert!(r.is_up(0) && lock(&r.engines[0].seen).parted.is_some_and(|at| before < at));
+        assert!(r.is_up(0) && lock(&r.engines[0].seen).parted.is_some_and(|(at, _)| before < at));
     }
 
     #[test]
