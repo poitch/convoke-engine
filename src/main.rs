@@ -45,11 +45,7 @@ fn serve(args: &[String]) -> Result<(), String> {
         return Err("an engine's name is up to 32 letters, digits, dashes and underscores".into());
     }
     flags::trials()?;
-    config.key = setting("ENGINE_KEY")?;
-    config.players = flags::is_on("ENGINE_PLAYERS", setting("ENGINE_PLAYERS")?.as_deref())?;
-    if config.players && config.key.is_none() {
-        return Err("with ENGINE_PLAYERS=1 set ENGINE_KEY too: without it, whoever comes to play may do all that you may".into());
-    }
+    (config.key, config.players) = flags::keys(setting("ENGINE_KEY")?, setting("ENGINE_PLAYERS")?.as_deref())?;
     config.diary = f.text("--diary", "ENGINE_DIARY")?.map(PathBuf::from);
     config.keep = f.has("--keep");
     if config.keep && config.diary.is_none() {
@@ -96,13 +92,15 @@ fn route(args: &[String]) -> Result<(), String> {
     let mut to: Vec<String> = args.iter().take_while(|a| !a.starts_with("--")).cloned().collect();
     let f = Flags::new(&args[to.len()..], &["--port", "--wait"], &[])?;
     if to.is_empty() {
-        to = setting("ENGINES")?.unwrap_or_default().split([',', ' ']).filter(|a| !a.is_empty()).map(String::from).collect();
+        to.extend(setting("ENGINES")?);
     }
+    let to = flags::engines(&to)?;
     if to.is_empty() {
         return Err("name the engines: convoke-engine route <host:port>...".into());
     }
     let wait = f.number("--wait", "")?.unwrap_or(600);
-    let key = setting("ENGINE_KEY")?;
+    // Who may come is for the engines to say. A setting that they would refuse is refused here too.
+    let (key, _) = flags::keys(setting("ENGINE_KEY")?, setting("ENGINE_PLAYERS")?.as_deref())?;
     let (on, at) = listen("router", place(&f)?, key.is_some())?;
     println!("[router] listening on {at}, in front of {}", to.join(", "));
     router::Router::new(to, key, Duration::from_secs(wait)).listen(on);

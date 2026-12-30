@@ -159,9 +159,12 @@ goes to the engine that is least busy, and stays there.
   router, dials again and follows their games again, as after any lost connection. Everybody
   else stays connected, and what they ask of that engine is refused until it is back. By the
   bridge's protocol nobody has to do anything. If the engine stays away for ten minutes
-  (`--wait secs`), or has lost a game when it comes back, players hear that the game is lost.
-- **The router goes down:** start it again. That is also how to add an engine. All it forgets
-  is which engine it lately asked to begin a game, in case somebody asks for the same game again.
+  (`--wait secs`), or has lost a game when it comes back, players hear that the game is lost, or
+  that their table is gone if its match had not started.
+- **The router goes down:** start it again. That is also how to add an engine. It forgets which
+  engine it lately asked to begin a game, in case somebody asks for the same game again, and
+  how long an engine has been away: the ten minutes begin anew, and until it is back
+  `status` does not know its name.
 - **Upgrading:** one engine after the other, as above. `drain` is asked of the engine itself
   (`--at east.lan:17200`), and the router sends new tables to the others meanwhile. The router's own
   `status` shows every engine, and why one of them is not in use.
@@ -183,7 +186,8 @@ goes to the engine that is least busy, and stays there.
 | `drain` | have an engine take no new tables, `--at host:port`; `--undo` |
 
 `status` and `drain` ask the engine at `BRIDGE_HOST` and `BRIDGE_PORT` unless there is an `--at`. What
-`serve` cannot make sense of, on the command line or in the environment, keeps it from starting.
+`serve` or `route` cannot make sense of, on the command line or in the environment, keeps it from
+starting.
 
 For finding mistakes in the engine, `CHECK=1` runs the Java behind each shortcut of `src/vm/fast.rs` as
 well, and stops where the two differ. `STRESS=20000` packs a game away and takes it out again each time

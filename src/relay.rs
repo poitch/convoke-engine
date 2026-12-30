@@ -131,12 +131,7 @@ impl Follows {
 }
 /// Which game an update is of, by the client's number. Nothing more of it is read.
 fn game_of(packet: &[u8]) -> Option<u32> {
-    let varint = |b: &mut &[u8]| -> Option<u32> {
-        let n = b.iter().position(|x| *x < 128).filter(|n| *n < 5)?;
-        let v = b[..=n].iter().rev().fold(0u64, |v, x| v << 7 | (x & 127) as u64);
-        *b = &b[n + 1..];
-        u32::try_from(v).ok()
-    };
+    let varint = |b: &mut &[u8]| buffa::encoding::decode_varint(b).ok().and_then(|v| u32::try_from(v).ok());
     // The update is the packet's second field, and the game the first of the update's.
     let mut b = packet.strip_prefix(&[18])?;
     varint(&mut b)?;
@@ -221,7 +216,6 @@ fn away<E: std::fmt::Display>(e: E) -> Refused {
 impl Relay {
     fn handle(self: &Arc<Relay>, r: Request, raw: &[u8], host: bool) -> Result<Option<Option<reply::What>>, Refused> {
         let of = |id: &str| match self.router.find(id) {
-            Place::At(i) if self.router.has_lost(i) => no(Code::CODE_NO_GAME, "the engine this game was on has not come back"),
             Place::At(i) => Ok(i),
             Place::Unknown => no(Code::CODE_AWAY, "the engine this game is on is not up"),
             Place::Nowhere(why) => no(Code::CODE_NO_GAME, why),
@@ -270,7 +264,7 @@ impl Relay {
     fn start(self: &Arc<Relay>, id: u32, token: &str, body: &[u8]) -> Result<(), Refused> {
         match self.router.start(token) {
             Place::At(i) => self.forward(i, id, By::Host(token.into(), body.into()), body),
-            Place::Unknown => no(Code::CODE_AWAY, "the engine it may have begun on is not up, or none is"),
+            Place::Unknown => no(Code::CODE_AWAY, "the engine it may have begun on is not up, or none is that takes new games"),
             Place::Nowhere(why) => no(Code::CODE_FULL, why),
         }
     }
@@ -419,7 +413,7 @@ impl Relay {
         }
         Ok((w, from, s))
     }
-    /// Hands on what this engine sends until it hangs up or falls silent.
+    /// Hands on what this engine sends until it hangs up, or may have done so unheard.
     fn pass(self: &Arc<Relay>, i: usize, mut from: BufReader<TcpStream>, socket: &TcpStream) {
         let began = Instant::now();
         loop {
@@ -427,7 +421,7 @@ impl Relay {
                 let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
                 match from.fill_buf() {
                     Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
-                        if self.router.is_silent(i, began) {
+                        if self.router.is_stale(i, began) {
                             return;
                         }
                         continue;
@@ -497,14 +491,37 @@ mod tests {
     fn client() -> (Arc<Relay>, Arc<Mutex<Vec<Reply>>>) {
         let heard: Arc<Mutex<Vec<Reply>>> = Default::default();
         let to = heard.clone();
-        let out: Out = Arc::new(move |b| match Packet::decode_from_slice(&b[4..]).unwrap().what {
-            Some(packet::What::Reply(r)) => lock(&to).push(*r),
+        let c = client_that(move |what| match what {
+            packet::What::Reply(r) => lock(&to).push(*r),
             _ => panic!("no reply"),
         });
+        (c, heard)
+    }
+    fn client_that(hears: impl Fn(packet::What) + Send + Sync + 'static) -> Arc<Relay> {
+        let out: Out = Arc::new(move |b| hears(Packet::decode_from_slice(&b[4..]).unwrap().what.unwrap()));
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let socket = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let router = Arc::new(Router::of(vec!["127.0.0.1:1".into()], None, Duration::from_secs(60)));
-        (Arc::new(Relay { router, out, socket, hello: Default::default(), lines: vec![Default::default()], follows: Default::default() }), heard)
+        Arc::new(Relay { router, out, socket, hello: Default::default(), lines: vec![Default::default()], follows: Default::default() })
+    }
+
+    #[test]
+    fn an_update_is_for_whoever_follows_that_game_there() {
+        let heard: Arc<Mutex<Vec<(u32, u32)>>> = Default::default();
+        let to = heard.clone();
+        let c = client_that(move |what| match what {
+            packet::What::Update(u) => lock(&to).push((u.game, u.n)),
+            _ => panic!("no update"),
+        });
+        let sends = |i: usize, game: u32, n: u32| c.hand_on(i, &Packet { what: Some(packet::What::from(Update { game, n, ..Default::default() })), ..Default::default() }.encode_to_vec());
+        lock(&c.follows).ask(1, 7, 0);
+        sends(0, 7, 1);
+        assert_eq!(lock(&c.follows).answered(0, 1, true), None);
+        // The game it is of, one that it does not follow, and what another engine calls the same.
+        for (n, (i, game)) in [(0, 7), (0, 8), (1, 7), (0, 7)].into_iter().enumerate() {
+            sends(i, game, n as u32 + 2);
+        }
+        assert_eq!(*lock(&heard), [(7, 2), (7, 5)]);
     }
 
     #[test]

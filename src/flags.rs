@@ -66,6 +66,39 @@ pub fn is_on(name: &str, it: Option<&str>) -> Res<bool> {
     }
 }
 
+/// The key that hosts say, and whether players may come without it. Without a key everybody is a host.
+pub fn keys(key: Option<String>, players: Option<&str>) -> Res<(Option<String>, bool)> {
+    let players = is_on("ENGINE_PLAYERS", players)?;
+    if players && key.is_none() {
+        return Err("with ENGINE_PLAYERS=1 set ENGINE_KEY too: without it, whoever comes to play may do all that you may".into());
+    }
+    Ok((key, players))
+}
+/// The addresses of engines, with commas or spaces between them.
+pub fn engines(said: &[String]) -> Res<Vec<String>> {
+    let mut all: Vec<String> = vec![];
+    for part in said.iter().flat_map(|s| s.split(',')) {
+        if part.trim().is_empty() {
+            return Err("one of the engines' addresses is empty".into());
+        }
+        for a in part.split_whitespace() {
+            // One of version 6 is a number in brackets. No name has any of these in it.
+            let port = match a.parse::<std::net::SocketAddr>() {
+                Ok(a) => a.port(),
+                Err(_) => a.rsplit_once(':').filter(|(host, _)| !host.is_empty() && !host.contains([':', '/', '[', ']'])).and_then(|x| x.1.parse().ok()).unwrap_or(0),
+            };
+            if port == 0 {
+                return Err(format!("{a:?} is not the address of an engine, as in east.lan:17200"));
+            }
+            if all.iter().any(|b| a == b) {
+                return Err(format!("{a} is there twice"));
+            }
+            all.push(a.into());
+        }
+    }
+    Ok(all)
+}
+
 /// What an engine is told that is to find mistakes in itself: CHECK=1, and STRESS=n.
 pub fn trials() -> Res<(bool, usize)> {
     Ok((is_on("CHECK", setting("CHECK")?.as_deref())?, Flags(&[]).number("", "STRESS")?.unwrap_or(0)))
@@ -87,6 +120,27 @@ pub fn near(host: &str, port: u16) -> String {
 mod tests {
     use super::*;
     use std::num::NonZeroUsize;
+
+    #[test]
+    fn engines_have_addresses() {
+        let all = |said: &[&str]| engines(&said.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let two = Ok(vec!["east.lan:17200".to_string(), "[::1]:17201".into()]);
+        for said in [&["east.lan:17200", "[::1]:17201"][..], &["east.lan:17200,[::1]:17201"], &["east.lan:17200, [::1]:17201"], &["east.lan:17200 [::1]:17201"]] {
+            assert_eq!(all(said), two, "{said:?}");
+        }
+        assert_eq!(all(&[]), Ok(vec![]));
+        for said in ["", " ", ",west:1", "east:1,,west:1", "east.lan", "east:", ":17200", "east:0", "east:70000", "::1:17200", "[::1:17200", "[east]:17200", "[::1]:0", "http://east:17200", "east/x:17200", "east:1 east:1"] {
+            assert!(all(&[said]).is_err(), "{said:?}");
+        }
+        assert!(all(&["", "west:17200"]).is_err());
+    }
+
+    #[test]
+    fn players_only_come_without_a_key_where_there_is_one() {
+        let key = || Some("the key".to_string());
+        assert_eq!((keys(key(), Some("1")), keys(key(), None), keys(None, Some("0"))), (Ok((key(), true)), Ok((key(), false)), Ok((None, false))));
+        assert!(keys(None, Some("1")).is_err() && keys(key(), Some("yes")).is_err());
+    }
 
     #[test]
     fn a_flag_that_makes_no_sense_is_refused() {

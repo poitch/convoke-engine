@@ -2,14 +2,15 @@
 //! not know there are more.
 //!
 //! A new table goes to the engine with the most to spare. Everything about a table or a game goes
-//! where its id says it is. Nothing is kept here that is not also with an engine or the client, so
-//! a router can be stopped and started at any time. The one exception is where a game was started
-//! last, for a host that has to ask again.
+//! where its id says it is. A router can be stopped and started at any time, as what matters is with the
+//! engines and the clients. What it forgets is how long an engine has been away, and where it was before
+//! another took its address, so that a game is waited for anew; and where a game was started last, for a
+//! host that has to ask again.
 //!
 //! By the bridge's protocol each client has its own connection to each engine, and is not cut off
 //! when one goes down: the router waits for the engine, asks it what has become of every game, which
-//! also has it show the open questions again, and tells the players of one that is lost. For the
-//! engine's own protocol see `relay`.
+//! also has it show the open questions again, and tells the players of one that is lost. It does the same
+//! for tables whose match has not started. For the engine's own protocol see `relay`.
 use crate::desk::{lock, Out};
 use crate::door;
 use crate::game;
@@ -38,14 +39,19 @@ pub const LOST: &str = "The game server went down and this game was lost";
 pub const ENDED: &str = "This game is over";
 /// An engine that does not say what has become of a game is asked again after this.
 const AGAIN: Duration = Duration::from_secs(5);
+/// What was sent on a connection before it was lost has been read after this.
+const READ: Duration = Duration::from_secs(1);
+/// What is said at a table that an engine does not have any more, or will not have again.
+const NO_TABLE: &str = "This table is gone";
 
 /// What is known of an engine.
 struct Seen {
     /// Its name, once it has said it.
     name: Option<String>,
     up: bool,
-    /// It went down without hanging up, as a machine does that lost its power.
-    silent: bool,
+    /// When the router's own connection to it was last lost. Those of clients that are older are not to be
+    /// trusted: a machine that lost its power does not hang up, and once it is back it does not know them.
+    parted: Option<Instant>,
     /// When it came up or went down.
     since: Instant,
     /// Every reason there was since then not to use it, the latest last.
@@ -109,13 +115,13 @@ impl Router {
         for i in 0..r.engines.len() {
             let r = r.clone();
             std::thread::spawn(move || loop {
-                let (silent, why) = match r.follow(i) {
+                let why = match r.follow(i) {
                     // It may be back already. If it is not, that is the next thing to be known.
                     End::Closed => continue,
-                    End::Silent => (true, format!("nothing was heard of it for {SILENT} seconds")),
-                    End::Down(why) => (false, why),
+                    End::Silent => format!("nothing was heard of it for {SILENT} seconds"),
+                    End::Down(why) => why,
                 };
-                r.down(i, silent, why);
+                r.down(i, why);
                 std::thread::sleep(Duration::from_millis(250));
             });
         }
@@ -123,7 +129,7 @@ impl Router {
     }
     /// Without following any of them yet.
     pub fn of(engines: Vec<String>, key: Option<String>, wait: Duration) -> Router {
-        let seen = || Mutex::new(Seen { name: None, up: false, silent: false, since: Instant::now(), why: vec![], status: Value::Null });
+        let seen = || Mutex::new(Seen { name: None, up: false, parted: None, since: Instant::now(), why: vec![], status: Value::Null });
         let engines = engines.into_iter().map(|at| Engine { at, seen: seen(), given: AtomicUsize::new(0) }).collect();
         let messages = AtomicU64::new(crate::live::now() * 1_000_000);
         Router { engines, key, wait, naming: Mutex::new(()), ousted: Default::default(), started: Default::default(), clients: AtomicUsize::new(0), began: Instant::now(), messages }
@@ -135,19 +141,26 @@ impl Router {
             Ok(w) => w,
             Err(why) => return End::Down(why),
         };
+        let parted = |end| {
+            lock(&e.seen).parted = Some(Instant::now());
+            end
+        };
         loop {
             let given = e.given.load(Ordering::SeqCst);
             let until = Instant::now() + Duration::from_secs(SILENT);
             let status = match wire.tell(json!({"op": "status"})).and_then(|_| wire.read(until)) {
                 Ok(Some(mut r)) => r["result"].take(),
-                Ok(None) => return End::Silent,
-                Err(_) => return End::Closed,
+                Ok(None) => return parted(End::Silent),
+                Err(_) => return parted(End::Closed),
             };
             if let Err(why) = self.heard(i, status) {
                 return End::Down(why);
             }
             e.given.fetch_sub(given, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_secs(1));
+            // Nothing comes by itself. It is read all the same, to know at once when the engine hangs up.
+            if wire.read(Instant::now() + Duration::from_secs(1)).is_err() {
+                return parted(End::Closed);
+            }
         }
     }
     /// The engine at this address has answered. Fails if it is of no use.
@@ -169,7 +182,7 @@ impl Router {
         }
         let new = !s.up;
         if new {
-            (s.up, s.silent, s.since, s.why) = (true, false, Instant::now(), vec![]);
+            (s.up, s.since, s.why) = (true, Instant::now(), vec![]);
         }
         (s.name, s.status) = (Some(name.clone()), status);
         drop((s, one));
@@ -179,11 +192,11 @@ impl Router {
         Ok(())
     }
     /// The engine at this address cannot be used. That is said once for every reason, until it is up again.
-    fn down(&self, i: usize, silent: bool, why: String) {
+    fn down(&self, i: usize, why: String) {
         let e = &self.engines[i];
         let mut s = lock(&e.seen);
         if s.up {
-            (s.up, s.silent, s.since) = (false, silent, Instant::now());
+            (s.up, s.since) = (false, Instant::now());
         }
         let known = s.why.iter().position(|w| *w == why).map(|n| s.why.remove(n)).is_some();
         s.why.push(why.clone());
@@ -195,7 +208,7 @@ impl Router {
     }
 
     /// The engine that has this table or game. If two addresses have had it, the one that is up, or that
-    /// was last.
+    /// was last. One that has been away for too long will not have it again.
     pub fn find(&self, id: &str) -> Place {
         let Some(name) = ids::engine(id) else { return Place::Nowhere(format!("no table or game {id}")) };
         match self.named(name) {
@@ -217,18 +230,21 @@ impl Router {
         }
         let ousted = lock(&self.ousted).get(name).copied().filter(|last| last.elapsed() < self.wait);
         match down {
-            // Unless it had moved on from there, and lost the next address to another since.
-            Some((since, i)) if ousted.is_none_or(|last| last < since) => Place::At(i),
-            None if !unknown && ousted.is_none() => Place::Nowhere(format!("{}, which is not one of these", ids::called(name))),
-            _ => Place::Unknown,
+            // It had moved on from there, and lost the next address to another since.
+            Some((since, _)) if ousted.is_some_and(|last| last >= since) => Place::Unknown,
+            Some((since, i)) if since.elapsed() < self.wait => Place::At(i),
+            Some(_) => Place::Nowhere(format!("{}, which has not come back", ids::called(name))),
+            None if unknown || ousted.is_some() => Place::Unknown,
+            None => Place::Nowhere(format!("{}, which is not one of these", ids::called(name))),
         }
     }
     /// The engine with the most to spare, among those that can be reached.
     pub fn choose(&self, table: bool, reached: impl Fn(usize) -> bool) -> Place {
-        let (mut best, mut closing) = (None, false);
+        let (mut best, mut closing, mut away) = (None, false, false);
         for (i, e) in self.engines.iter().enumerate() {
             // Asked first, as that can take a while and everybody needs what comes next.
             if !self.is_up(i) || !reached(i) {
+                away |= !self.has_lost(i);
                 continue;
             }
             let s = lock(&e.seen);
@@ -246,7 +262,8 @@ impl Router {
         }
         match best {
             Some((_, i)) => Place::At(i),
-            None if closing => Place::Nowhere("no engine takes new tables now".into()),
+            // Unless one may do so in a moment.
+            None if closing && !away => Place::Nowhere("no engine takes new tables now".into()),
             None => Place::Unknown,
         }
     }
@@ -298,9 +315,8 @@ impl Router {
         let mut all = lock(&self.started);
         all.retain(|_, s| s.at.elapsed() < STARTED);
         match all.get(token).map(|s| self.named(&s.to)) {
-            Some(Place::At(i)) if !self.has_lost(i) => return Place::At(i),
-            Some(Place::Unknown) => return Place::Unknown,
-            _ => {}
+            Some(Place::Nowhere(_)) | None => {}
+            Some(place) => return place,
         }
         let place = self.choose(true, |_| true);
         if let Place::At(i) = place {
@@ -335,14 +351,13 @@ impl Router {
         }
     }
     /// Whether an engine has been away for so long that its games will not come back.
-    pub fn has_lost(&self, i: usize) -> bool {
+    fn has_lost(&self, i: usize) -> bool {
         let s = lock(&self.engines[i].seen);
         !s.up && s.since.elapsed() > self.wait
     }
-    /// Whether a connection of that age is to an engine that went silent since.
-    pub fn is_silent(&self, i: usize, began: Instant) -> bool {
-        let s = lock(&self.engines[i].seen);
-        s.silent && began < s.since
+    /// Whether a client's connection of that age is from before the router lost its own to this engine.
+    pub fn is_stale(&self, i: usize, began: Instant) -> bool {
+        lock(&self.engines[i].seen).parted.is_some_and(|at| began < at && at.elapsed() > READ)
     }
 
     /// Answers clients once it has tried every engine, as it would send them away for nothing.
@@ -400,27 +415,45 @@ enum Asked {
     Client(Instant, Value),
     /// The router's own, whatever comes of it.
     Quiet,
-    /// The router's own: what has become of this game, for this user, while the engine was not to be heard.
+    /// The router's own: what has become of this game or table, for this user, while the engine was not to be
+    /// heard.
     Check(String, String),
 }
 #[derive(Default)]
 struct Line {
     out: Option<TcpStream>,
+    /// What the engine was called when this was made.
+    name: String,
     began: Option<Instant>,
     asked: HashMap<String, Asked>,
     /// Users this engine was told of.
     known: HashSet<String>,
 }
-/// Who hears of a game, and from when on its engine is to be asked about it for them, if it is. It went
-/// down since it showed them the game, or was away when they wanted to see it.
-type Users = BTreeMap<String, Option<Instant>>;
-/// This user hears nothing more of this game, and maybe was never to.
-fn forget(games: &mut HashMap<String, Users>, game: &str, user: &str) {
-    let Some(g) = games.get_mut(game) else { return };
-    g.remove(user);
-    if g.is_empty() {
-        games.remove(game);
+/// Whether the engine of a game is to be asked about it for somebody. It went down since it showed them the
+/// game, or was away when they wanted to see it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Due {
+    #[default]
+    Not,
+    /// From then on.
+    At(Instant),
+    /// It has been, and has yet to answer.
+    Asked,
+}
+/// A game, or a table whose match has not started, and who hears of it.
+#[derive(Default)]
+struct Known {
+    is_table: bool,
+    users: BTreeMap<String, Due>,
+}
+/// This user hears nothing more of this game or table. Says whether they did.
+fn forget(games: &mut HashMap<String, Known>, id: &str, user: &str) -> bool {
+    let Some(g) = games.get_mut(id) else { return false };
+    let was = g.users.remove(user).is_some();
+    if g.users.is_empty() {
+        games.remove(id);
     }
+    was
 }
 struct Client {
     router: Arc<Router>,
@@ -429,8 +462,8 @@ struct Client {
     /// It wants no events, and only hears the answers to what it asks.
     deaf: AtomicBool,
     users: Mutex<HashSet<String>>,
-    /// The games this client has heard of, until they end.
-    games: Mutex<HashMap<String, Users>>,
+    /// The games this client has heard of, until they end, and the tables, until their matches start.
+    games: Mutex<HashMap<String, Known>>,
     /// Requests that can wait for an engine, and when they came.
     waiting: Mutex<Vec<(Instant, Value)>>,
     own: AtomicU64,
@@ -528,7 +561,9 @@ impl Client {
                 lock(&self.users).remove(&u);
                 for l in &self.lines {
                     let mut l = lock(l);
-                    if l.known.remove(&u) {
+                    l.known.remove(&u);
+                    // Also if it was not told of them since they last logged in here, as it has them from before.
+                    if l.out.is_some() {
                         self.tell(&mut l, json!({"op": "logout", "user": u}), Asked::Quiet);
                     }
                 }
@@ -573,18 +608,27 @@ impl Client {
                 }
                 Err(e) => self.refuse(&r, &e),
             },
-            _ if anywhere => self.refuse(&r, "no engine answers"),
+            _ if anywhere => self.refuse(&r, "no engine can do that just now; try again in a moment"),
             _ => self.refuse(&r, AWAY),
         }
     }
+    /// This user hears of this game from now on. `check` if they may have missed something of it.
     fn remember(&self, game: &str, user: &str, check: bool) {
+        self.add(game, false, user, if check { Due::At(Instant::now()) } else { Due::Not });
+    }
+    /// The same for a table until its match starts.
+    fn remember_table(&self, table: &str, user: &str) {
+        self.add(table, true, user, Due::Not);
+    }
+    fn add(&self, id: &str, is_table: bool, user: &str, due: Due) {
         let mut games = lock(&self.games);
         if self.deaf.load(Ordering::SeqCst) {
             return;
         }
-        let at = games.entry(game.into()).or_default().entry(user.into()).or_default();
-        if check {
-            *at = Some(Instant::now());
+        let g = games.entry(id.into()).or_insert(Known { is_table, ..Default::default() });
+        let it = g.users.entry(user.into()).or_default();
+        if due != Due::Not {
+            *it = due;
         }
     }
     /// Sends a request to this engine, unless it is away.
@@ -631,9 +675,12 @@ impl Client {
     /// Keeps a connection to this engine for as long as the client is there.
     fn hold(&self, i: usize) {
         while !self.done.load(Ordering::SeqCst) {
-            if let Ok(from) = self.open(i) {
-                self.read(i, from);
-                self.broke(i);
+            // The router finds out for everybody when it is back, and whether it is the engine it should be.
+            if self.router.is_up(i) {
+                if let Ok(from) = self.open(i) {
+                    self.read(i, from);
+                    self.broke(i);
+                }
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -647,7 +694,7 @@ impl Client {
         if self.done.load(Ordering::SeqCst) {
             return Err(std::io::ErrorKind::NotConnected.into());
         }
-        (l.out, l.began) = (Some(s), Some(Instant::now()));
+        (l.out, l.began, l.name) = (Some(s), Some(Instant::now()), self.router.name(i));
         self.tell(&mut l, self.hello(), Asked::Quiet);
         Ok(from)
     }
@@ -684,16 +731,19 @@ impl Client {
                     }
                     Some(Asked::Client(_, r)) if ok => {
                         let op = text(&r, "op").unwrap_or("");
-                        let (game, user) = (text(&r, "gameId").unwrap_or(""), text(&r, "user").unwrap_or(""));
-                        // These can be refused with a reply that is fine otherwise.
-                        let said = if matches!(op, "watch" | "stopWatching") { serde_json::from_slice::<Value>(&line).unwrap_or_default() } else { Value::Null };
+                        let (game, user, table) = (text(&r, "gameId").unwrap_or(""), text(&r, "user").unwrap_or(""), text(&r, "tableId").unwrap_or(""));
+                        // Most of these can be refused with a reply that is fine otherwise.
+                        let said = if matches!(op, "watch" | "stopWatching" | "createTable" | "removeTable") { serde_json::from_slice::<Value>(&line).unwrap_or_default() } else { Value::Null };
                         let said = &said["result"];
                         match op {
                             // It wants to hear of this game from now on, unless there is no more to hear.
                             "snapshot" if !is_over(&line) => self.remember(game, user, false),
                             "watch" if said["done"] == true && said["over"] != true => self.remember(game, user, false),
                             // Not if they have a seat.
-                            "stopWatching" if said["left"] == true => forget(&mut lock(&self.games), game, user),
+                            "stopWatching" if said["left"] == true => drop(forget(&mut lock(&self.games), game, user)),
+                            "createTable" => text(said, "tableId").into_iter().for_each(|t| self.remember_table(t, user)),
+                            "leaveTable" => drop(forget(&mut lock(&self.games), table, user)),
+                            "removeTable" if said["done"] == true => drop(lock(&self.games).remove(table)),
                             _ => {}
                         }
                     }
@@ -705,10 +755,11 @@ impl Client {
             } else if let Some((method, about)) = event(&line) {
                 let whole = || serde_json::from_slice::<Value>(&line).unwrap_or_default();
                 match method {
+                    "JOINED_TABLE" => text(&whole(), "user").into_iter().for_each(|u| self.remember_table(about, u)),
                     "START_GAME" => {
                         let e = whole();
                         if let (Some(g), Some(u)) = (text(&e["data"], "gameId"), text(&e, "user")) {
-                            self.remember(g, u, false);
+                            self.starts(about, g, u);
                         }
                     }
                     "GAME_OVER" => self.ends(about, || text(&whole(), "user").map(String::from)),
@@ -721,20 +772,28 @@ impl Client {
     }
     /// The engine is gone, or the way to it. Nothing asked of it will be answered.
     fn broke(&self, i: usize) {
-        let asked = {
+        // Another may have its address by now.
+        let (asked, name) = {
             let mut l = lock(&self.lines[i]);
             l.out = None;
             l.known.clear();
-            std::mem::take(&mut l.asked)
+            (std::mem::take(&mut l.asked), l.name.clone())
         };
-        let name = lock(&self.router.engines[i].seen).name.clone();
+        let now = Due::At(Instant::now());
         for (id, g) in lock(&self.games).iter_mut() {
-            if ids::engine(id) == name.as_deref() {
-                g.values_mut().for_each(|at| *at = Some(Instant::now()));
+            if ids::engine(id) == Some(&name) {
+                g.users.values_mut().for_each(|due| *due = now);
             }
         }
         for a in asked.into_values() {
-            let Asked::Client(since, r) = a else { continue };
+            let (since, r) = match a {
+                Asked::Client(since, r) => (since, r),
+                Asked::Check(id, user) => {
+                    self.mark(&id, &user, now);
+                    continue;
+                }
+                Asked::Quiet => continue,
+            };
             match text(&r, "op") {
                 Some("snapshot") => lock(&self.waiting).push((since, r)),
                 _ if r["gameId"].is_string() => self.refuse(&r, AWAY),
@@ -742,75 +801,97 @@ impl Client {
             }
         }
     }
-    /// An engine says what has become of a game.
+    /// An engine says what has become of a game or a table.
     fn heed(&self, game: &str, user: &str, said: &Value) {
         match text(&said["result"], "fate").unwrap_or("") {
             // The engine itself shows how it ended. That a table was removed is nothing its players are told.
             fate::OVER | fate::REMOVED => drop(lock(&self.games).remove(game)),
             // The game is there, for others.
-            fate::CLOSED => forget(&mut lock(&self.games), game, user),
+            fate::CLOSED => drop(forget(&mut lock(&self.games), game, user)),
+            // The engine shows them the game next. They may have heard of the start before this came.
+            fate::BEGUN => {
+                let start = &said["result"]["start"];
+                match text(start, "gameId") {
+                    Some(g) if self.starts(game, g, user) => self.call(user, "START_GAME", game, start.clone()),
+                    _ => drop(forget(&mut lock(&self.games), game, user)),
+                }
+            }
             fate::DROPPED => self.over(game, ENDED),
             fate::LOST => self.over(game, LOST),
-            fate::ON => {}
+            fate::ON => self.mark(game, user, Due::Not),
             // That says nothing about the game.
             _ => {
-                eprintln!("[router] it is not known what has become of game {game}: {said}");
-                self.mark(game, user, Some(Instant::now() + AGAIN));
+                eprintln!("[router] it is not known what has become of {game}: {said}");
+                self.mark(game, user, Due::At(Instant::now() + AGAIN));
             }
         }
     }
+    /// The match at this table has started for this user. Says whether that is news.
+    fn starts(&self, table: &str, game: &str, user: &str) -> bool {
+        self.remember(game, user, false);
+        let mut games = lock(&self.games);
+        let was = forget(&mut games, table, user);
+        // Who is still there is about to hear of it too, or has no part in it: an owner without a seat, or
+        // somebody who left by another connection. The engine knows.
+        let soon = Due::At(Instant::now() + AGAIN);
+        games.get_mut(table).into_iter().flat_map(|t| t.users.values_mut()).filter(|due| **due == Due::Not).for_each(|due| *due = soon);
+        was
+    }
     /// A game is over or gone, and the engine tells this user. The others have been told or are about to
-    /// be, but for those it has yet to be asked about: they may have missed that. Most games are none of
-    /// this client's, and then nobody reads who it was, in a line that has a whole view of the game.
+    /// be, but for those it has yet to be asked about, or to answer: they may have missed that. Most games
+    /// are none of this client's, and then nobody reads who it was, in a line that has a whole view of the
+    /// game.
     fn ends(&self, game: &str, user: impl FnOnce() -> Option<String>) {
         let mut games = lock(&self.games);
         let Some(g) = games.get_mut(game) else { return };
         let user = user();
-        g.retain(|u, at| at.is_some() && Some(u) != user.as_ref());
-        if g.is_empty() {
+        g.users.retain(|u, due| *due != Due::Not && Some(u) != user.as_ref());
+        if g.users.is_empty() {
             games.remove(game);
         }
     }
-    /// Has the engine of a game asked about it then, if this user still hears of it.
-    fn mark(&self, game: &str, user: &str, at: Option<Instant>) {
-        if let Some(x) = lock(&self.games).get_mut(game).and_then(|g| g.get_mut(user)) {
-            *x = at;
+    /// Notes whether the engine of a game is to be asked about it, if this user still hears of it.
+    fn mark(&self, game: &str, user: &str, due: Due) {
+        if let Some(x) = lock(&self.games).get_mut(game).and_then(|g| g.users.get_mut(user)) {
+            *x = due;
         }
     }
-    /// Tells the players how a game has ended.
-    fn over(&self, game: &str, how: &str) {
-        let Some(g) = lock(&self.games).remove(game) else { return };
-        for u in g.into_keys() {
-            let n = self.router.messages.fetch_add(1, Ordering::Relaxed);
-            let data = json!({"message": how});
-            self.say(json!({"event": "callback", "user": u, "method": "GAME_OVER", "objectId": game, "messageId": n, "data": data}));
-        }
+    /// Tells the players how a game has ended, or that their table is gone.
+    fn over(&self, id: &str, how: &str) {
+        let Some(g) = lock(&self.games).remove(id) else { return };
+        let (method, data) = if g.is_table { ("SHOW_USERMESSAGE", json!(["Table", NO_TABLE])) } else { ("GAME_OVER", json!({"message": how})) };
+        g.users.into_keys().for_each(|u| self.call(&u, method, id, data.clone()));
+    }
+    /// Sends a user a message as an engine would.
+    fn call(&self, user: &str, method: &str, id: &str, data: Value) {
+        let n = self.router.messages.fetch_add(1, Ordering::Relaxed);
+        self.say(json!({"event": "callback", "user": user, "method": method, "objectId": id, "messageId": n, "data": data}));
     }
     /// Sees to whatever waits for an engine.
     fn tick(&self) {
         for i in 0..self.lines.len() {
             let began = lock(&self.lines[i]).began;
-            if began.is_some_and(|b| self.router.is_silent(i, b)) {
+            if began.is_some_and(|b| self.router.is_stale(i, b)) {
                 self.cut(i);
             }
         }
         let waiting = std::mem::take(&mut *lock(&self.waiting));
         waiting.into_iter().for_each(|(since, r)| self.pass(r, since));
         let now = Instant::now();
-        let check: Vec<(String, String)> = lock(&self.games).iter().flat_map(|(id, g)| g.iter().filter(|u| u.1.is_some_and(|at| at <= now)).map(|u| (id.clone(), u.0.clone()))).collect();
+        let is_due = |due: &Due| matches!(due, Due::At(at) if *at <= now);
+        let check: Vec<(String, String)> = lock(&self.games).iter().flat_map(|(id, g)| g.users.iter().filter(|u| is_due(u.1)).map(|u| (id.clone(), u.0.clone()))).collect();
         for (id, user) in check {
             match self.router.find(&id) {
-                Place::At(i) if !self.router.is_up(i) => if self.router.has_lost(i) { self.over(&id, LOST) },
-                Place::At(i) => {
+                Place::At(i) if self.router.is_up(i) => {
                     // Before it is sent, as the engine may go down again at once.
-                    self.mark(&id, &user, None);
+                    self.mark(&id, &user, Due::Asked);
                     // Asking for a game is also what makes an engine show it to a new connection.
                     if !self.forward(i, &json!({"op": "fate", "user": user, "gameId": id}), Asked::Check(id.clone(), user.clone())) {
-                        self.mark(&id, &user, Some(now));
+                        self.mark(&id, &user, Due::At(now));
                     }
                 }
                 Place::Nowhere(_) => self.over(&id, LOST),
-                Place::Unknown => {}
+                Place::At(_) | Place::Unknown => {}
             }
         }
     }
@@ -849,7 +930,12 @@ mod tests {
         assert_eq!(r.choose(true, |_| true), Place::At(0));
         assert_eq!(r.choose(false, |_| true), Place::At(1));
         lock(&r.engines[0].seen).status["closing"] = json!(true);
+        // The third may come back and take some, until it has been away for too long.
+        assert_eq!(r.choose(true, |_| true), Place::Unknown);
+        lock(&r.engines[2].seen).since = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
         assert!(matches!(r.choose(true, |_| true), Place::Nowhere(_)));
+        // One that is up, and to which there is no connection yet, may do so as well.
+        assert_eq!(r.choose(true, |i| i != 1), Place::Unknown);
     }
 
     #[test]
@@ -944,6 +1030,9 @@ mod tests {
             lock(&r.engines[last].seen).since = Instant::now();
             assert_eq!(r.find(&ids::new("a")), Place::At(last));
         }
+        // Nobody waits for one that has been away for too long.
+        [0, 2].iter().for_each(|i| lock(&r.engines[*i].seen).since = Instant::now().checked_sub(Duration::from_secs(61)).unwrap());
+        assert!(matches!(r.find(&ids::new("a")), Place::Nowhere(w) if w.contains("engine a, which has not come back")));
         let r = router(&[("a", true, json!({})), ("?", false, json!({}))]);
         assert_eq!(r.find(&ids::new("b")), Place::Unknown);
     }
@@ -961,7 +1050,7 @@ mod tests {
         assert_eq!(r.heard(2, json!({"name": "a"})), Ok(()));
         assert_eq!((r.find(&game), r.start("one")), (Place::At(2), Place::At(2)));
         // It goes down there too, and once more another comes.
-        r.down(2, false, "gone".into());
+        r.down(2, "gone".into());
         assert_eq!(r.find(&game), Place::At(2));
         assert_eq!(r.heard(2, json!({"name": "d"})), Ok(()));
         assert_eq!(r.find(&game), Place::Unknown);
@@ -976,7 +1065,7 @@ mod tests {
         lock(&moved.engines[0].seen).since = Instant::now();
         assert_eq!(moved.find(&game), Place::At(0));
         // One that had been away for that long by then is not waited for again.
-        (r.down(1, false, "gone".into()), lock(&r.engines[1].seen).since = long_ago);
+        (r.down(1, "gone".into()), lock(&r.engines[1].seen).since = long_ago);
         assert_eq!(r.heard(1, json!({"name": "e"})), Ok(()));
         assert!(matches!(r.find(&ids::new("b")), Place::Nowhere(_)));
     }
@@ -987,7 +1076,7 @@ mod tests {
         let whys = || lock(&r.engines[1].seen).why.clone();
         let shown = || r.status()["engines"][1]["why"].clone();
         assert_eq!(shown(), Value::Null);
-        let off = |why: &str| r.down(1, false, why.into());
+        let off = |why: &str| r.down(1, why.into());
         off("off");
         assert_eq!(shown(), "off");
         // It comes up, by the name of the first.
@@ -1005,11 +1094,11 @@ mod tests {
 
     #[test]
     fn somebody_who_may_not_see_a_game_does_not_end_it() {
-        let game = |users: &[&str]| users.iter().map(|u| (u.to_string(), None)).collect::<Users>();
+        let game = |users: &[&str]| Known { is_table: false, users: users.iter().map(|u| (u.to_string(), Due::Not)).collect() };
         let mut games = HashMap::from([("one".into(), game(&["ann", "bob"])), ("two".into(), game(&["ann"]))]);
         forget(&mut games, "one", "ann");
         forget(&mut games, "two", "ann");
-        assert!(games["one"].keys().eq(["bob"]) && !games.contains_key("two"));
+        assert!(games["one"].users.keys().eq(["bob"]) && !games.contains_key("two"));
     }
 
     /// A client of an engine that is up, and what it is sent.
@@ -1022,7 +1111,7 @@ mod tests {
         let out: Out = Arc::new(move |b| lock(&to).push(serde_json::from_slice(&b).unwrap()));
         let router = Arc::new(router(&engines.iter().map(|e| (*e, true, json!({}))).collect::<Vec<_>>()));
         let c = Client {
-            router, out, lines: engines.iter().map(|_| Default::default()).collect(), deaf: Default::default(), users: Default::default(), games: Default::default(),
+            router, out, lines: engines.iter().map(|e| Mutex::new(Line { name: e.to_string(), ..Default::default() })).collect(), deaf: Default::default(), users: Default::default(), games: Default::default(),
             waiting: Default::default(), own: Default::default(), done: Default::default(),
         };
         (c, heard)
@@ -1058,7 +1147,7 @@ mod tests {
     }
     /// The games it knows, and for whom.
     fn known(c: &Client) -> Vec<(String, Vec<String>)> {
-        let mut out: Vec<_> = lock(&c.games).iter().map(|(id, g)| (id.clone(), g.keys().cloned().collect())).collect();
+        let mut out: Vec<_> = lock(&c.games).iter().map(|(id, g)| (id.clone(), g.users.keys().cloned().collect())).collect();
         out.sort();
         out
     }
@@ -1121,30 +1210,185 @@ mod tests {
     }
 
     #[test]
-    fn a_connection_to_an_engine_that_went_silent_is_cut() {
+    fn a_connection_from_before_the_router_lost_its_own_is_cut() {
         let (c, _) = client();
-        for silent in [false, true] {
-            c.router.heard(0, json!({"name": "a"})).unwrap();
-            let is_cut = |c: &Client| {
-                c.tick();
-                let l = lock(&c.lines[0]);
-                let mut at = l.out.as_ref().unwrap();
-                at.write_all(b"x").is_err()
-            };
-            let open = || {
-                let (to, engine) = pair();
-                (lock(&c.lines[0]).out, lock(&c.lines[0]).began) = (Some(to), Some(Instant::now()));
-                engine
-            };
-            let _old = open();
-            std::thread::sleep(Duration::from_millis(2));
-            c.router.down(0, silent, "gone".into());
-            // One that hung up has done that itself.
-            assert_eq!(is_cut(&c), silent);
-            std::thread::sleep(Duration::from_millis(2));
-            let _new = open();
-            assert!(!is_cut(&c));
+        c.router.heard(0, json!({"name": "a"})).unwrap();
+        let ago = |ms: u64| Instant::now().checked_sub(Duration::from_millis(ms));
+        let (to, _engine) = pair();
+        lock(&c.lines[0]).out = Some(to);
+        let is_cut = |began: Option<Instant>, parted: Option<Instant>| {
+            (lock(&c.lines[0]).began, lock(&c.router.engines[0].seen).parted) = (began, parted);
+            c.tick();
+            let l = lock(&c.lines[0]);
+            let mut at = l.out.as_ref().unwrap();
+            at.write_all(b"x").is_err()
+        };
+        assert!(!is_cut(ago(9000), None));
+        assert!(!is_cut(ago(2000), ago(5000)));
+        // There may be something to be read yet.
+        assert!(!is_cut(ago(9000), ago(1)));
+        // The engine has answered since, which says nothing of this one.
+        assert!(is_cut(ago(9000), ago(5000)));
+    }
+
+    #[test]
+    fn an_engine_is_followed_until_it_hangs_up() {
+        let on = TcpListener::bind("127.0.0.1:0").unwrap();
+        let r = Router::of(vec![on.local_addr().unwrap().to_string()], None, Duration::from_secs(60));
+        let hears = |status: Value| {
+            let engine = on.try_clone().unwrap();
+            let answers = std::thread::spawn(move || {
+                let mut to = engine.accept().unwrap().0;
+                let mut asked = BufReader::new(to.try_clone().unwrap()).lines().map(|l| serde_json::from_str::<Value>(&l.unwrap()).unwrap());
+                for (op, said) in [("hello", json!({})), ("status", status)] {
+                    let r = asked.next().unwrap();
+                    assert_eq!(r["op"], op);
+                    to.write_all(format!("{{\"id\":{},\"result\":{said},\"ok\":true}}\n", r["id"]).as_bytes()).unwrap();
+                }
+            });
+            let end = r.follow(0);
+            answers.join().unwrap();
+            end
+        };
+        assert!(matches!(hears(json!({"cards": 3})), End::Down(why) if why == "it is not an engine"));
+        assert!(!r.is_up(0) && lock(&r.engines[0].seen).parted.is_none());
+        // It is up until it is known not to be. What was connected to it before is not to be trusted.
+        let before = Instant::now();
+        assert!(matches!(hears(json!({"name": "a"})), End::Closed));
+        // That is known at once, and not when it is next asked: what connects to it from then on is fine.
+        assert!(before.elapsed() < Duration::from_secs(1));
+        assert!(r.is_up(0) && lock(&r.engines[0].seen).parted.is_some_and(|at| before < at));
+    }
+
+    #[test]
+    fn a_client_is_only_connected_to_engines_that_are_up() {
+        let on = TcpListener::bind("127.0.0.1:0").unwrap();
+        on.set_nonblocking(true).unwrap();
+        let (mut c, _) = client();
+        c.router = Arc::new(router(&[(&on.local_addr().unwrap().to_string(), false, json!({}))]));
+        lock(&c.router.engines[0].seen).name = Some("a".into());
+        let c = Arc::new(c);
+        let it = c.clone();
+        let holds = std::thread::spawn(move || it.hold(0));
+        // It listens, and is not the engine it should be.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(on.accept().is_err());
+        c.router.heard(0, json!({"name": "b"})).unwrap();
+        soon(|| lock(&c.lines[0]).out.is_some());
+        assert!(on.accept().is_ok());
+        assert_eq!(lock(&c.lines[0]).name, "b");
+        c.done.store(true, Ordering::SeqCst);
+        c.cut(0);
+        holds.join().unwrap();
+    }
+
+    #[test]
+    fn players_hear_that_a_game_is_lost_once_its_engine_has_been_away_for_too_long() {
+        let (c, heard) = client();
+        let (game, table) = (ids::new("a"), ids::new("a"));
+        ["ann", "bob"].iter().for_each(|u| c.remember(&game, u, false));
+        c.remember_table(&table, "eve");
+        c.router.down(0, "gone".into());
+        c.broke(0);
+        c.tick();
+        let asks = |c: &Client| ["snapshot", "watch"].iter().for_each(|op| c.handle(json!({"id": op, "op": op, "user": "ann", "gameId": game})));
+        asks(&c);
+        // It may come back.
+        assert_eq!(std::mem::take(&mut *lock(&heard)), [json!({"id": "watch", "ok": false, "error": AWAY})]);
+        lock(&c.router.engines[0].seen).since = Instant::now().checked_sub(Duration::from_secs(61)).unwrap();
+        c.tick();
+        c.tick();
+        let mut said: Vec<_> = std::mem::take(&mut *lock(&heard)).into_iter().map(|e| (e["user"].to_string(), e["method"].clone(), e["objectId"].clone(), e["data"].clone())).collect();
+        said.sort_by_key(|e| e.0.clone());
+        let over = |user: &str| (json!(user).to_string(), json!("GAME_OVER"), json!(game), json!({"message": LOST}));
+        // The snapshot had been waiting for it.
+        assert_eq!(said, [over("ann"), over("bob"), (json!("eve").to_string(), json!("SHOW_USERMESSAGE"), json!(table), json!(["Table", NO_TABLE])), ("null".into(), Value::Null, Value::Null, Value::Null)]);
+        assert!(known(&c).is_empty());
+        // Whoever asks from now on is told so at once.
+        asks(&c);
+        assert!(lock(&heard).len() == 2 && lock(&heard).iter().all(|r| r["ok"] == false && r["error"].as_str().unwrap().ends_with("is on engine a, which has not come back")));
+    }
+
+    #[test]
+    fn whoever_sits_at_a_table_hears_that_it_is_gone() {
+        let table = ids::new("a");
+        let comes = |method: &str, user: &str, data: Value| format!("{{\"event\":\"callback\",\"user\":\"{user}\",\"method\":\"{method}\",\"objectId\":\"{table}\",\"messageId\":5,\"data\":{data}}}\n");
+        let sit = |c: &Client| {
+            answered(c, "createTable", 1, |c| c.handle(json!({"id": 1, "op": "createTable", "user": "ann"})), "", |_| format!("\"result\":{{\"tableId\":\"{table}\"}},\"ok\":true"));
+            answered(c, "nothing", 0, |_| {}, &(comes("JOINED_TABLE", "bob", json!({})) + &comes("JOINED_TABLE", "eve", json!({}))), |_| String::new());
+        };
+        let of = |users: &[&str]| vec![(table.clone(), users.iter().map(|u| u.to_string()).collect::<Vec<_>>())];
+        // What the engine says after it was away, who is told, and who still sits there.
+        for (said, told, left) in [(fate::ON, vec![], of(&["ann", "bob", "eve"])), (fate::REMOVED, vec![], vec![]), (fate::LOST, vec!["ann", "bob", "eve"], vec![])] {
+            let (c, heard) = client();
+            sit(&c);
+            assert_eq!(known(&c), of(&["ann", "bob", "eve"]));
+            c.broke(0);
+            lock(&heard).clear();
+            answered(&c, "fate", 3, |c| c.tick(), "", |r| {
+                assert_eq!(r["gameId"], table.as_str());
+                format!("\"result\":{{\"fate\":\"{said}\"}},\"ok\":true")
+            });
+            assert_eq!(known(&c), left, "{said}");
+            assert_eq!(lock(&heard).iter().map(|e| (e["user"].as_str().unwrap().to_string(), e["data"][1] == NO_TABLE)).collect::<Vec<_>>(), told.iter().map(|u| (u.to_string(), true)).collect::<Vec<_>>());
         }
+        // The match has started. Ann had no seat, bob has missed it, and eve hears of it before the answer.
+        let (c, heard) = client();
+        sit(&c);
+        c.broke(0);
+        lock(&heard).clear();
+        let game = ids::new("a");
+        let start = |user: &str| json!({"gameId": game, "playerId": format!("{user}'s")});
+        answered(&c, "fate", 3, |c| c.tick(), &comes("START_GAME", "eve", start("eve")), |r| {
+            let user = r["user"].as_str().unwrap();
+            format!("\"result\":{},\"ok\":true", json!({"fate": fate::BEGUN, "start": if user == "ann" { Value::Null } else { start(user) }}))
+        });
+        assert_eq!(known(&c), [(game.clone(), vec!["bob".to_string(), "eve".into()])]);
+        assert_eq!(lock(&heard).iter().map(|e| (&e["method"], &e["objectId"], &e["user"], &e["data"])).collect::<Vec<_>>(), [
+            (&json!("START_GAME"), &json!(table), &json!("eve"), &start("eve")),
+            (&json!("START_GAME"), &json!(table), &json!("bob"), &start("bob")),
+        ]);
+        // Eve gets up, ann may not take the table away, and then the match starts for bob, or ann may after all.
+        let ask = |c: &Client, op: &str, user: &str, done: bool| drop(answered(c, op, 1, |c| c.handle(json!({"id": 1, "op": op, "user": user, "tableId": table})), "", |_| format!("\"result\":{{\"done\":{done}}},\"ok\":true")));
+        let (c, _) = client();
+        sit(&c);
+        ask(&c, "leaveTable", "eve", true);
+        ask(&c, "removeTable", "ann", false);
+        assert_eq!(known(&c), of(&["ann", "bob"]));
+        answered(&c, "nothing", 0, |_| {}, &comes("START_GAME", "bob", start("bob")), |_| String::new());
+        let mut all = [of(&["ann"]), vec![(game, vec!["bob".to_string()])]].concat();
+        all.sort();
+        assert_eq!(known(&c), all);
+        // The engine is asked whether that is nothing to ann, once she would have heard of it.
+        assert!(matches!(lock(&c.games)[&table].users["ann"], Due::At(at) if at > Instant::now()));
+        ask(&c, "removeTable", "ann", true);
+        assert!(known(&c).iter().all(|k| k.0 != table));
+    }
+
+    #[test]
+    fn whoever_is_being_asked_about_still_hears_how_a_game_ended() {
+        let (c, heard) = client();
+        let game = ids::new("a");
+        c.remember(&game, "ann", true);
+        // The engine takes the question, and says that the table is gone before it answers.
+        answered(&c, "fate", 1, |c| c.tick(), &format!("{}\n", server::removed(&game)), |_| format!("\"result\":{{\"fate\":\"{}\"}},\"ok\":true", fate::DROPPED));
+        assert_eq!(lock(&heard).iter().filter(|e| e["method"] == "GAME_OVER").map(|e| (e["user"].clone(), e["data"]["message"].clone())).collect::<Vec<_>>(), [(json!("ann"), json!(ENDED))]);
+        // An engine that goes down over the question is asked again, though another has its address then.
+        c.remember(&game, "ann", true);
+        let (to, _engine) = pair();
+        lock(&c.lines[0]).out = Some(to);
+        c.tick();
+        assert_eq!(lock(&c.games)[&game].users["ann"], Due::Asked);
+        lock(&c.lines[0]).name = "b".into();
+        c.broke(0);
+        assert!(matches!(lock(&c.games)[&game].users["ann"], Due::At(_)));
+        // And so is one that has only just shown them the game.
+        c.remember(&game, "ann", false);
+        c.mark(&game, "ann", Due::Not);
+        lock(&c.lines[0]).name = "a".into();
+        c.router.heard(0, json!({"name": "c"})).unwrap();
+        c.broke(0);
+        assert!(matches!(lock(&c.games)[&game].users["ann"], Due::At(_)));
     }
 
     #[test]
@@ -1223,8 +1467,8 @@ mod tests {
             assert_eq!(known(&c).into_iter().flat_map(|g| g.1).collect::<Vec<_>>(), left, "{said:?}");
             // Without an answer it asks again, and not at once.
             c.tick();
-            let all: Vec<_> = lock(&c.games).values().flat_map(|g| g.values().copied()).collect();
-            assert!(all.iter().all(|at| if said.is_none() { at.is_some_and(|at| at > Instant::now()) } else { at.is_none() }), "{said:?}");
+            let all: Vec<_> = lock(&c.games).values().flat_map(|g| g.users.values().copied()).collect();
+            assert!(all.iter().all(|due| if said.is_none() { matches!(due, Due::At(at) if *at > Instant::now()) } else { *due == Due::Not }), "{said:?}");
             let told: Vec<_> = lock(&heard).iter().map(|e| (e["user"].clone(), e["objectId"].clone(), e["data"]["message"].clone())).collect();
             assert_eq!(told, message.iter().flat_map(|m| ["ann", "bob"].map(|u| (json!(u), json!(game), json!(m)))).collect::<Vec<_>>(), "{said:?}");
         }
@@ -1326,6 +1570,18 @@ mod tests {
         assert_eq!(told(false), []);
         // Another connection may have logged them out there.
         assert_eq!(told(true), login);
+        // An engine that may have them hears that they go, whether it was told of them since or not.
+        for again in [false, true] {
+            let make = |c: &Client| {
+                if again {
+                    c.handle(json!({"id": 1, "op": "login", "user": "ann"}));
+                }
+                c.handle(json!({"id": 2, "op": "logout", "user": "ann"}));
+                c.handle(json!({"id": 3, "op": "watch", "user": "ann", "gameId": ids::new("a")}));
+            };
+            let others = answered(&c, "watch", 1, make, "", |_| "\"ok\":false,\"error\":\"not logged in: ann\"".into());
+            assert_eq!(others.iter().map(|r| (r["op"].clone(), r["user"].clone())).collect::<Vec<_>>(), [(json!("logout"), json!("ann"))], "{again}");
+        }
     }
 
     #[test]

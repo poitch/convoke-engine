@@ -126,17 +126,20 @@ the same machine runs them, and each replacement has to keep them passing.
   An engine that takes no new tables may say so before the router has asked again, and then
   the next one is tried.
 - A client has connections of its own, so an engine sees the same as without a router, and
-  what it sends is passed on as it is. By the bridge's protocol there is one to each engine,
-  and by the engine's own to each that the client has asked something of.
-- By the bridge's protocol the router reads which game a message is about, and from a few
-  replies and events who hears of a game from then on: that one began, is over or gone, or
-  that somebody watches or does not any more.
+  what it sends is passed on as it is. By the bridge's protocol there is one to each engine
+  that is up, and by the engine's own to each that the client has asked something of.
+- A machine that loses its power does not hang up. When the router loses its own connection to
+  an engine, it hangs up on that engine for its clients too, on those that are older.
+- By the bridge's protocol the router reads which game or table a message is about, and from
+  a few replies and events who hears of it from then on: that somebody sat down or got up,
+  that a game began, is over or gone, or that somebody watches or does not any more.
 - When an engine goes down, a client of the bridge's protocol stays connected. What it asks
   about a game there is refused until the engine is back, with the advice to try again in a
   moment. Only a snapshot waits some seconds for that. The router then asks what has become
-  of each game the client had there, and tells the players if one is lost or has ended. An
-  engine says that in a word of its own (`fate`), and remembers it of the last thousand
-  games of this protocol that are gone, also after a restart if it writes diaries.
+  of each game the client had there, and of each table whose match had not started. It tells
+  the players if one is lost or has ended, or if a match has started that they have not
+  heard of. An engine says that in a word of its own (`fate`), and remembers it of the last
+  thousand games of this protocol that are gone, also after a restart if it writes diaries.
 - A client of the engine's own protocol is cut off if it follows a game there, since going
   on from what it has is what it can do anyway. One that follows none there stays, and what
   it asks of that engine is refused with `CODE_AWAY`.
