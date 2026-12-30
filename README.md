@@ -202,8 +202,8 @@ goes to the engine that is least busy, and stays there.
 starting. `convoke-engine` alone lists every flag. The other commands are as strict, and a setting that
 is empty counts as not set.
 
-Whatever looks for mistakes, all but `check`, ends with an exit code of 1 if it found one or had nothing to
-look at. `test` does so too if it did not get to all of the tests.
+Whatever looks for mistakes, all but `check`, ends with an exit code other than 0 if it found one or had
+nothing to look at. `test` does so too if it did not get to all of the tests.
 
 `bots`, `crash` and `tour` speak the bridge's protocol, and with `--new` the engine's own. The bridge's
 cannot say which sticker sheets are with a deck, so without `--new` they refuse one that has any, as `load`

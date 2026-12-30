@@ -1,15 +1,14 @@
 //! Players that sit at the other end of the wire and know only what they are sent. They answer
 //! without thinking; what they check is that whole games can be played through the protocol.
-use crate::flags;
+use crate::flags::{self, setting};
 use crate::game::{Rules, Seat, FREEFORM};
 use crate::ids;
 use crate::server::{asks, TABLE_REMOVED};
 use crate::vm::value::Heap;
-use crate::wire::{dial_in, refusal, Wire};
+use crate::wire::{refusal, Wire};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -159,19 +158,47 @@ pub fn table_requests(seats: &[Seat], names: &[String], title: &str) -> (Value, 
     (create, seats.iter().zip(names).map(join).collect())
 }
 
-/// Goes before the names of the players of one run. Others may play on the same server, and it tells everybody
-/// what each of them is asked.
+/// A name that only this run has for something, or what the names of its players begin with. Others may play on
+/// the same server, and it tells everybody what each player is asked.
 pub fn own(what: &str) -> String {
     format!("{what}_{:08x}", ids::random() as u32)
 }
-/// What takes away a table, with whatever is still played at it, and logs its players out. Else the server
-/// keeps it for a day.
-pub fn clear_requests(table: &str, names: &[String]) -> Vec<Value> {
-    let table = json!({"op": "removeTable", "user": names[0], "tableId": table});
-    [table].into_iter().chain(names.iter().map(|n| json!({"op": "logout", "user": n}))).collect()
+/// What a run has on a server: a table, if it is open yet, and who has been logged in to sit there. The first
+/// of them owns it.
+#[derive(Default, Clone)]
+pub struct Booked {
+    pub table: String,
+    pub names: Vec<String>,
+}
+/// How long the reply to `createTable` may take once a run has no more time. Without it nobody can say which
+/// table to take away.
+pub const LATE: Duration = Duration::from_secs(5);
+/// Takes away every table that is still there, with whatever is played at it, and logs everybody out. Else the
+/// server keeps a table for a day, and a login for as long as it runs. This is by a connection of its own, as
+/// the one that was played over may be gone.
+pub fn clear(addr: &str, all: &[Booked]) -> Result<(), String> {
+    let mut w = Wire::with(addr, setting("ENGINE_KEY")?.as_deref(), false)?;
+    let mut open = HashSet::new();
+    for b in all.iter().filter(|b| !b.table.is_empty()) {
+        open.insert(w.tell(json!({"op": "removeTable", "user": b.names[0], "tableId": b.table}))?);
+    }
+    // Only now, as one name may be at several tables, and has to be logged in to take each away.
+    for n in all.iter().flat_map(|b| &b.names) {
+        open.insert(w.tell(json!({"op": "logout", "user": n}))?);
+    }
+    let until = Instant::now() + Duration::from_secs(20);
+    while !open.is_empty() {
+        let r = w.read(until)?.ok_or("the server does not say that everything is taken away")?;
+        // Most are gone by now where that is what was tried.
+        if let Some(why) = refusal(&r).filter(|why| !why.starts_with("no table")) {
+            return Err(why);
+        }
+        open.remove(&r["id"].as_u64().unwrap_or(0));
+    }
+    Ok(())
 }
 
-/// Opens a table for people who are logged in here. Gives its id, and what is asked for each seat to
+/// Logs people in here and opens a table for them. Gives its id, and what is asked for each seat to
 /// be taken.
 pub fn open_table(w: &mut Wire, seats: &[Seat], names: &[String], title: &str, watchable: bool) -> Result<(Value, Vec<Value>), String> {
     for n in seats.iter().zip(names).filter(|s| s.0.skill.is_none()).map(|s| s.1) {
@@ -185,69 +212,51 @@ pub fn open_table(w: &mut Wire, seats: &[Seat], names: &[String], title: &str, w
 }
 
 /// Plays these tables at once over one connection until they end or time runs out.
-pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> std::io::Result<Report> {
-    let mut socket = dial_in(addr)?;
-    socket.set_read_timeout(Some(Duration::from_millis(500)))?;
-    let mut from = BufReader::with_capacity(1 << 20, socket.try_clone()?);
+pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> Result<Report, String> {
+    let wire = Wire::open(addr, "")?;
     let mut out = Report { games: tables.len(), ..Default::default() };
+    let own = own("bot");
+    let mut booked: Vec<Booked> = tables.iter().enumerate().map(|(t, seats)| Booked { names: (0..seats.len()).map(|s| format!("{own}_{t}_{s}")).collect(), ..Default::default() }).collect();
+    // If the connection goes down there is still something to report, and something to take away.
+    if let Err(e) = play_over(wire, tables, seed, until, &mut booked, &mut out) {
+        *out.errors.entry(e).or_default() += 1;
+    }
+    if let Err(e) = clear(addr, &booked) {
+        *out.errors.entry(format!("not everything could be taken away: {e}")).or_default() += 1;
+    }
+    out.waits.sort_unstable();
+    Ok(out)
+}
+fn play_over(wire: Wire, tables: &[Vec<Seat>], seed: u64, until: Instant, booked: &mut [Booked], out: &mut Report) -> Result<(), String> {
+    let (mut to, mut from) = wire.ends();
     let mut rng = Heap::default();
     rng.seed(seed);
     let mut bots: HashMap<String, Bot> = HashMap::new();
-    let mut sent = 0u64;
     let mut asked: HashMap<String, Instant> = HashMap::new();
-    let mut tell = |socket: &mut TcpStream, mut v: Value| -> std::io::Result<u64> {
-        sent += 1;
-        v["id"] = json!(sent);
-        socket.write_all(format!("{v}\n").as_bytes())?;
-        Ok(sent)
-    };
     // Replies that move a table on: what was asked, for which table.
     let mut waiting: HashMap<u64, (&str, usize)> = HashMap::new();
     let mut joined = vec![0; tables.len()];
     let mut joins = vec![];
-    let mut ids: Vec<String> = vec![String::new(); tables.len()];
-    let own = own("bot");
-    let names: Vec<Vec<String>> = tables.iter().enumerate().map(|(t, seats)| (0..seats.len()).map(|s| format!("{own}_{t}_{s}")).collect()).collect();
     // Which table each of them is at.
-    let at: HashMap<&str, usize> = names.iter().enumerate().flat_map(|(t, all)| all.iter().map(move |n| (n.as_str(), t))).collect();
+    let at: HashMap<String, usize> = booked.iter().enumerate().flat_map(|(t, b)| b.names.iter().map(move |n| (n.clone(), t))).collect();
     for (t, seats) in tables.iter().enumerate() {
-        for n in &names[t] {
-            tell(&mut socket, json!({"op": "login", "user": n}))?;
+        for n in &booked[t].names {
+            to.tell(json!({"op": "login", "user": n}))?;
         }
-        let (create, more) = table_requests(seats, &names[t], &format!("table {t}"));
+        let (create, more) = table_requests(seats, &booked[t].names, &format!("table {t}"));
         joins.push(more);
-        let n = tell(&mut socket, create)?;
-        waiting.insert(n, ("createTable", t));
+        waiting.insert(to.tell(create)?, ("createTable", t));
     }
     let (mut over, mut failed) = (vec![false; tables.len()], vec![false; tables.len()]);
-    let mut line = vec![];
-    while Instant::now() < until && (0..tables.len()).any(|t| !over[t] && !failed[t]) {
-        match from.read_until(b'\n', &mut line) {
-            Ok(0) => {
-                *out.errors.entry("the server closed the connection".into()).or_default() += 1;
-                break;
-            }
-            Ok(_) if line.ends_with(b"\n") => {}
-            Ok(_) => continue,
-            // What was read of a line so far is kept.
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
-            Err(e) => return Err(e),
+    while (0..tables.len()).any(|t| !over[t] && !failed[t]) {
+        let opening = waiting.values().any(|w| w.0 == "createTable");
+        if Instant::now() >= if opening { until + LATE } else { until } {
+            break;
         }
+        let Some(line) = from.next()? else { continue };
         out.lines += 1;
         out.bytes += line.len() as u64;
-        let parsed = serde_json::from_slice::<Value>(&line);
-        if let Some(m) = parsed.as_ref().ok().and_then(|v| v["method"].as_str()) {
-            let n = out.kinds.get(m).copied().unwrap_or(0);
-            // The first of a kind, then ever fewer.
-            if n < 3 || n.is_power_of_two() {
-                let s = out.samples.entry(m.into()).or_default();
-                if s.len() < SAMPLES {
-                    s.push(String::from_utf8_lossy(&line).trim_end().into());
-                }
-            }
-        }
-        line.clear();
-        let v = match parsed {
+        let v = match serde_json::from_slice::<Value>(&line) {
             Ok(v) => v,
             Err(e) => {
                 *out.errors.entry(format!("not JSON: {e}")).or_default() += 1;
@@ -267,18 +276,16 @@ pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> std:
             }
             match what {
                 Some(("createTable", t)) => {
-                    ids[t] = r["tableId"].as_str().unwrap_or("").into();
+                    booked[t].table = r["tableId"].as_str().unwrap_or("").into();
                     for mut j in std::mem::take(&mut joins[t]) {
-                        j["tableId"] = json!(ids[t]);
-                        let n = tell(&mut socket, j)?;
-                        waiting.insert(n, ("joinTable", t));
+                        j["tableId"] = json!(booked[t].table);
+                        waiting.insert(to.tell(j)?, ("joinTable", t));
                     }
                 }
                 Some(("joinTable", t)) => {
                     joined[t] += 1;
                     if joined[t] == tables[t].len() {
-                        let n = tell(&mut socket, json!({"op": "startMatch", "user": names[t][0], "tableId": ids[t]}))?;
-                        waiting.insert(n, ("startMatch", t));
+                        waiting.insert(to.tell(json!({"op": "startMatch", "user": booked[t].names[0], "tableId": booked[t].table}))?, ("startMatch", t));
                     }
                 }
                 _ => {}
@@ -290,7 +297,15 @@ pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> std:
         if method == TABLE_REMOVED {
             continue;
         }
-        *out.kinds.entry(method.into()).or_default() += 1;
+        let n = out.kinds.entry(method.into()).or_default();
+        // The first of a kind, then ever fewer.
+        if *n < 3 || n.is_power_of_two() {
+            let s = out.samples.entry(method.into()).or_default();
+            if s.len() < SAMPLES {
+                s.push(String::from_utf8_lossy(&line).trim_end().into());
+            }
+        }
+        *n += 1;
         let bot = bots.entry(user.into()).or_default();
         out.latest = out.latest.max(d["gameView"]["turn"].as_i64().or(d["turn"].as_i64()).unwrap_or(0));
         match method {
@@ -323,33 +338,12 @@ pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> std:
                 out.answers += 1;
                 let (game, id) = (bot.game.clone(), bot.id.clone());
                 asked.insert(game.clone(), Instant::now());
-                tell(&mut socket, json!({"op": "send", "user": user, "gameId": game, "kind": kind, "value": value, "playerId": id}))?;
+                to.tell(json!({"op": "send", "user": user, "gameId": game, "kind": kind, "value": value, "playerId": id}))?;
             }
             m => *out.errors.entry(format!("unknown message {m}")).or_default() += 1,
         }
     }
-    // The server may be gone, which has been said.
-    let mut last = Ok(0);
-    for v in ids.iter().zip(&names).filter(|t| !t.0.is_empty()).flat_map(|(id, n)| clear_requests(id, n)) {
-        last = last.and_then(|_| tell(&mut socket, v));
-    }
-    let until = Instant::now() + Duration::from_secs(5);
-    // It might not read what has been sent to it if this hung up with something unread.
-    while last.as_ref().is_ok_and(|n| *n > 0) && Instant::now() < until {
-        match from.read_until(b'\n', &mut line) {
-            Ok(0) => break,
-            Ok(_) if line.ends_with(b"\n") => {
-                if serde_json::from_slice::<Value>(&line).is_ok_and(|v| v["id"].as_u64() == last.as_ref().ok().copied()) {
-                    break;
-                }
-                line.clear();
-            }
-            Err(e) if !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
-            _ => {}
-        }
-    }
-    out.waits.sort_unstable();
-    Ok(out)
+    Ok(())
 }
 
 /// The text with each id in it given as how many came before it, since only the game's own are the
@@ -383,7 +377,7 @@ pub struct Bench {
     pub took: Duration,
 }
 
-pub fn bench(live: impl FnOnce(crate::live::Send) -> crate::live::Live, users: usize, seed: u64, most: u64, until: Instant) -> (Bench, crate::live::Live) {
+pub fn bench(live: impl FnOnce(crate::live::Send) -> crate::live::Live, seed: u64, most: u64, until: Instant) -> (Bench, crate::live::Live) {
     use std::hash::Hasher;
     use std::sync::{Arc, Mutex};
     let sent: Arc<Mutex<Vec<(String, String, String)>>> = Default::default();
@@ -391,7 +385,7 @@ pub fn bench(live: impl FnOnce(crate::live::Send) -> crate::live::Live, users: u
     let mut live = live(Arc::new(move |u, m, d| to.lock().unwrap().push((u.into(), m.into(), d.into()))));
     let mut rng = Heap::default();
     rng.seed(seed);
-    let mut bots: HashMap<String, Bot> = HashMap::with_capacity(users);
+    let mut bots: HashMap<String, Bot> = HashMap::new();
     let mut known = HashMap::new();
     let mut out = Bench { answers: 0, turn: 0, bytes: 0, over: false, print: 0, took: Duration::ZERO };
     let mut print = rustc_hash::FxHasher::default();
@@ -447,59 +441,109 @@ pub fn bench(live: impl FnOnce(crate::live::Send) -> crate::live::Live, users: u
     (out, live)
 }
 
+/// An engine for tests, which ends the game at every table as soon as its match starts.
 #[cfg(test)]
-mod tests {
+pub mod stand_in {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::thread::JoinHandle;
 
-    /// An engine that ends the game at every table at once, and gives its address. It takes nobody at the
-    /// first if `refuses`, and else stops for a while in the middle of saying who won there. In the end it
-    /// says what it was asked for.
-    fn engine(refuses: bool) -> (String, std::thread::JoinHandle<Vec<Value>>) {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    /// Gives its address. It takes so many connections, one after another, and in the end says what it was asked
+    /// by each. `odd` may answer a request in its place, and says so.
+    pub fn engine(connections: usize, mut odd: impl FnMut(&Value, &mut TcpStream) -> bool + Send + 'static) -> (String, JoinHandle<Vec<Vec<Value>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = l.local_addr().unwrap().to_string();
         let work = move || {
-            let mut out = l.accept().unwrap().0;
-            let (mut tables, mut heard) = (0, vec![]);
-            for r in BufReader::new(out.try_clone().unwrap()).lines() {
-                let r: Value = serde_json::from_str(&r.unwrap()).unwrap();
-                let mut say = |v: Value| out.write_all(format!("{v}\n").as_bytes());
-                let refused = refuses && r["op"] == "joinTable" && r["tableId"] == "1";
-                tables += (r["op"] == "createTable") as usize;
-                // It hangs up on nobody, but they may be gone.
-                let _ = say(if refused { json!({"id": r["id"], "result": {"joined": false, "unresolved": ["Sol Rink"]}, "ok": true}) } else { json!({"id": r["id"], "result": {"tableId": tables.to_string()}, "ok": true}) });
-                if r["op"] == "startMatch" {
-                    // Somebody else is playing here too.
-                    let _ = say(json!({"user": "bot_1_0_0", "method": "GAME_ASK", "data": {"message": "Yes?"}}));
-                    let _ = say(json!({"user": r["user"], "method": "START_GAME", "data": {"gameId": "g", "playerId": "p"}}));
-                    let over = format!("{}\n", json!({"user": r["user"], "method": "GAME_OVER", "data": {"message": "Ren\u{e9} has won"}}));
-                    let (now, later) = over.as_bytes().split_at(over.find('\u{e9}').unwrap() + 1);
-                    let _ = out.write_all(now);
-                    // Longer than anybody waits for the rest of a line at once.
-                    std::thread::sleep(Duration::from_millis(if refuses { 0 } else { 700 }));
-                    let _ = out.write_all(later);
+            let mut tables = 0;
+            let mut serve = |mut out: TcpStream| {
+                let mut heard = vec![];
+                for r in BufReader::new(out.try_clone().unwrap()).lines().map_while(Result::ok) {
+                    let r: Value = serde_json::from_str(&r).unwrap();
+                    heard.push(r.clone());
+                    if odd(&r, &mut out) {
+                        continue;
+                    }
+                    let result = if r["op"] == "createTable" { tables += 1; json!({"tableId": tables.to_string()}) } else { json!({}) };
+                    // Whoever asked may be gone.
+                    let _ = say(&mut out, json!({"id": r["id"], "result": result, "ok": true}));
+                    if r["op"] == "startMatch" {
+                        let _ = say(&mut out, json!({"user": r["user"], "method": "START_GAME", "data": {"gameId": "g", "playerId": "p"}}));
+                        let _ = say(&mut out, over(&r["user"]));
+                    }
                 }
-                heard.push(r);
-            }
-            heard
+                heard
+            };
+            (0..connections).map(|_| serve(crate::wire::accept(&l))).collect()
         };
         (at, std::thread::spawn(work))
     }
-    fn two() -> Vec<Seat> {
+    pub fn say(out: &mut TcpStream, v: Value) -> std::io::Result<()> {
+        out.write_all(format!("{v}\n").as_bytes())
+    }
+    pub fn over(user: &Value) -> Value {
+        json!({"user": user, "method": "GAME_OVER", "data": {"message": "Ren\u{e9} has won"}})
+    }
+    pub fn hang_up(out: &TcpStream) -> bool {
+        // It may have been before.
+        let _ = out.shutdown(Shutdown::Both);
+        true
+    }
+    /// What was given for this in each request of a kind.
+    pub fn of(heard: &[Value], op: &str, what: &str) -> Vec<String> {
+        heard.iter().filter(|r| r["op"] == op).map(|r| r[what].as_str().unwrap().to_string()).collect()
+    }
+    /// Whether these requests take away the tables and then log out everybody who was logged in by the others.
+    pub fn takes_away(heard: &[Value], before: &[Value], tables: &[&str]) -> bool {
+        let ops: Vec<&str> = heard.iter().map(|r| r["op"].as_str().unwrap()).collect();
+        let (out, into) = (of(heard, "logout", "user"), of(before, "login", "user"));
+        ops[0] == "hello" && ops.iter().skip(1).is_sorted_by_key(|op| *op != "removeTable") && of(heard, "removeTable", "tableId") == tables && !into.is_empty() && into.iter().all(|n| out.contains(n))
+    }
+    pub fn two() -> Vec<Seat> {
         vec![Seat { name: "one".into(), deck: Default::default(), skill: None }; 2]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stand_in::*;
+    use super::*;
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(10)
+    }
+    /// Takes nobody at the first table.
+    fn unknown(r: &Value, out: &mut std::net::TcpStream) -> bool {
+        let refused = r["op"] == "joinTable" && r["tableId"] == "1";
+        if refused {
+            say(out, json!({"id": r["id"], "result": {"joined": false, "unresolved": ["Sol Rink"]}, "ok": true})).unwrap();
+        }
+        refused
     }
 
     #[test]
     fn a_table_that_every_seat_is_refused_at_does_not_end_the_others() {
-        let (at, engine) = engine(true);
-        let r = play(&at, &[two(), two()], 1, Instant::now() + Duration::from_secs(10)).unwrap();
+        let (at, engine) = engine(2, unknown);
+        let r = play(&at, &[two(), two()], 1, soon()).unwrap();
         assert_eq!((r.finished, r.errors.get("table"), r.errors.get("unknown cards: [\"Sol Rink\"]")), (1, Some(&1), Some(&2)));
         engine.join().unwrap();
     }
 
     #[test]
     fn a_line_may_stop_in_the_middle_of_a_letter() {
-        let (at, engine) = engine(false);
-        let r = play(&at, &[two()], 1, Instant::now() + Duration::from_secs(10)).unwrap();
+        let (at, engine) = engine(2, |r, out| {
+            if r["op"] != "startMatch" {
+                return false;
+            }
+            let over = format!("{}\n", over(&r["user"]));
+            let (now, later) = over.as_bytes().split_at(over.find('\u{e9}').unwrap() + 1);
+            out.write_all(now).unwrap();
+            // Longer than anybody waits for the rest of a line at once.
+            std::thread::sleep(Duration::from_millis(700));
+            out.write_all(later).unwrap();
+            true
+        });
+        let r = play(&at, &[two()], 1, soon()).unwrap();
         assert_eq!((r.finished, r.errors.len()), (1, 0));
         assert!(r.ends.iter().any(|e| e.contains("Ren\u{e9} has won")), "{:?}", r.ends);
         engine.join().unwrap();
@@ -507,31 +551,73 @@ mod tests {
 
     #[test]
     fn a_server_that_others_play_on_too_is_left_as_it_was() {
-        let (at, engine) = engine(true);
-        let r = play(&at, &[two(), two()], 1, Instant::now() + Duration::from_secs(10)).unwrap();
-        assert_eq!(r.answers, 0);
+        let (at, engine) = engine(2, |r, out| {
+            if r["op"] == "startMatch" {
+                say(out, json!({"user": "bot_1_0_0", "method": "GAME_ASK", "data": {"message": "Yes?"}})).unwrap();
+            }
+            unknown(r, out)
+        });
+        let r = play(&at, &[two(), two()], 1, soon()).unwrap();
+        // What others are asked is neither answered nor kept.
+        assert_eq!((r.answers, r.samples.keys().map(String::as_str).collect::<Vec<_>>()), (0, vec!["GAME_OVER", "START_GAME"]));
         let heard = engine.join().unwrap();
-        let of = |op: &str, what: &str| heard.iter().filter(|r| r["op"] == op).map(|r| r[what].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        assert!(heard.iter().all(|r| r["user"] != "bot_1_0_0"));
+        assert!(heard.concat().iter().all(|r| r["user"] != "bot_1_0_0"));
         // Those of another run with the same seed are called something else.
-        let names = of("login", "user");
+        let names = of(&heard[0], "login", "user");
         assert!(names.len() == 4 && names.iter().all(|n| crate::game::is_name(n)));
-        assert_eq!((of("logout", "user"), of("removeTable", "tableId")), (names.clone(), vec!["1".to_string(), "2".into()]));
-        assert_eq!(of("removeTable", "user"), [names[0].clone(), names[2].clone()]);
         assert_ne!(own("bot"), own("bot"));
+        assert!(takes_away(&heard[1], &heard[0], &["1", "2"]), "{:?}", heard[1]);
+        assert_eq!(of(&heard[1], "removeTable", "user"), [names[0].clone(), names[2].clone()]);
+    }
+
+    #[test]
+    fn a_lost_connection_leaves_nothing_behind() {
+        let (at, engine) = engine(2, |r, out| r["op"] == "startMatch" && hang_up(out));
+        let r = play(&at, &[two()], 1, soon()).unwrap();
+        assert_eq!((r.finished, r.errors), (0, [("the server closed the connection".to_string(), 1)].into()));
+        let heard = engine.join().unwrap();
+        assert!(takes_away(&heard[1], &heard[0], &["1"]), "{:?}", heard[1]);
+    }
+
+    #[test]
+    fn whoever_gets_no_table_is_logged_out_too() {
+        let (at, engine) = engine(2, |r, out| r["op"] == "createTable" && say(out, json!({"id": r["id"], "ok": false, "error": "no more tables"})).is_ok());
+        let r = play(&at, &[two()], 1, soon()).unwrap();
+        assert_eq!(r.errors, [("no more tables".to_string(), 1), ("table".into(), 1)].into());
+        let heard = engine.join().unwrap();
+        assert!(takes_away(&heard[1], &heard[0], &[]), "{:?}", heard[1]);
+    }
+
+    #[test]
+    fn a_table_that_opens_when_time_is_up_is_taken_away() {
+        let (at, engine) = engine(2, |r, _| {
+            if r["op"] == "createTable" {
+                std::thread::sleep(Duration::from_millis(2000));
+            }
+            false
+        });
+        let r = play(&at, &[two()], 1, Instant::now() + Duration::from_secs(1)).unwrap();
+        assert_eq!(r.errors, [].into());
+        let heard = engine.join().unwrap();
+        assert!(takes_away(&heard[1], &heard[0], &["1"]), "{:?}", heard[1]);
+    }
+
+    #[test]
+    fn what_cannot_be_taken_away_is_an_error() {
+        let all = [Booked { table: "1".into(), names: vec!["ann".into()] }];
+        for (why, says) in [("no table 1", Ok(())), ("no table or game 1", Ok(())), ("not logged in: ann", Err("not logged in: ann".to_string()))] {
+            let (at, engine) = engine(1, move |r, out| r["op"] == "removeTable" && say(out, json!({"id": r["id"], "ok": false, "error": why})).is_ok());
+            assert_eq!(clear(&at, &all), says);
+            engine.join().unwrap();
+        }
     }
 
     #[test]
     fn a_server_that_goes_away_is_an_error() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = l.local_addr().unwrap().to_string();
-        let engine = std::thread::spawn(move || {
-            let mut from = BufReader::new(l.accept().unwrap().0);
-            // Two people, their table, and then it is gone.
-            (0..3).for_each(|_| drop(from.read_line(&mut String::new())));
-        });
-        let r = play(&at, &[two()], 1, Instant::now() + Duration::from_secs(10)).unwrap();
-        assert_eq!((r.finished, r.errors), (0, [("the server closed the connection".to_string(), 1)].into()));
+        let (at, engine) = engine(1, |r, out| r["op"] == "createTable" && hang_up(out));
+        let r = play(&at, &[two()], 1, soon()).unwrap();
+        let errors: Vec<&str> = r.errors.keys().map(String::as_str).collect();
+        assert!(r.finished == 0 && matches!(errors[..], [left, "the server closed the connection"] if left.starts_with("not everything could be taken away: ")), "{errors:?}");
         engine.join().unwrap();
     }
 }

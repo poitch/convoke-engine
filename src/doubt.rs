@@ -87,6 +87,10 @@ impl Doubts<'_> {
         self.same("life", &n("life"), &(p.life.unwrap_or(0) as i64), "");
         self.same("hand", &n("handCount"), &(p.hand.unwrap_or(0) as i64), "");
         self.same("library", &n("libraryCount"), &(p.library.unwrap_or(0) as i64), "");
+        self.same("out", &yes(&old["hasLeft"]), &p.out.unwrap_or(false), "");
+        let held = [("monarch", "Monarch"), ("initiative", "Initiative")].into_iter().filter(|(k, _)| yes(&old[k])).map(|(_, title)| title);
+        let titles: Vec<&str> = held.chain(old["designationNames"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect();
+        self.same("titles", &titles, &p.titles.all.iter().map(String::as_str).collect(), "");
         self.same("player counters", &counters(&old["counters"]), &counted(&p.counters), "");
         let m = &p.mana;
         for (k, is) in [("white", m.white), ("blue", m.blue), ("black", m.black), ("red", m.red), ("green", m.green), ("colorless", m.colorless)] {
@@ -130,8 +134,10 @@ impl Doubts<'_> {
         let there: Vec<Object> = there.into_iter().cloned().collect();
         let mut ids = vec![];
         let mut all: Vec<_> = old.as_object().into_iter().flatten().collect();
-        // As they were written, which a parsed object has forgotten.
-        all.sort_by_cached_key(|x| self.text.find(&format!("\"{}\":{{", x.0)));
+        if ordered {
+            // As they were written, which a parsed object has forgotten.
+            all.sort_by_cached_key(|x| self.text.find(&format!("\"{}\":{{", x.0)));
+        }
         for (id, v) in all {
             let n = (self.number)(id);
             ids.push(n);
@@ -165,7 +171,7 @@ impl Doubts<'_> {
             return;
         }
         let was = |k: &str| yes(&old[k]);
-        for (k, is, not) in [("tapped", o.tapped, false), ("flipped", o.flipped, false), ("phasedIn", o.phased_out, true), ("transformed", o.transformed, false), ("copy", o.copy, false)] {
+        for (k, is, not) in [("tapped", o.tapped, false), ("flipped", o.flipped, false), ("phasedIn", o.phased_out, true), ("transformed", o.transformed, false), ("copy", o.copy, false), ("summoningSickness", o.sick, false)] {
             self.same(k, &(was(k) != not), &is.unwrap_or(false), &name);
         }
         let creature = c.types.iter().any(|t| t == "Creature");
@@ -204,7 +210,7 @@ impl Doubts<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{Ids, Step, Turn};
+    use crate::proto::{Ids, Player, Step, Texts, Turn};
     use serde_json::json;
 
     /// Number 1 attacks player 9, and 2 blocks it. A commander is still where it was.
@@ -239,6 +245,29 @@ mod tests {
         }
         old["step"] = json!("DECLARE_ATTACKERS");
         assert!(matches!(&doubts(&old, &now)[..], [d] if d.starts_with("step")));
+    }
+
+    #[test]
+    fn who_is_out_what_they_hold_and_what_is_sick_are_compared() {
+        let now = State {
+            cards: vec![Card { id: 5, name: "Norin the Wary".into(), ..Default::default() }],
+            players: vec![Player { id: 8, titles: Texts { all: vec!["Monarch".into(), "Initiative".into(), "City's Blessing".into()], ..Default::default() }.into(), ..Default::default() }, Player { id: 9, out: Some(true), ..Default::default() }],
+            objects: vec![Object { id: 1, zone: Some(Zone::ZONE_BATTLEFIELD.into()), card: Some(5), controller: Some(8), sick: Some(true), ..Default::default() }],
+            ..Default::default()
+        };
+        let old = json!({"players": [
+            {"playerId": "8", "monarch": true, "initiative": true, "designationNames": ["City's Blessing"], "battlefield": {"1": {"name": "Norin the Wary", "phasedIn": true, "summoningSickness": true}}},
+            {"playerId": "9", "hasLeft": true},
+        ]});
+        assert_eq!(doubts(&old, &now), [""; 0]);
+        for (at, is, what) in [
+            ("/players/0/monarch", json!(false), "titles"), ("/players/0/initiative", json!(false), "titles"), ("/players/0/designationNames", json!([]), "titles"),
+            ("/players/1/hasLeft", json!(false), "out"), ("/players/0/battlefield/1/summoningSickness", json!(false), "summoningSickness"),
+        ] {
+            let mut old = old.clone();
+            *old.pointer_mut(at).unwrap() = is;
+            assert!(matches!(&doubts(&old, &now)[..], [d] if d.starts_with(what)), "{at}: {:?}", doubts(&old, &now));
+        }
     }
 
     #[test]

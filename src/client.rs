@@ -6,7 +6,7 @@ use crate::wire::dial;
 use buffa::Message;
 use std::collections::VecDeque;
 use std::io::{BufReader, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
@@ -33,6 +33,10 @@ impl Caller {
             r => return Err(format!("no welcome but {r:?}")),
         }
         Ok(c)
+    }
+    pub fn hang_up(&self) {
+        // The other end may have done so already.
+        let _ = self.out.shutdown(Shutdown::Both);
     }
     /// Sends a request and does not wait for its reply, which has this number.
     pub fn tell(&mut self, what: impl Into<What>) -> Res<u32> {

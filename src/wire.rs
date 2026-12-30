@@ -3,7 +3,7 @@ use crate::flags::setting;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
@@ -23,29 +23,54 @@ pub fn dial(addr: &str) -> std::io::Result<TcpStream> {
     Err(why)
 }
 
-/// Connects by the old protocol and says the key first, if the environment has one. That request has
-/// the number 0.
-pub fn dial_in(addr: &str) -> std::io::Result<TcpStream> {
-    let mut s = dial(addr)?;
-    if let Some(key) = setting("ENGINE_KEY").map_err(std::io::Error::other)? {
-        let mut first = hello(Some(&key), true);
-        first["id"] = json!(0);
-        s.write_all(format!("{first}\n").as_bytes())?;
-    }
-    Ok(s)
-}
 /// What a connection may start with.
 pub fn hello(key: Option<&str>, events: bool) -> Value {
     json!({"op": "hello", "key": key, "events": events})
 }
 
-/// One connection by the bridge's protocol, as a game server holds one.
-pub struct Wire {
+/// The end of a connection that sends requests, each with the next number.
+pub struct Sender {
     out: TcpStream,
+    sent: u64,
+}
+impl Sender {
+    /// Sends a request and does not wait for its reply, which has this number.
+    pub fn tell(&mut self, mut v: Value) -> Res<u64> {
+        self.sent += 1;
+        v["id"] = json!(self.sent);
+        self.out.write_all(format!("{v}\n").as_bytes()).map_err(|e| e.to_string())?;
+        Ok(self.sent)
+    }
+}
+impl Drop for Sender {
+    /// Hangs up, also for whoever still reads on another thread.
+    fn drop(&mut self) {
+        let _ = self.out.shutdown(Shutdown::Both);
+    }
+}
+/// The end that hears replies and events.
+pub struct Lines {
     from: BufReader<TcpStream>,
     /// What has come of the next line.
     line: Vec<u8>,
-    sent: u64,
+}
+impl Lines {
+    /// The next line as it came, whoever it is for, if all of it is there before the socket gives up waiting.
+    pub fn next(&mut self) -> Res<Option<Vec<u8>>> {
+        match self.from.read_until(b'\n', &mut self.line) {
+            Ok(0) => Err("the server closed the connection".into()),
+            Ok(_) if self.line.ends_with(b"\n") => Ok(Some(std::mem::take(&mut self.line))),
+            Ok(_) => Ok(None),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// One connection by the bridge's protocol, as a game server holds one.
+pub struct Wire {
+    to: Sender,
+    from: Lines,
     /// What the names of those begin with whose events it hears. A server sends every event to everybody.
     whose: String,
     /// Events not looked at yet.
@@ -63,26 +88,20 @@ impl Wire {
     pub fn with(addr: &str, key: Option<&str>, events: bool) -> Res<Wire> {
         let out = dial(addr).map_err(|e| format!("cannot connect to {addr}: {e}"))?;
         out.set_read_timeout(Some(PATIENCE)).map_err(|e| e.to_string())?;
-        let from = BufReader::with_capacity(1 << 20, out.try_clone().map_err(|e| e.to_string())?);
-        let mut w = Wire { out, from, line: vec![], sent: 0, whose: String::new(), events: VecDeque::new() };
+        let from = Lines { from: BufReader::with_capacity(1 << 20, out.try_clone().map_err(|e| e.to_string())?), line: vec![] };
+        let mut w = Wire { to: Sender { out, sent: 0 }, from, whose: String::new(), events: VecDeque::new() };
         if key.is_some() || !events {
             w.ask(hello(key, events))?;
         }
         Ok(w)
     }
+    /// Its two ends, for whoever looks at every line as it comes.
+    pub fn ends(self) -> (Sender, Lines) {
+        (self.to, self.from)
+    }
     /// The next line, whoever it is for, if one is there before the socket gives up waiting.
     fn line(&mut self) -> Res<Option<Value>> {
-        match self.from.read_until(b'\n', &mut self.line) {
-            Ok(0) => Err("the server closed the connection".into()),
-            Ok(_) if self.line.ends_with(b"\n") => {
-                let v = serde_json::from_slice(&self.line).map_err(|e| format!("not JSON: {e}"));
-                self.line.clear();
-                v.map(Some)
-            }
-            Ok(_) => Ok(None),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Ok(None),
-            Err(e) => Err(e.to_string()),
-        }
+        self.from.next()?.map(|l| serde_json::from_slice(&l).map_err(|e| format!("not JSON: {e}"))).transpose()
     }
     fn is_ours(&self, v: &Value) -> bool {
         v["user"].as_str().is_none_or(|u| u.starts_with(&self.whose))
@@ -105,7 +124,7 @@ impl Wire {
     /// Reads what has come by now and keeps it, for a connection that is not looked at for a while. A server
     /// hangs up on whoever lets too much gather.
     pub fn keep_up(&mut self) -> Res<()> {
-        self.out.set_read_timeout(Some(Duration::from_millis(1))).map_err(|e| e.to_string())?;
+        self.to.out.set_read_timeout(Some(Duration::from_millis(1))).map_err(|e| e.to_string())?;
         // No longer than this, however much there is.
         let until = Instant::now() + Duration::from_secs(1);
         while let Some(e) = self.line()? {
@@ -116,22 +135,19 @@ impl Wire {
                 break;
             }
         }
-        self.out.set_read_timeout(Some(PATIENCE)).map_err(|e| e.to_string())
+        self.to.out.set_read_timeout(Some(PATIENCE)).map_err(|e| e.to_string())
     }
     /// Sends a request and does not wait for its reply, which has this number.
-    pub fn tell(&mut self, mut v: Value) -> Res<u64> {
-        self.sent += 1;
-        v["id"] = json!(self.sent);
-        self.out.write_all(format!("{v}\n").as_bytes()).map_err(|e| e.to_string())?;
-        Ok(self.sent)
+    pub fn tell(&mut self, v: Value) -> Res<u64> {
+        self.to.tell(v)
     }
     pub fn ask(&mut self, v: Value) -> Res<Value> {
         let what = v["op"].as_str().unwrap_or("").to_string();
         let failed = |why: String| format!("{what}: {why}");
-        self.tell(v).map_err(failed)?;
+        let sent = self.tell(v).map_err(failed)?;
         let until = Instant::now() + Duration::from_secs(20);
         while let Some(mut r) = self.read(until).map_err(failed)? {
-            if r["id"].as_u64() == Some(self.sent) {
+            if r["id"].as_u64() == Some(sent) {
                 return refusal(&r).map_or_else(|| Ok(r["result"].take()), |why| Err(failed(why)));
             }
             self.events.push_back(r);
@@ -164,6 +180,24 @@ pub fn refusal(reply: &Value) -> Option<String> {
 /// Asks a server one thing that needs no login. The key, where it wants one, is taken from the environment.
 pub fn ask(addr: &str, op: Value) -> Res<Value> {
     Wire::with(addr, setting("ENGINE_KEY")?.as_deref(), false)?.ask(op)
+}
+
+/// The next one to connect to an engine that a test plays. If nobody does, that is a failure and not a wait
+/// without an end.
+#[cfg(test)]
+pub fn accept(l: &std::net::TcpListener) -> TcpStream {
+    l.set_nonblocking(true).unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        match l.accept() {
+            Ok((s, _)) => {
+                s.set_nonblocking(false).unwrap();
+                return s;
+            }
+            Err(e) if Instant::now() > until => panic!("nobody connects: {e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -218,9 +252,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(250));
                 to.write_all(b).unwrap();
             });
-            let out = dial(&addr).unwrap();
-            out.set_read_timeout(Some(PATIENCE)).unwrap();
-            let mut w = Wire { from: BufReader::new(out.try_clone().unwrap()), out, line: Default::default(), sent: 0, whose: String::new(), events: VecDeque::new() };
+            let mut w = Wire::with(&addr, None, true).unwrap();
             assert_eq!(w.ask(json!({"op": "status"})), Ok(json!({"name": "Séance"})));
         });
     }

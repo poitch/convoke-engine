@@ -242,6 +242,15 @@ fn stop(why: &str) -> ! {
 fn read(path: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| stop(&format!("{path}: {e}")))
 }
+fn write(path: &str, text: &str) {
+    std::fs::write(path, text).unwrap_or_else(|e| stop(&format!("{path}: {e}")))
+}
+/// Stops now if this cannot be written, and not after a long run. What is in it stays there until then.
+fn writable(path: &str) {
+    if let Err(e) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+        stop(&format!("{path}: {e}"));
+    }
+}
 
 /// Asks a running server something, and prints what it says. Fails if it does not answer, so that
 /// `status` serves as a health check.
@@ -260,6 +269,9 @@ fn ask(args: &[String], alone: &[&str], what: impl FnOnce(&flags::Flags) -> serd
 fn replay(args: &[String]) {
     let f = Flags::new(args, &["--moves", "--most"], &["--quiet", "--doubt"]);
     let [path] = f.names else { stop("which diary?") };
+    if f.has("--most") && !f.has("--doubt") {
+        stop("--most is how many doubts to print, and without --doubt there are none");
+    }
     let past = diary::read(Path::new(path)).unwrap_or_else(|e| stop(&e.to_string()));
     // The way a server makes a game again after going down, showing nobody anything until the end.
     let (most, quiet, doubt, lines) = (f.num("--moves", u64::MAX) as usize, f.has("--quiet"), f.has("--doubt"), f.num("--most", 40) as usize);
@@ -419,7 +431,7 @@ fn server_for(f: &Flags, prog: &Arc<Program>, seed: u64) -> String {
         // Kept, to play them again by `replay`.
         config.diary = f.text("--diary").map(PathBuf::from);
         config.keep = config.diary.is_some();
-        let s = server::Server::new(prog.clone(), config).unwrap();
+        let s = server::Server::new(prog.clone(), config).unwrap_or_else(|e| stop(&e));
         std::thread::spawn(move || s.listen(on));
         at
     })
@@ -431,6 +443,9 @@ fn take_tour(args: &[String]) {
     let new = args.iter().any(|a| a == "--new");
     let f = Flags::decks(args, &if new { vec![] } else { [&["--at"], SERVER].concat() }, &["--new"]);
     named(&f);
+    if f.names.len() == 1 {
+        stop("two decks or more, for somebody to play against");
+    }
     let seed = f.num("--seed", 1);
     let prog = Program::new(&roots());
     let seats = tables(&f, &prog, 1, seed).remove(0);
@@ -447,6 +462,9 @@ fn take_down(args: &[String]) {
     let routed = args.iter().any(|a| a == "--routed");
     let f = Flags::decks(args, &[&["--ai", "--skill", "--games", "--play", "--threads"][..], if routed { &[] } else { &["--kills"] }].concat(), &["--new", "--routed"]);
     let (n, seed) = (f.some("--games", 6), f.num("--seed", 1));
+    if routed && n < crash::NAMES.len() as u64 {
+        stop(&format!("--games {n}: with --routed there are {} engines, and each has to have one", crash::NAMES.len()));
+    }
     let prog = Program::new(&roots());
     let tables: Vec<Vec<Seat>> = tables(&f, &prog, n, seed);
     let dir = std::env::temp_dir().join(format!("convoke-engine-crash-{}", std::process::id()));
@@ -471,6 +489,24 @@ fn ended(r: Result<Vec<String>, String>, dir: &Path) {
     std::process::exit(!faults.is_empty() as i32);
 }
 
+/// What went wrong, and how often.
+fn print_errors(errors: &BTreeMap<String, u32>) {
+    errors.iter().for_each(|(e, n)| println!("{n:5}  {e}"));
+}
+/// How games ended, and what they consisted of.
+fn print_games(ends: &[String], kinds: &BTreeMap<String, u32>) {
+    ends.iter().for_each(|e| println!("over: {e}"));
+    println!("{}", kinds.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", "));
+}
+/// Of these times, which are sorted, the one that so many percent are below. In milliseconds.
+fn percentile(micros: &[u64], p: usize) -> f64 {
+    micros.get(micros.len() * p / 100).map_or(0.0, |w| *w as f64 / 1000.0)
+}
+/// Ends well if questions were answered and nothing went wrong.
+fn judge(answers: u64, errors: &BTreeMap<String, u32>) -> ! {
+    std::process::exit((answers == 0 || !errors.is_empty()) as i32)
+}
+
 /// Plays games over the wire, against a server started here unless one is named.
 fn play_bots(args: &[String]) {
     let new = args.iter().any(|a| a == "--new");
@@ -478,40 +514,35 @@ fn play_bots(args: &[String]) {
     let f = Flags::decks(args, &[&["--ai", "--skill", "--at", "--games", "--secs"], SERVER, with].concat(), alone);
     named(&f);
     let (n, seed) = (f.some("--games", 4) as usize, f.num("--seed", 1));
+    let save = f.text("--save").inspect(|p| writable(p));
     let prog = Program::new(&roots());
     let tables: Vec<Vec<Seat>> = tables(&f, &prog, n as u64, seed);
     let at = server_for(&f, &prog, seed);
     let start = std::time::Instant::now();
+    let until = start + Duration::from_secs(f.num("--secs", 45));
     if new {
-        let r = caller::play(&at, &tables, seed, start + Duration::from_secs(f.num("--secs", 45))).unwrap_or_else(|e| stop(&e));
-        r.errors.iter().for_each(|(e, n)| println!("{n:5}  {e}"));
+        let r = caller::play(&at, &tables, seed, until).unwrap_or_else(|e| stop(&e));
+        print_errors(&r.errors);
         r.nowhere.iter().filter(|n| *n.1 > 1 || f.has("--all")).for_each(|(e, n)| println!("{n:5}  led nowhere: {}", e.replace('\n', " / ").chars().take(300).collect::<String>()));
-        r.ends.iter().for_each(|e| println!("over: {e}"));
-        println!("{}", r.kinds.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", "));
-        let wait = |p: usize| r.waits.get(r.waits.len() * p / 100).map_or(0.0, |w| *w as f64 / 1000.0);
+        print_games(&r.ends, &r.kinds);
         println!(
             "{} of {} games finished, {} turns, the longest {}, {} answers in {:.1?}; {} updates, {} KB, {} of it for {} cards; {} whole, {} compared, {} resumed; {} answers led nowhere, {} loops, {} cards named in the log; next question after {:.1} ms (half), {:.1} ms (95%), {:.1} ms (99%)",
-            r.finished, r.games, r.turns, r.latest, r.answers, start.elapsed(), r.updates, r.bytes >> 10, r.card_bytes >> 10, r.cards, r.wholes, r.compared, r.resumed, r.nowhere.values().sum::<u32>(), r.loops, r.named, wait(50), wait(95), wait(99)
+            r.finished, r.games, r.turns, r.latest, r.answers, start.elapsed(), r.updates, r.bytes >> 10, r.card_bytes >> 10, r.cards, r.wholes, r.compared, r.resumed, r.nowhere.values().sum::<u32>(), r.loops, r.named, percentile(&r.waits, 50), percentile(&r.waits, 95), percentile(&r.waits, 99)
         );
-        std::process::exit((r.answers == 0 || !r.errors.is_empty()) as i32);
+        judge(r.answers, &r.errors);
     }
-    let r = bots::play(&at, &tables, seed, start + Duration::from_secs(f.num("--secs", 45))).unwrap_or_else(|e| stop(&e.to_string()));
+    let r = bots::play(&at, &tables, seed, until).unwrap_or_else(|e| stop(&e));
     let took = start.elapsed();
-    for (e, n) in &r.errors {
-        println!("{n:5}  {e}");
-    }
-    r.ends.iter().for_each(|e| println!("over: {e}"));
-    if let Some(p) = f.text("--save") {
-        let all: Vec<&str> = r.samples.values().flatten().map(String::as_str).collect();
-        std::fs::write(p, all.join("\n")).unwrap();
-    }
-    println!("{}", r.kinds.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", "));
-    let wait = |p: usize| r.waits.get(r.waits.len() * p / 100).map_or(0.0, |w| *w as f64 / 1000.0);
+    print_errors(&r.errors);
+    print_games(&r.ends, &r.kinds);
     println!(
         "{} of {} games finished, {} turns, the longest {}, {} answers in {took:.1?}; {} lines, {} MB; next question after {:.1} ms (half), {:.1} ms (95%), {:.1} ms (99%)",
-        r.finished, r.games, r.turns, r.latest, r.answers, r.lines, r.bytes >> 20, wait(50), wait(95), wait(99)
+        r.finished, r.games, r.turns, r.latest, r.answers, r.lines, r.bytes >> 20, percentile(&r.waits, 50), percentile(&r.waits, 95), percentile(&r.waits, 99)
     );
-    std::process::exit((r.answers == 0 || !r.errors.is_empty()) as i32);
+    if let Some(p) = save {
+        write(&p, &r.samples.values().flatten().map(String::as_str).collect::<Vec<_>>().join("\n"));
+    }
+    judge(r.answers, &r.errors);
 }
 
 /// Many tables at a person's pace against a running server, and what they cost it.
@@ -530,12 +561,10 @@ fn load(args: &[String]) {
         most: Duration::from_secs(f.num("--most", 300)),
         seed,
     };
-    let r = load::run(&at, &tables, &plan).unwrap_or_else(|e| stop(&e.to_string()));
+    let r = load::run(&at, &tables, &plan).unwrap_or_else(|e| stop(&e));
     let of = |w: &[f64], p: usize| w.get(w.len() * p / 100).copied().unwrap_or(0.0);
     let list = |v: &[f64]| v.iter().map(|x| format!("{x:.1}")).collect::<Vec<_>>().join("+");
-    for (e, n) in &r.errors {
-        println!("{n:5}  {e}");
-    }
+    print_errors(&r.errors);
     let cpu: f64 = r.cpu.iter().sum();
     println!(
         "{} tables, {} playing, {} over; there after {:.0} s at turn {:.1}; warming up {:.1} ms (half) {:.1} (95%) {:.1} (99%)\n{} answers in {:.1} s; wait {:.1} ms (half) {:.1} (95%) {:.1} (99%) {:.1} (most); cpu {} s = {:.2} cores, {:.1} ms an answer; memory {} MB; the players used {:.2} cores; {} MB sent",
@@ -543,7 +572,7 @@ fn load(args: &[String]) {
         r.answers, r.secs, of(&r.waits, 50), of(&r.waits, 95), of(&r.waits, 99), r.waits.last().unwrap_or(&0.0),
         list(&r.cpu), cpu / r.secs, cpu * 1e3 / r.answers.max(1) as f64, list(&r.mb), r.own / r.secs, r.bytes >> 20
     );
-    std::process::exit((r.answers == 0 || !r.errors.is_empty()) as i32);
+    judge(r.answers, &r.errors);
 }
 
 /// How fast one game goes with everything its players would be sent, and where the time goes.
@@ -566,7 +595,7 @@ fn bench(args: &[String]) {
         let config = server::Config::default();
         let start = diary::Start { rules: game::Rules::commander(seats.len()), seats, seed, secret: 1, room: config.room, think: f.num("--think", config.think), at: 0 };
         if f.has("--new") {
-            let (n, took, bytes, mut live) = caller::bench(&prog, &start, seed, most, until, profile);
+            let (n, took, bytes, mut live) = caller::bench(&prog, &start, seed, most, until, profile).unwrap_or_else(|e| stop(&e));
             if n == 0 {
                 stop("nobody was asked anything");
             }
@@ -585,7 +614,7 @@ fn bench(args: &[String]) {
                 }
                 l
             },
-            start.seats.len(), seed, most, until,
+            seed, most, until,
         );
         if b.answers == 0 {
             stop("nobody was asked anything");
@@ -764,8 +793,15 @@ impl<'a> Flags<'a> {
     /// The decks named, or four made up; `--ai n` leaves the last ones to computers.
     fn table(&self, prog: &Arc<Program>, seed: u64) -> Vec<Seat> {
         let mut seats = if self.has("--random") { game::random_seats(prog, 4, seed) } else { self.seats() };
-        let n = seats.len().saturating_sub(self.num("--ai", 0) as usize).max(1);
-        seats[n..].iter_mut().for_each(|s| s.skill = Some(self.num("--skill", 6) as i32));
+        let ai = self.num("--ai", 0) as usize;
+        if let Some(x) = ["--skill", "--think"].iter().find(|x| ai == 0 && self.has(x)) {
+            stop(&format!("{x} is for computers, and without --ai there are none"));
+        }
+        if ai >= seats.len() {
+            stop(&format!("--ai {ai}: of {} players one at least has to be a person", seats.len()));
+        }
+        let people = seats.len() - ai;
+        seats[people..].iter_mut().for_each(|s| s.skill = Some(self.num("--skill", 6) as i32));
         seats
     }
     fn seats(&self) -> Vec<Seat> {
@@ -783,13 +819,13 @@ fn play(args: &[String]) {
     let start = std::time::Instant::now();
     let prog = Program::new(&roots());
     let seed = f.num("--seed", 1);
-    let seats = if f.has("--random") { game::random_seats(&prog, 4, seed) } else { f.seats() };
+    let seats = f.table(&prog, seed);
     let (turns, secs, quiet, profile) = (f.num("--turns", 200) as i32, f.num("--secs", 50), f.has("--quiet"), f.has("--profile"));
     let r = deep(|| run_game(&prog, &seats, seed, turns, start + Duration::from_secs(secs), !quiet, profile));
     println!("{}\n{}", r.end, r.detail);
     println!("{} turns, {} answers, {:.1}M calls, {:.1?}, {} KB of objects", r.turns, r.answers, r.ops as f64 / 1e6, r.time, r.pages * 64 / 10);
     println!("{}", r.profile);
-    std::process::exit(r.went_wrong() as i32);
+    std::process::exit((r.went_wrong() || !r.was_played()) as i32);
 }
 
 /// The ways for a game to end in which nothing went wrong.
@@ -813,6 +849,10 @@ struct Report {
 impl Report {
     fn went_wrong(&self) -> bool {
         !self.errors.is_empty() || ![PLAYED, TURNS, TIME].contains(&&*self.end)
+    }
+    /// If not, it says nothing: it was cut short before anybody had answered anything.
+    fn was_played(&self) -> bool {
+        self.answers > 0 || self.end == PLAYED
     }
 }
 
@@ -980,7 +1020,7 @@ fn games(args: &[String]) {
         all.len(), sum(|r| r.turns as f64), sum(|r| r.answers as f64), sum(|r| r.ops as f64) / 1e6,
         sum(|r| r.time.as_secs_f64()) * 1000.0 / sum(|r| r.answers as f64), start.elapsed()
     );
-    std::process::exit((all.is_empty() || all.iter().any(|r| r.1.went_wrong())) as i32);
+    std::process::exit((!all.iter().any(|r| r.1.was_played()) || all.iter().any(|r| r.1.went_wrong())) as i32);
 }
 
 /// Runs XMage's own tests and groups what fails. It ends well only if there was something to run, all of it
@@ -990,6 +1030,7 @@ fn test(args: &[String]) {
     let start = std::time::Instant::now();
     let until = start + Duration::from_secs(f.num("--secs", 55));
     let known = f.text("--known").map(|p| read(&p));
+    let out = f.text("--out").inspect(|p| writable(p));
     let prog = Program::new(&game::test_roots(&checkout()));
     prog.take_notes();
     let (mut cases, unread) = deep(|| suite::cases(&prog, |n| f.names.is_empty() || f.names.iter().any(|p| n.contains(p.as_str()))));
@@ -1048,10 +1089,6 @@ fn test(args: &[String]) {
     });
     let mut all = all.into_inner().unwrap();
     all.sort_by(|a, b| a.0.cmp(&b.0));
-    if let Some(out) = f.text("--out") {
-        let lines: Vec<String> = all.iter().map(|(n, r)| format!("{}\t{n}\t{}", if r.failed.is_none() { "ok" } else { "FAILED" }, r.failed.as_deref().unwrap_or("").replace('\n', "\\n"))).collect();
-        std::fs::write(out, lines.join("\n") + "\n").unwrap();
-    }
     let digits = regex::Regex::new(r"\[[0-9a-f]{3}\]|[0-9a-f]{8}-[0-9a-f-]+|\d+").unwrap();
     let mut by: BTreeMap<String, Vec<&(String, suite::Outcome)>> = BTreeMap::new();
     let mut theirs: BTreeMap<&str, usize> = BTreeMap::new();
@@ -1102,6 +1139,10 @@ fn test(args: &[String]) {
     }
     if !unread.is_empty() {
         println!("no Java that this engine can read, so nobody knows what tests are in there: {}", unread.join(", "));
+    }
+    if let Some(out) = out {
+        let lines: Vec<String> = all.iter().map(|(n, r)| format!("{}\t{n}\t{}", if r.failed.is_none() { "ok" } else { "FAILED" }, r.failed.as_deref().unwrap_or("").replace('\n', "\\n"))).collect();
+        write(&out, &(lines.join("\n") + "\n"));
     }
     std::process::exit((!new.is_empty() || !unread.is_empty() || left > 0 || all.is_empty()) as i32);
 }

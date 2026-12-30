@@ -1,6 +1,7 @@
 //! Bots that play whole games by the engine's own protocol, knowing only what they are sent, and
 //! somebody who looks on. The bots do not think. What they check is that every game can be played
 //! like this, and that what they have been sent adds up.
+use crate::bots::own;
 use crate::client::{said, Caller};
 use crate::crash::{is_played, Plays};
 use crate::game::{self, Seat};
@@ -311,6 +312,11 @@ pub struct Place {
     pub errors: usize,
     answered: Option<Instant>,
 }
+impl Place {
+    fn of(s: &proto::Started) -> Place {
+        Place { id: s.game.clone(), keys: s.keys.iter().chain([&s.watch_key]).cloned().collect(), ..Default::default() }
+    }
+}
 /// Bots at several tables, over one connection.
 pub struct Crowd {
     at: String,
@@ -329,6 +335,8 @@ pub struct Crowd {
     /// Follows that have no reply yet, and those that have to be tried again.
     asked: FxHashMap<u32, u32>,
     away: Vec<(Instant, u32)>,
+    /// What was asked to start, by table, for as long as nobody has said whether it did.
+    starting: BTreeMap<usize, proto::Start>,
     /// Now and then looks a second time, or lets go and comes back.
     pub restless: bool,
     trace: bool,
@@ -352,44 +360,106 @@ impl Crowd {
         rng.seed(seed);
         let mut c = Crowd {
             at: at.into(), key: key.into(), wire: Caller::with(at, key)?, tables: vec![], views: Default::default(), rng, report: Report { games: tables.len(), ..Default::default() },
-            bots: Default::default(), open: Default::default(), said: Default::default(), last: Default::default(), asked: Default::default(), away: vec![], restless: false, trace: talk()?.trace,
+            bots: Default::default(), open: Default::default(), said: Default::default(), last: Default::default(), asked: Default::default(), away: vec![], starting: Default::default(), restless: false, trace: talk()?.trace,
         };
-        let ids = tables.iter().enumerate().map(|(t, seats)| c.wire.tell(table(seats, &format!("table {t}"), t % 2 == 1))).collect::<Res<Vec<_>>>()?;
-        let mut started: FxHashMap<u32, proto::Started> = Default::default();
-        let (mut heard, mut fine) = (0, Ok(()));
-        let until = Instant::now() + Duration::from_secs(60);
-        while heard < ids.len() {
-            match c.wire.packet(until)? {
-                Some(packet::What::Reply(r)) => {
-                    heard += 1;
-                    match r.what {
-                        Some(reply::What::Started(s)) => drop(started.insert(r.id, *s)),
-                        _ => fine = fine.and(Err(format!("no game: {}", r.error.text))),
-                    }
-                }
-                Some(packet::What::Update(_)) => {}
-                None => {
-                    fine = fine.and(Err("the games do not start".into()));
-                    break;
-                }
-            }
-        }
-        for s in ids.iter().filter_map(|id| started.remove(id)) {
-            c.tables.push(Place { id: s.game.clone(), keys: s.keys.iter().chain([&s.watch_key]).cloned().collect(), ..Default::default() });
-        }
-        if let Err(why) = fine.and_then(|_| c.follow()) {
-            // That is what went wrong, whether they can be stopped or not.
-            let _ = c.leave();
-            return Err(why);
+        if let Err(why) = c.start(tables).and_then(|_| c.follow()) {
+            return Err(c.leave().map_or_else(|left| format!("{why}; {left}"), |_| why.clone()));
         }
         Ok(c)
     }
-    /// Stops every game that is still on. Else the server keeps it for a day.
-    fn leave(&mut self) -> Res<()> {
-        for t in self.tables.iter().filter(|t| t.over.is_none()) {
-            // It may have ended just now, and then it is refused.
-            self.wire.reply(proto::Stop { game: t.id.clone(), ..Default::default() }, Duration::from_secs(20)).map_err(|e| format!("a game cannot be stopped: {e}"))?;
+    /// Starts a game at each of these tables. If that fails for one, the others may have begun.
+    fn start(&mut self, tables: &[Vec<Seat>]) -> Res<()> {
+        let start = |(t, seats): (usize, &Vec<Seat>)| (t, proto::Start { token: own("start"), ..table(seats, &format!("table {t}"), t % 2 == 1) });
+        self.starting = tables.iter().enumerate().map(start).collect();
+        match self.begin(Duration::from_secs(60))?.first() {
+            Some(why) => Err(format!("no game: {why}")),
+            None => Ok(()),
         }
+    }
+    /// Asks for every game that nobody has said yet has begun, and gives the reasons why some do not.
+    fn begin(&mut self, long: Duration) -> Res<Vec<String>> {
+        let (mut begun, mut refused) = (BTreeMap::new(), vec![]);
+        let r = self.begun(&mut begun, &mut refused, Instant::now() + long);
+        // In the order in which they were asked for.
+        self.tables.extend(begun.into_values());
+        r.map(|_| refused)
+    }
+    fn begun(&mut self, begun: &mut BTreeMap<usize, Place>, refused: &mut Vec<String>, until: Instant) -> Res<()> {
+        let mut ids: FxHashMap<u32, usize> = Default::default();
+        for (t, start) in &self.starting {
+            ids.insert(self.wire.tell(start.clone())?, *t);
+        }
+        while !ids.is_empty() {
+            let Some(what) = self.wire.packet(until)? else { return Err("the games do not start".into()) };
+            let packet::What::Reply(r) = what else { continue };
+            let Some(t) = ids.remove(&r.id) else { continue };
+            // Then it may have begun, and is to be asked for again.
+            if r.error.code != Code::CODE_AWAY {
+                self.starting.remove(&t);
+            }
+            match r.what {
+                Some(reply::What::Started(s)) => drop(begun.insert(t, Place::of(&s))),
+                _ => refused.push(r.error.text.clone()),
+            }
+        }
+        Ok(())
+    }
+    /// Starts one more game, on the engine that this is a connection to, and plays until somebody there has
+    /// answered.
+    pub fn one_more(&mut self, on: &mut Caller, seats: &[Seat]) -> Res<()> {
+        let t = self.tables.len();
+        let Some(reply::What::Started(s)) = on.ask(table(seats, &format!("table {t}"), false))? else { return Err("no game, and no reason".into()) };
+        self.tables.push(Place::of(&s));
+        self.report.games += 1;
+        (0..self.tables[t].keys.len()).try_for_each(|i| self.follow_one(Crowd::number(t, i)))?;
+        let until = Instant::now() + Duration::from_secs(20);
+        while self.tables[t].answers == 0 && self.tables[t].over.is_none() {
+            if Instant::now() > until {
+                return Err("nobody at a new game is asked anything".into());
+            }
+            self.play_on(Duration::from_millis(20))?;
+        }
+        Ok(())
+    }
+    /// Stops every game, by another connection if this one is gone. Else the server keeps one that is on for a
+    /// day, and one that is over for an hour.
+    fn leave(&mut self) -> Res<()> {
+        let (until, mut connected) = (Instant::now() + Duration::from_secs(20), true);
+        loop {
+            let tried = if connected { self.stop() } else { self.dial().and_then(|_| self.stop()) };
+            connected = tried.is_ok();
+            let why = match tried {
+                Ok(None) => return Ok(()),
+                Ok(Some(why)) | Err(why) => why,
+            };
+            if Instant::now() > until {
+                return Err(format!("not every game could be stopped: {why}"));
+            }
+            // An engine may be on its way back.
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    /// Stops what it can, and says why something cannot be stopped yet. An error is about the connection.
+    fn stop(&mut self) -> Res<Option<String>> {
+        // There has to be time for more than one connection.
+        const ONE: Duration = Duration::from_secs(5);
+        // What has begun without our having heard of it is known after this. What is refused has not.
+        let heard = self.begin(ONE);
+        let mut left = self.starting.first_key_value().map(|(t, _)| format!("nobody knows whether table {t} has a game"));
+        for t in self.tables.iter_mut().filter(|t| !t.gone) {
+            let r = self.wire.reply(proto::Stop { game: t.id.clone(), ..Default::default() }, ONE)?;
+            t.gone = !r.error.is_set() || r.error.code == Code::CODE_NO_GAME;
+            if !t.gone {
+                left = Some(r.error.text.clone());
+            }
+        }
+        heard.map(|_| left)
+    }
+    fn dial(&mut self) -> Res<()> {
+        let bytes = self.wire.bytes;
+        self.wire.hang_up();
+        self.wire = Caller::with(&self.at, &self.key)?;
+        self.wire.bytes = bytes;
         Ok(())
     }
     /// The number for a seat at a table.
@@ -416,16 +486,12 @@ impl Crowd {
     /// Dials again and goes on with every game, as whoever was cut off does.
     pub fn again(&mut self) -> Res<()> {
         let until = Instant::now() + Duration::from_secs(30);
-        let (at, key) = (self.at.clone(), self.key.clone());
-        let bytes = self.wire.bytes;
-        self.wire = loop {
-            match Caller::with(&at, &key) {
-                Ok(w) => break w,
-                Err(e) if Instant::now() > until => return Err(e),
-                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        while let Err(e) = self.dial() {
+            if Instant::now() > until {
+                return Err(e);
             }
-        };
-        self.wire.bytes = bytes;
+            std::thread::sleep(Duration::from_millis(50));
+        }
         self.said.clear();
         self.last.clear();
         self.asked.clear();
@@ -701,8 +767,11 @@ struct Said {
 pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> Res<Report> {
     let mut c = Crowd::sit(addr, &setting("ENGINE_KEY")?.unwrap_or_default(), tables, seed)?;
     c.restless = true;
-    // If the connection goes down there is still something to report.
-    if let Err(e) = c.play(until.saturating_duration_since(Instant::now()), true).and_then(|_| c.leave()) {
+    // If the connection goes down there is still something to report, and something to stop.
+    if let Err(e) = c.play(until.saturating_duration_since(Instant::now()), true) {
+        c.wrong(e);
+    }
+    if let Err(e) = c.leave() {
         c.wrong(e);
     }
     let mut out = c.report;
@@ -745,10 +814,10 @@ pub fn listen(addr: &str, game: &str, key: &str, raw: bool) -> Res<()> {
 
 /// One game played as fast as it goes, on this thread and without a wire: how many answers, how long
 /// that took and how many bytes were sent. Everyone at the table follows it, and nobody else.
-pub fn bench(prog: &std::sync::Arc<crate::vm::program::Program>, start: &crate::diary::Start, seed: u64, most: u64, until: Instant, profile: bool) -> (u64, Duration, u64, crate::live::Live) {
+pub fn bench(prog: &std::sync::Arc<crate::vm::program::Program>, start: &crate::diary::Start, seed: u64, most: u64, until: Instant, profile: bool) -> Res<(u64, Duration, u64, crate::live::Live)> {
     use crate::desk::{Desk, Follower};
     use std::sync::{Arc, Mutex};
-    let mut live = start.deal_at(prog, Arc::new(Mutex::new(Desk::new(false)))).unwrap();
+    let mut live = start.deal_at(prog, Arc::new(Mutex::new(Desk::new(false))))?;
     if profile {
         live.vm().start_profile();
     }
@@ -784,7 +853,7 @@ pub fn bench(prog: &std::sync::Arc<crate::vm::program::Program>, start: &crate::
         took += at.elapsed();
         answers += 1;
     }
-    (answers, took, bytes, live)
+    Ok((answers, took, bytes, live))
 }
 
 #[cfg(test)]
@@ -792,33 +861,146 @@ mod tests {
     use super::*;
     use crate::{desk::framed, door};
     use std::io::{BufReader, Read, Write};
+    use std::net::{Shutdown, TcpStream};
+
+    /// What an engine does in place of answering.
+    enum Odd {
+        HangUp,
+        SayNothing,
+        Refuse(Code),
+    }
+    /// An engine that calls each game by its name, and gives its address. It takes so many connections, one after
+    /// another, and in the end says which games it was told to stop by each.
+    fn engine(connections: usize, odd: impl FnMut(&What) -> Option<Odd> + Send + 'static) -> (String, std::thread::JoinHandle<Vec<Vec<String>>>) {
+        engine_at("127.0.0.1:0", connections, odd)
+    }
+    fn engine_at(at: &str, connections: usize, mut odd: impl FnMut(&What) -> Option<Odd> + Send + 'static) -> (String, std::thread::JoinHandle<Vec<Vec<String>>>) {
+        let l = std::net::TcpListener::bind(at).unwrap();
+        let at = l.local_addr().unwrap().to_string();
+        let work = move || {
+            let mut tokens: std::collections::HashMap<String, String> = Default::default();
+            let mut serve = |mut out: TcpStream| {
+                let mut from = BufReader::new(out.try_clone().unwrap());
+                from.read_exact(&mut [0; door::MAGIC.len()]).unwrap();
+                let mut stopped = vec![];
+                while let Ok(Some(b)) = door::read(&mut from, 1 << 20) {
+                    let r = proto::Request::decode_from_slice(&b).unwrap();
+                    let (what, mut to) = (r.what.unwrap(), proto::Reply { id: r.id, ..Default::default() });
+                    if let What::Start(x) = &what {
+                        // Asked for again, it is the same game.
+                        assert_eq!(tokens.entry(x.name.clone()).or_insert(x.token.clone()), &x.token);
+                        assert!(tokens.values().filter(|t| **t == x.token).count() == 1 && !x.token.is_empty());
+                    }
+                    let mut more = None;
+                    match (odd(&what), what) {
+                        (Some(Odd::HangUp), _) => {
+                            // Whoever is there may have hung up first.
+                            let _ = out.shutdown(Shutdown::Both);
+                            break;
+                        }
+                        (Some(Odd::SayNothing), _) => continue,
+                        (Some(Odd::Refuse(code)), _) => to.error = proto::Error { code: code.into(), text: format!("{code:?}"), ..Default::default() }.into(),
+                        (_, What::Hello(_)) => to.what = Some(proto::Welcome::default().into()),
+                        (_, What::Start(x)) => to.what = Some(proto::Started { game: x.name.clone(), keys: vec!["one".into(), "two".into()], ..Default::default() }.into()),
+                        (_, What::Stop(x)) => stopped.push(x.game.clone()),
+                        // The first game is over by then.
+                        (_, What::Follow(x)) if x.game == "table 0" => more = Some(Update { game: x.r#as, n: 1, stream: 1, over: proto::Over { text: "one has won".into(), ..Default::default() }.into(), ..Default::default() }),
+                        (_, What::Follow(_)) => {}
+                        (_, r) => panic!("{r:?}"),
+                    }
+                    for what in [Some(to.into()), more.map(Into::into)].into_iter().flatten() {
+                        out.write_all(&framed(&Packet { what: Some(what), ..Default::default() }.encode_to_vec())).unwrap();
+                    }
+                }
+                stopped
+            };
+            (0..connections).map(|_| serve(crate::wire::accept(&l))).collect()
+        };
+        (at, std::thread::spawn(work))
+    }
+    /// Does this the first time that something is asked, and nothing odd after that.
+    fn once(is: impl Fn(&What) -> bool, odd: Odd) -> impl FnMut(&What) -> Option<Odd> {
+        let mut odd = Some(odd);
+        move |r| if is(r) { odd.take() } else { None }
+    }
+    fn starts(r: &What, name: &str) -> bool {
+        matches!(r, What::Start(x) if x.name == name)
+    }
+    fn two() -> Vec<Seat> {
+        vec![Seat { name: "one".into(), deck: Default::default(), skill: None }; 2]
+    }
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(2)
+    }
 
     #[test]
     fn if_one_game_is_refused_the_others_are_stopped() {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = l.local_addr().unwrap().to_string();
-        let engine = std::thread::spawn(move || {
-            let mut out = l.accept().unwrap().0;
-            let mut from = BufReader::new(out.try_clone().unwrap());
-            from.read_exact(&mut [0; door::MAGIC.len()]).unwrap();
-            let mut stopped = vec![];
-            while let Some(b) = door::read(&mut from, 1 << 20).unwrap() {
-                let r = proto::Request::decode_from_slice(&b).unwrap();
-                let mut to = proto::Reply { id: r.id, ..Default::default() };
-                match r.what.unwrap() {
-                    What::Hello(_) => to.what = Some(proto::Welcome::default().into()),
-                    What::Start(x) if x.name == "table 1" => to.error = proto::Error { text: "no cards".into(), ..Default::default() }.into(),
-                    What::Start(x) => to.what = Some(proto::Started { game: x.name.clone(), ..Default::default() }.into()),
-                    What::Stop(x) => stopped.push(x.game.clone()),
-                    r => panic!("{r:?}"),
-                }
-                out.write_all(&framed(&Packet { what: Some(to.into()), ..Default::default() }.encode_to_vec())).unwrap();
-            }
-            stopped
+        let (at, engine) = engine(1, |r| starts(r, "table 1").then_some(Odd::Refuse(Code::CODE_BAD_DECK)));
+        assert_eq!(Crowd::sit(&at, "", &[two(), two(), two()], 1).err().as_deref(), Some("no game: CODE_BAD_DECK"));
+        assert_eq!(engine.join().unwrap(), [["table 0", "table 2"]]);
+    }
+
+    #[test]
+    fn a_lost_connection_leaves_no_game_behind() {
+        // At the last that is said before they play.
+        let (at, engine) = engine(2, once(|r| matches!(r, What::Follow(x) if x.game == "table 1" && x.key.is_empty()), Odd::HangUp));
+        let r = play(&at, &[two(), two()], 1, soon()).unwrap();
+        assert!(!r.errors.is_empty() && !r.errors.keys().any(|e| e.contains("could be stopped")), "{:?}", r.errors);
+        assert_eq!(engine.join().unwrap(), [vec![], vec!["table 0", "table 1"]]);
+    }
+
+    #[test]
+    fn a_game_that_nobody_said_has_begun_is_stopped_too() {
+        // The connection is lost before that is said, or a router does not know.
+        for (odd, by) in [(Odd::HangUp, [vec![], vec!["table 0", "table 1"]]), (Odd::Refuse(Code::CODE_AWAY), [vec!["table 0", "table 1"], vec![]])] {
+            let away = matches!(odd, Odd::Refuse(_));
+            let (at, engine) = engine(if away { 1 } else { 2 }, once(|r| starts(r, "table 1"), odd));
+            let why = Crowd::sit(&at, "", &[two(), two()], 1).err();
+            assert_eq!(why.as_deref() == Some("no game: CODE_AWAY"), away, "{why:?}");
+            assert_eq!(engine.join().unwrap(), by[..if away { 1 } else { 2 }]);
+        }
+    }
+
+    #[test]
+    fn a_game_is_stopped_once_its_engine_is_back() {
+        let mut away = once(|r| matches!(r, What::Stop(x) if x.game == "table 1"), Odd::Refuse(Code::CODE_AWAY));
+        // And one that is not there any more needs no stopping.
+        let (at, engine) = engine(1, move |r| if matches!(r, What::Stop(x) if x.game == "table 0") { Some(Odd::Refuse(Code::CODE_NO_GAME)) } else { away(r) });
+        let r = play(&at, &[two(), two()], 1, soon()).unwrap();
+        assert!(!r.errors.keys().any(|e| e.contains("could be stopped")), "{:?}", r.errors);
+        assert_eq!(engine.join().unwrap(), [["table 1"]]);
+    }
+
+    #[test]
+    fn whatever_is_not_answered_the_others_are_stopped() {
+        let (at, engine) = engine(2, once(|r| starts(r, "table 1"), Odd::SayNothing));
+        let mut c = Crowd::sit(&at, "", &[two()], 1).unwrap();
+        // As when time is up before the answer is there.
+        c.starting = [(1, proto::Start { token: own("start"), ..table(&two(), "table 1", false) })].into();
+        assert_eq!(c.leave(), Ok(()));
+        drop(c);
+        assert_eq!(engine.join().unwrap(), [["table 0"], ["table 1"]]);
+    }
+
+    #[test]
+    fn a_game_is_stopped_once_there_is_a_server_again() {
+        let (at, first) = engine(1, |r| matches!(r, What::Stop(_)).then_some(Odd::HangUp));
+        let mut c = Crowd::sit(&at, "", &[two(), two()], 1).unwrap();
+        let next = std::thread::spawn(move || {
+            assert_eq!(first.join().unwrap(), [[""; 0]]);
+            // Nobody listens for a while.
+            std::thread::sleep(Duration::from_millis(500));
+            engine_at(&at, 1, |_| None).1.join().unwrap()
         });
-        let two = vec![Seat { name: "one".into(), deck: Default::default(), skill: None }; 2];
-        let why = Crowd::sit(&at, "", &[two.clone(), two.clone(), two], 1).err();
-        assert_eq!(why.as_deref(), Some("no game: no cards"));
-        assert_eq!(engine.join().unwrap(), ["table 0", "table 2"]);
+        assert_eq!(c.leave(), Ok(()));
+        drop(c);
+        assert_eq!(next.join().unwrap(), [["table 0", "table 1"]]);
+    }
+
+    #[test]
+    fn a_game_that_is_over_is_stopped_too() {
+        let (at, engine) = engine(1, |_| None);
+        let r = play(&at, &[two(), two()], 1, soon()).unwrap();
+        assert_eq!((r.finished, engine.join().unwrap()), (1, vec![vec!["table 0".to_string(), "table 1".into()]]));
     }
 }

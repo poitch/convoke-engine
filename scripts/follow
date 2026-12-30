@@ -56,7 +56,8 @@ if git -C "$AT" sparse-checkout list > "$OUT/sparse.txt" 2>/dev/null; then
 else
     git -C "$NEXT" sparse-checkout disable
 fi
-git -C "$NEXT" checkout -q --detach "$TO"
+# Nobody edits these, and an earlier run may have been stopped in the middle of this.
+git -C "$NEXT" checkout -q --force --detach "$TO"
 
 # Cards by what happened to them. A file is a card; its name is the class.
 git -C "$AT" diff --name-status --no-renames "$FROM" "$TO" -- Mage.Sets/src/mage/cards > "$OUT/cards.txt"

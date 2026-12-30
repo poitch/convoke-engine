@@ -1,14 +1,13 @@
 //! Many tables played at once at a person's pace, against any server that speaks the bridge's
 //! protocol, and what that costs the server: processor time, memory, and how long players wait.
-use crate::bots::{clear_requests, own, table_requests, Bot};
+use crate::bots::{clear, own, table_requests, Booked, Bot, LATE};
 use crate::game::Seat;
 use crate::server::asks;
 use crate::vm::value::Heap;
-use crate::wire::{dial_in, refusal};
+use crate::wire::{refusal, Wire};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
-use std::io::{BufRead, BufReader, Write};
 use std::process::Command;
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -84,51 +83,67 @@ fn method(line: &str) -> &str {
 
 #[derive(Default)]
 struct Table {
-    id: String,
-    names: Vec<String>,
+    booked: Booked,
     /// What is still to be done to start it, one thing after another.
     steps: Vec<Value>,
     answers: u32,
     turn: i64,
     asked: Option<Instant>,
     over: bool,
-    started: bool,
     measured: bool,
 }
 
-pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> std::io::Result<Found> {
-    let mut socket = dial_in(addr)?;
-    let from = BufReader::with_capacity(1 << 20, socket.try_clone()?);
+impl Table {
+    /// Notes which table it is, if this is the reply that says so.
+    fn opened(&mut self, reply: &Value) {
+        if let Some(id) = reply["result"]["tableId"].as_str() {
+            self.booked.table = id.into();
+        }
+    }
+}
+
+pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> Result<Found, String> {
+    let wire = Wire::open(addr, "")?;
+    let mut out = Found { tables: tables.len(), ..Default::default() };
+    // The seats of a table are named after it.
+    let ours = own("load") + "_";
+    let mut at: Vec<Table> = (0..tables.len()).map(|t| Table { booked: Booked { names: (0..tables[t].len()).map(|s| format!("{ours}{t}_{s}")).collect(), ..Default::default() }, ..Default::default() }).collect();
+    // If the connection goes down there is still something to report, and something to take away.
+    if let Err(e) = play(wire, tables, plan, &ours, &mut at, &mut out) {
+        *out.errors.entry(e).or_default() += 1;
+    }
+    if let Err(e) = clear(addr, &at.iter().map(|t| t.booked.clone()).collect::<Vec<_>>()) {
+        *out.errors.entry(format!("not everything could be taken away: {e}")).or_default() += 1;
+    }
+    let seen: Vec<&Table> = at.iter().filter(|t| t.measured).collect();
+    out.live = seen.len();
+    out.turn = seen.iter().map(|t| t.turn as f64).sum::<f64>() / seen.len().max(1) as f64;
+    out.waits.sort_by(f64::total_cmp);
+    out.warm.sort_by(f64::total_cmp);
+    Ok(out)
+}
+fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Table], out: &mut Found) -> Result<(), String> {
+    let (mut to, mut from) = wire.ends();
     let (tx, rx) = channel::<(Instant, String)>();
     // Lines are timed as they arrive, whatever the players are busy with. Only questions and what
     // moves a table on are looked into.
     std::thread::spawn(move || {
-        for line in from.lines() {
-            let Ok(line) = line else { break };
+        while let Ok(line) = from.next() {
+            let Some(line) = line else { continue };
+            let line = String::from_utf8_lossy(&line);
             let m = method(&line);
             let passing = matches!(m, "GAME_INIT" | "GAME_UPDATE" | "GAME_UPDATE_AND_INFORM" | "CHATMESSAGE" | "GAME_INFORM_PERSONAL" | "JOINED_TABLE");
-            if tx.send((Instant::now(), if passing { format!("{:01$}", "", line.len() >> 10) } else { line })).is_err() {
+            if tx.send((Instant::now(), if passing { format!("{:01$}", "", line.len() >> 10) } else { line.into_owned() })).is_err() {
                 break;
             }
         }
     });
-    let mut out = Found { tables: tables.len(), ..Default::default() };
     let mut rng = Heap::default();
     rng.seed(plan.seed);
-    let mut sent = 0u64;
-    let mut tell = move |mut v: Value| -> std::io::Result<u64> {
-        sent += 1;
-        v["id"] = json!(sent);
-        socket.write_all(format!("{v}\n").as_bytes())?;
-        Ok(sent)
-    };
     let mut bots: HashMap<String, (Bot, String, String)> = HashMap::new();
     let mut waiting: HashMap<u64, usize> = HashMap::new();
     let mut due: BinaryHeap<Reverse<(Instant, u64, usize, String)>> = BinaryHeap::new();
     let (mut kept, mut count): (HashMap<u64, Value>, u64) = (HashMap::new(), 0);
-    // The seats of a table are named after it.
-    let ours = own("load") + "_";
-    let mut at: Vec<Table> = (0..tables.len()).map(|t| Table { names: (0..tables[t].len()).map(|s| format!("{ours}{t}_{s}")).collect(), ..Default::default() }).collect();
     let start = Instant::now();
     let mut opened = 0;
     let own = [std::process::id()];
@@ -139,11 +154,13 @@ pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> std::io::Result<Fou
         let now = Instant::now();
         // A few tables sit down at a time, as they would.
         while opened < at.len() && start.elapsed() >= Duration::from_millis(40 * opened as u64) {
-            let (create, joins) = table_requests(&tables[opened], &at[opened].names, &format!("load {opened}"));
-            let mut steps: Vec<Value> = at[opened].names.iter().map(|n| json!({"op": "login", "user": n})).collect();
+            let names = &at[opened].booked.names;
+            let (create, joins) = table_requests(&tables[opened], names, &format!("load {opened}"));
+            let mut steps: Vec<Value> = names.iter().map(|n| json!({"op": "login", "user": n})).collect();
             steps.push(create);
             steps.extend(joins);
-            waiting.insert(tell(steps.remove(0))?, opened);
+            steps.push(json!({"op": "startMatch", "user": names[0]}));
+            waiting.insert(to.tell(steps.remove(0))?, opened);
             at[opened].steps = steps;
             opened += 1;
         }
@@ -154,7 +171,7 @@ pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> std::io::Result<Fou
             let (kind, value) = bot.answer(d["method"].as_str().unwrap_or(""), &d["data"], &mut rng);
             let say = json!({"op": "send", "user": user, "gameId": game, "kind": kind, "value": value, "playerId": id});
             at[t].asked = Some(Instant::now());
-            tell(say)?;
+            to.tell(say)?;
             at[t].answers += 1;
             if measuring.is_some() {
                 out.answers += 1;
@@ -187,10 +204,7 @@ pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> std::io::Result<Fou
         let (came, line) = match rx.recv_timeout(next) {
             Ok(l) => l,
             Err(RecvTimeoutError::Timeout) => continue,
-            Err(_) => {
-                *out.errors.entry("the server closed the connection".into()).or_default() += 1;
-                break;
-            }
+            Err(_) => return Err("the server closed the connection".into()),
         };
         if line.starts_with(' ') || line.is_empty() {
             out.bytes += (line.len() as u64) << 10;
@@ -202,7 +216,6 @@ pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> std::io::Result<Fou
             continue;
         };
         if let Some(n) = v["id"].as_u64() {
-            let r = &v["result"];
             let what = waiting.remove(&n);
             if let Some(e) = refusal(&v) {
                 *out.errors.entry(e.chars().take(200).collect()).or_default() += 1;
@@ -212,23 +225,16 @@ pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> std::io::Result<Fou
                 continue;
             }
             let Some(t) = what else { continue };
-            if let Some(id) = r["tableId"].as_str() {
-                at[t].id = id.into();
+            at[t].opened(&v);
+            if !at[t].steps.is_empty() {
+                let mut next = at[t].steps.remove(0);
+                next["tableId"] = json!(at[t].booked.table);
+                waiting.insert(to.tell(next)?, t);
             }
-            let mut next = if at[t].steps.is_empty() {
-                if std::mem::replace(&mut at[t].started, true) {
-                    continue;
-                }
-                json!({"op": "startMatch", "user": at[t].names[0]})
-            } else {
-                at[t].steps.remove(0)
-            };
-            next["tableId"] = json!(at[t].id);
-            waiting.insert(tell(next)?, t);
             continue;
         }
         let (user, method) = (v["user"].as_str().unwrap_or("").to_string(), v["method"].as_str().unwrap_or("").to_string());
-        let Some(t) = user.strip_prefix(&ours).and_then(|u| u.split('_').next()).and_then(|t| t.parse::<usize>().ok()) else { continue };
+        let Some(t) = user.strip_prefix(ours).and_then(|u| u.split('_').next()).and_then(|t| t.parse::<usize>().ok()) else { continue };
         match method.as_str() {
             "" => *out.errors.entry(format!("{} {}", v["event"].as_str().unwrap_or("?"), v["message"].as_str().unwrap_or("")).chars().take(120).collect()).or_default() += 1,
             "START_GAME" => {
@@ -257,29 +263,49 @@ pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> std::io::Result<Fou
             _ => {}
         }
     }
-    // The server may be gone, which has been said.
-    let mut last = Ok(0);
-    for v in at.iter().filter(|t| !t.id.is_empty()).flat_map(|t| clear_requests(&t.id, &t.names)) {
-        last = last.and_then(|_| tell(v));
-    }
-    let until = Instant::now() + Duration::from_secs(5);
-    // It might not read what has been sent to it if this hung up with something unread.
-    while let (Ok(n @ 1..), Ok((_, line))) = (&last, rx.recv_timeout(until.saturating_duration_since(Instant::now()))) {
-        if serde_json::from_str::<Value>(&line).is_ok_and(|v| v["id"] == json!(n)) {
-            break;
+    // Of those that are only being opened it is still to be heard which they are.
+    let until = Instant::now() + LATE;
+    while waiting.values().any(|t| at[*t].booked.table.is_empty()) {
+        let Ok((_, line)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) else { break };
+        let v = serde_json::from_str::<Value>(&line).unwrap_or_default();
+        if let Some(t) = v["id"].as_u64().and_then(|n| waiting.remove(&n)) {
+            at[t].opened(&v);
         }
     }
-    let seen: Vec<&Table> = at.iter().filter(|t| t.measured).collect();
-    out.live = seen.len();
-    out.turn = seen.iter().map(|t| t.turn as f64).sum::<f64>() / seen.len().max(1) as f64;
-    out.waits.sort_by(f64::total_cmp);
-    out.warm.sort_by(f64::total_cmp);
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bots::stand_in::{engine, hang_up, takes_away, two};
+
+    fn plan(steady: u64) -> Plan {
+        Plan { pids: vec![], pace: Duration::ZERO, warm: 0, steady: Duration::from_millis(steady), most: Duration::ZERO, seed: 1 }
+    }
+
+    #[test]
+    fn a_table_is_taken_away_however_the_run_ends() {
+        // Its two tables are over at once, the connection is lost, or the time is up while one opens.
+        let both = &["1", "2"][..];
+        let ends: [(_, fn(&Value, &mut std::net::TcpStream) -> bool, _, _); 3] = [
+            (2000, |_, _| false, 0, both),
+            (2000, |r, out| r["op"] == "startMatch" && r["tableId"] == "2" && hang_up(out), 1, both),
+            (1000, |r, _| r["op"] == "createTable" && { std::thread::sleep(Duration::from_millis(2000)); false }, 0, &both[..1]),
+        ];
+        for (steady, odd, errors, tables) in ends {
+            let (at, engine) = engine(2, odd);
+            let r = run(&at, &[two(), two()], &plan(steady)).unwrap();
+            assert_eq!(r.errors.len(), errors, "{:?}", r.errors);
+            let heard = engine.join().unwrap();
+            assert!(takes_away(&heard[1], &heard[0], tables), "{heard:?}");
+            if tables == both {
+                // Each match is started once, when everybody sits there.
+                let ops: Vec<&str> = heard[0].iter().filter(|r| r["tableId"] == "1").map(|r| r["op"].as_str().unwrap()).collect();
+                assert_eq!(ops, ["joinTable", "joinTable", "startMatch"]);
+            }
+        }
+    }
 
     #[test]
     fn a_day_of_processor_time_has_24_hours() {

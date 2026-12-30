@@ -1675,15 +1675,7 @@ impl Server {
             seats.clone()
         };
         let users: Vec<String> = seats.iter().filter(|s| s.2.is_none()).map(|s| s.0.clone()).collect();
-        let start = Start {
-            rules: t.rules.clone(),
-            seats: seats.into_iter().map(|(name, deck, skill)| Seat { name, deck, skill }).collect(),
-            seed: t.seed,
-            secret: random() | 1,
-            room: self.config.room,
-            think: self.config.think,
-            at: live::now(),
-        };
+        let start = self.start_of(t, seats.into_iter().map(|(name, deck, skill)| Seat { name, deck, skill }).collect());
         let mut l = self.deal(t, &start).inspect_err(|_| t.started.store(false, Ordering::Relaxed))?;
         let id = ids::new(&self.config.name);
         l.call(id.clone());
@@ -1705,6 +1697,10 @@ impl Server {
         Ok(())
     }
 
+    /// What the game at a table begins with, now that these sit there.
+    fn start_of(&self, t: &Table, seats: Vec<Seat>) -> Start {
+        Start { rules: t.rules.clone(), seats, seed: t.seed, secret: random() | 1, room: self.config.room, think: self.config.think, at: live::now() }
+    }
     fn deal(self: &Arc<Server>, t: &Arc<Table>, start: &Start) -> Result<Live, String> {
         if t.keys.is_none() {
             return start.deal(&self.prog, self.sender(t));
@@ -2149,10 +2145,11 @@ mod tests {
     fn with_a_seed_each_table_is_dealt_by_the_next() {
         let seeds = |seed| {
             let s = Server::new(Program::new(&[]), Config { threads: 1, seed, ..Default::default() }).unwrap();
-            let new = [(); 2].map(|_| s.table_for(Rules::commander(2), vec![], Keys { open: false, seats: vec![], watch: String::new(), token: String::new() }, s.deals()).0.seed);
+            let dealt = |t: &Table| s.start_of(t, vec![]).seed;
+            let new = [(); 2].map(|_| dealt(&s.table_for(Rules::commander(2), vec![], Keys { open: false, seats: vec![], watch: String::new(), token: String::new() }, s.deals()).0));
             lock(&s.users).insert("ann".into());
             let old = s.create(&json!({"user": "ann", "name": "x", "gameType": Rules::commander(2).game, "deckType": game::FREEFORM, "seats": ["human", "human"]})).unwrap();
-            let old = lock(&s.tables)[old["tableId"].as_str().unwrap()].seed;
+            let old = dealt(&lock(&s.tables)[old["tableId"].as_str().unwrap()]);
             [new[0], new[1], old]
         };
         assert_eq!(seeds(Some(5)), [5, 6, 7]);

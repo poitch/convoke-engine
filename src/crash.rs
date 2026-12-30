@@ -29,6 +29,8 @@ pub struct Server {
     /// Whether it lets in players without that.
     players: bool,
 }
+/// How many games may begin late, in place of those that are over too soon.
+pub const MOST_LATE: usize = 40;
 /// The engine that is tested: this one, or with ENGINE_TESTED=path another build of it.
 fn tested() -> Res<Command> {
     let path = crate::flags::path("ENGINE_TESTED").or(std::env::current_exe().ok()).ok_or("no engine")?;
@@ -653,7 +655,8 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     let mut hub = hub(wire, tables, seed)?;
     hub.play(play)?;
     let on = |hub: &Hub, name: &str| -> Vec<usize> { (0..hub.games.len()).filter(|i| ids::engine(&hub.games[*i].id) == Some(name) && hub.games[*i].end.is_none()).collect() };
-    let spread: Vec<usize> = NAMES.iter().map(|n| on(&hub, n).len()).collect();
+    // Also those that are over by now.
+    let spread: Vec<usize> = NAMES.iter().map(|n| hub.games.iter().filter(|g| ids::engine(&g.table) == Some(n)).count()).collect();
     check(spread.iter().all(|n| *n > 0) && spread.iter().sum::<usize>() == tables.len(), format!("{} games are spread over the engines: {spread:?}", tables.len()));
 
     // The games of an engine that are on. Most may be over by now, so new ones begin there until it has so
@@ -665,7 +668,7 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
             if its.len() >= n {
                 return Ok(its);
             }
-            if late == 12 {
+            if late == MOST_LATE {
                 return Err(format!("{name} has {} games on where {n} are needed, though {late} more have begun", its.len()));
             }
             // The router would choose where.
@@ -681,8 +684,16 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
 
     // In the middle of things, one after another.
     for (i, n) in NAMES.iter().enumerate() {
-        let its = some(&mut hub, &mut engines[i], n, 1)?;
-        let others: Vec<usize> = (0..hub.games.len()).filter(|g| hub.games[*g].end.is_none() && !its.contains(g)).collect();
+        // Something has to be on elsewhere too. While that begins, the last one here may end.
+        let (its, others) = loop {
+            let its = some(&mut hub, &mut engines[i], n, 1)?;
+            let others: Vec<usize> = (0..hub.games.len()).filter(|g| hub.games[*g].end.is_none() && !its.contains(g)).collect();
+            if !others.is_empty() {
+                break (its, others);
+            }
+            let next = (i + 1) % NAMES.len();
+            some(&mut hub, &mut engines[next], NAMES[next], 1)?;
+        };
         engines[i].kill();
         its.iter().for_each(|g| hub.games[*g].note("-- killed".into()));
         // The router must not give the engine up by then.
@@ -738,10 +749,11 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
         hub.wire.ask(json!({"op": "watch", "user": fan, "gameId": id}))?;
         let until = Instant::now() + Duration::from_secs(20);
         while let Some(e) = hub.wire.next(until)? {
-            let end = of(&e, "user") == fan && of(&e, "method") == "GAME_OVER";
+            let end = (of(&e, "user") == fan && of(&e, "method") == "GAME_OVER").then(|| of(&e["data"], "message").to_string());
             hub.hear(e);
-            if end {
-                told.push(fan);
+            if let Some(end) = end {
+                // Not that it is lost, or was over before.
+                told.extend(is_played(&end).then_some(fan));
                 break;
             }
         }
