@@ -15,8 +15,8 @@ const BEHIND: usize = 64 << 20;
 const LONGEST: u64 = 8 << 20;
 
 /// Gives everyone who connects a thread of their own. Where there is none to be had, whoever has just
-/// come is sent away and the others stay.
-pub fn listen(on: TcpListener, serve: impl Fn(TcpStream) + Clone + Send + 'static) {
+/// come is sent away and the others stay. `who` is what this server calls itself.
+pub fn listen(who: &str, on: TcpListener, serve: impl Fn(TcpStream) + Clone + Send + 'static) {
     for socket in on.incoming() {
         let Ok(socket) = socket else {
             // There are too many open files, for one, which takes a moment to pass.
@@ -25,7 +25,7 @@ pub fn listen(on: TcpListener, serve: impl Fn(TcpStream) + Clone + Send + 'stati
         };
         let serve = serve.clone();
         if let Err(e) = std::thread::Builder::new().spawn(move || serve(socket)) {
-            eprintln!("[engine] a connection is turned away: {e}");
+            eprintln!("[{who}] a connection is turned away: {e}");
         }
     }
 }
@@ -66,7 +66,7 @@ pub fn sender(socket: &TcpStream, end: &'static [u8]) -> Option<Out> {
 /// Has a client of the old protocol say the key before anything else, if there is one. `None` if it
 /// does not, and otherwise what it said. Until then it gets nothing, and not much is read of what
 /// it says.
-pub fn admit(from: &mut BufReader<TcpStream>, socket: &TcpStream, key: Option<&str>) -> Option<Option<Value>> {
+pub fn admit(who: &str, from: &mut BufReader<TcpStream>, socket: &TcpStream, key: Option<&str>) -> Option<Option<Value>> {
     let Some(key) = key else { return Some(None) };
     let mut l = String::new();
     let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
@@ -76,7 +76,7 @@ pub fn admit(from: &mut BufReader<TcpStream>, socket: &TcpStream, key: Option<&s
     if r["op"] == "hello" && same(r["key"].as_str().unwrap_or(""), key) {
         return Some(Some(r));
     }
-    let _ = (&mut &*socket).write_all(format!("{{\"id\":{},\"ok\":false,\"error\":\"this engine wants its key first\"}}\n", r["id"]).as_bytes());
+    let _ = (&mut &*socket).write_all(format!("{{\"id\":{},\"ok\":false,\"error\":\"this {who} wants its key first\"}}\n", r["id"]).as_bytes());
     None
 }
 /// Compares keys in a time that does not tell how much of one was right.
@@ -125,11 +125,11 @@ mod tests {
         let say = |what: &str, key: Option<&str>| {
             let (mut client, server) = pair();
             client.write_all(what.as_bytes()).unwrap();
-            let r = admit(&mut BufReader::new(server.try_clone().unwrap()), &server, key);
+            let r = admit("engine", &mut BufReader::new(server.try_clone().unwrap()), &server, key);
             drop(server);
             let mut heard = String::new();
             client.read_to_string(&mut heard).unwrap();
-            (r.map(|r| r.is_some()), heard.contains("wants its key"))
+            (r.map(|r| r.is_some()), heard.contains("this engine wants its key"))
         };
         assert_eq!(say("", None), (Some(false), false));
         assert_eq!(say("{\"op\":\"hello\",\"key\":\"abc\"}\n", Some("abc")), (Some(true), false));

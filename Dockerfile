@@ -3,7 +3,8 @@
 #   docker build -t convoke-engine .
 #   docker run -p 127.0.0.1:17200:17200 -v convoke-engine:/var/lib/convoke-engine convoke-engine
 #
-# The volume holds the games that are on, so that they are still there after a restart.
+# The volume holds the games that are on, so that they are still there after a restart. The README
+# has the commands for several engines behind a router.
 #
 # XMage's Java is fetched from its own repository at the version in `xmage.version`. It is read as
 # it is; no Java is installed or run.

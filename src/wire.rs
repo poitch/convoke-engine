@@ -1,7 +1,7 @@
-//! The other end of the wire, by the old protocol: one question to an engine.
+//! The other end of the wire: a connection to an engine, or to a router in front of some.
 use crate::flags::setting;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -19,39 +19,73 @@ pub fn dial(addr: &str) -> std::io::Result<TcpStream> {
     Err(why)
 }
 
-/// Asks a server one thing that needs no login.
-pub fn ask(addr: &str, op: Value) -> Res<Value> {
-    let mut out = dial(addr).map_err(|e| format!("cannot connect to {addr}: {e}"))?;
-    out.set_read_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
-    let mut from = BufReader::new(out.try_clone().map_err(|e| e.to_string())?);
-    // It says that it wants no events. Some may come before that is read.
-    let hello = json!({"op": "hello", "key": setting("ENGINE_KEY")?, "events": false});
-    let mut result = Value::Null;
-    for (id, mut v) in [hello, op].into_iter().enumerate() {
-        let what = v["op"].as_str().unwrap_or("").to_string();
-        let failed = |why: &str| format!("{what}: {why}");
-        let lost = |e: std::io::Error| failed(&if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) { "no reply".into() } else { e.to_string() });
-        v["id"] = json!(id);
-        writeln!(out, "{v}").map_err(lost)?;
-        let until = Instant::now() + Duration::from_secs(20);
-        let mut r = Value::Null;
-        while r["id"] != v["id"] {
-            if Instant::now() > until {
-                return Err(failed("no reply"));
-            }
-            let mut line = String::new();
-            if from.read_line(&mut line).map_err(lost)? == 0 {
-                return Err(failed("the server closed the connection"));
-            }
-            r = serde_json::from_str(&line).map_err(|e| failed(&format!("not JSON: {e}")))?;
-        }
-        // Some say why not in the result.
-        if let Some(why) = r["error"].as_str().or(r["result"]["error"].as_str()) {
-            return Err(failed(why));
-        }
-        result = r["result"].take();
+/// What a connection may start with.
+pub fn hello(key: Option<&str>, events: bool) -> Value {
+    json!({"op": "hello", "key": key, "events": events})
+}
+
+/// One connection by the old protocol, for asking things.
+pub struct Wire {
+    out: TcpStream,
+    from: BufReader<TcpStream>,
+    /// What has come of the next line.
+    line: Vec<u8>,
+    sent: u64,
+}
+
+impl Wire {
+    /// It only hears the answers to what it asks.
+    pub fn with(addr: &str, key: Option<&str>) -> Res<Wire> {
+        let out = dial(addr).map_err(|e| format!("cannot connect to {addr}: {e}"))?;
+        out.set_read_timeout(Some(Duration::from_millis(100))).map_err(|e| e.to_string())?;
+        let from = BufReader::with_capacity(1 << 20, out.try_clone().map_err(|e| e.to_string())?);
+        let mut w = Wire { out, from, line: vec![], sent: 0 };
+        w.ask(hello(key, false))?;
+        Ok(w)
     }
-    Ok(result)
+    pub fn read(&mut self, until: Instant) -> Res<Option<Value>> {
+        while Instant::now() < until {
+            match self.from.read_until(b'\n', &mut self.line) {
+                Ok(0) => return Err("the server closed the connection".into()),
+                Ok(_) if self.line.ends_with(b"\n") => {
+                    let v = serde_json::from_slice(&self.line).map_err(|e| format!("not JSON: {e}"));
+                    self.line.clear();
+                    return v.map(Some);
+                }
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(None)
+    }
+    /// Sends a request and does not wait for its reply, which has this number.
+    pub fn tell(&mut self, mut v: Value) -> Res<u64> {
+        self.sent += 1;
+        v["id"] = json!(self.sent);
+        self.out.write_all(format!("{v}\n").as_bytes()).map_err(|e| e.to_string())?;
+        Ok(self.sent)
+    }
+    /// Waits for the reply. Nobody here looks at what else comes before it.
+    pub fn ask(&mut self, v: Value) -> Res<Value> {
+        let what = v["op"].as_str().unwrap_or("").to_string();
+        let failed = |why: String| format!("{what}: {why}");
+        self.tell(v).map_err(failed)?;
+        let until = Instant::now() + Duration::from_secs(20);
+        while let Some(mut r) = self.read(until).map_err(failed)? {
+            if r["id"].as_u64() == Some(self.sent) {
+                // Some say why not in the result.
+                let why = r["error"].as_str().or(r["result"]["error"].as_str()).map(String::from);
+                return why.map_or_else(|| Ok(r["result"].take()), |why| Err(failed(why)));
+            }
+        }
+        Err(failed("no reply".into()))
+    }
+}
+
+/// Asks a server one thing that needs no login. The key, where it wants one, is taken from the environment.
+pub fn ask(addr: &str, op: Value) -> Res<Value> {
+    Wire::with(addr, setting("ENGINE_KEY")?.as_deref())?.ask(op)
 }
 
 #[cfg(test)]
@@ -62,13 +96,14 @@ mod tests {
     fn a_question_has_an_answer_or_says_why_not() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
-        let fine = r#"{"id":0,"ok":true,"result":{}}"#;
+        let fine = r#"{"id":1,"ok":true,"result":{}}"#;
         let event = r#"{"event":"callback","method":"GAME_UPDATE"}"#;
         for (replies, says) in [
-            ([fine, r#"{"id":1,"ok":true,"result":{"games":2}}"#], Ok(json!({"games": 2}))),
-            ([&format!("{event}\n{event}\n{fine}"), r#"{"id":1,"ok":true,"result":{"games":3}}"#], Ok(json!({"games": 3}))),
-            ([r#"{"id":0,"ok":false,"error":"wrong key"}"#, ""], Err("hello: wrong key")),
-            ([fine, r#"{"id":1,"ok":true,"result":{"done":false,"error":"it cannot"}}"#], Err("status: it cannot")),
+            ([fine, r#"{"id":2,"ok":true,"result":{"games":2}}"#], Ok(json!({"games": 2}))),
+            ([&format!("{event}\n{event}\n{fine}"), r#"{"id":2,"ok":true,"result":{"games":3}}"#], Ok(json!({"games": 3}))),
+            ([r#"{"id":1,"ok":false,"error":"wrong key"}"#, ""], Err("hello: wrong key")),
+            ([fine, r#"{"id":2,"ok":true,"result":{"done":false,"error":"it cannot"}}"#], Err("status: it cannot")),
+            ([fine, "what"], Err("status: not JSON: expected value at line 1 column 1")),
             ([fine, ""], Err("status: the server closed the connection")),
         ] {
             let said = std::thread::scope(|s| {
@@ -82,10 +117,33 @@ mod tests {
                         v["op"].as_str().unwrap().to_string()
                     }).collect::<Vec<_>>()
                 });
-                assert_eq!(ask(&addr, json!({"op": "status"})), says.map_err(String::from));
+                let heard = Wire::with(&addr, None).and_then(|mut w| w.ask(json!({"op": "status"})));
+                assert_eq!(heard, says.map_err(String::from));
                 server.join().unwrap()
             });
             assert!(["hello", "status"].starts_with(&said.iter().map(String::as_str).collect::<Vec<_>>()));
         }
+    }
+
+    #[test]
+    fn a_line_may_come_in_pieces() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let (mut to, _) = l.accept().unwrap();
+                BufReader::new(to.try_clone().unwrap()).read_line(&mut String::new()).unwrap();
+                // Cut in the middle of the é, for longer than one try to read goes on.
+                let line = "{\"id\":1,\"ok\":true,\"result\":{\"name\":\"Séance\"}}\n".as_bytes();
+                let (a, b) = line.split_at(line.iter().position(|b| *b > 127).unwrap() + 1);
+                to.write_all(a).unwrap();
+                std::thread::sleep(Duration::from_millis(250));
+                to.write_all(b).unwrap();
+            });
+            let out = dial(&addr).unwrap();
+            out.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+            let mut w = Wire { from: BufReader::new(out.try_clone().unwrap()), out, line: Default::default(), sent: 0 };
+            assert_eq!(w.ask(json!({"op": "status"})), Ok(json!({"name": "Séance"})));
+        });
     }
 }
