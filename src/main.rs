@@ -146,6 +146,9 @@ fn natives(args: &[String]) -> Result<(), String> {
     let f = flags::Flags::new(args, &["--against"], &[])?;
     let prog = Program::new(&roots());
     let now = upstream::marks(&prog);
+    if now.is_empty() {
+        return Err("there is none of the Java that this engine stands in for".into());
+    }
     let Some(file) = f.text("--against", "")? else {
         now.iter().for_each(|(k, v)| println!("{k} {v}"));
         return Ok(());
@@ -387,8 +390,12 @@ fn replay(args: &[String]) {
         if !ends {
             println!("it had ended, and now it has not");
         }
+        if l.went_wrong() {
+            // What is old news is not told.
+            println!("an error came up in it{}", if quiet { ", which is told without --quiet" } else { "" });
+        }
         // What was answered and did nothing, back then either, need not be offered.
-        if made == 0 || !same || !ends || wrong.iter().any(|w| !w.0.starts_with("(did nothing)")) {
+        if made == 0 || !same || !ends || l.went_wrong() || wrong.iter().any(|w| !w.0.starts_with("(did nothing)")) {
             std::process::exit(1);
         }
     };
@@ -568,6 +575,17 @@ fn load(args: &[String]) {
     judge(r.answers, &r.errors);
 }
 
+/// Stops if an error came up in this game, which was told then, or if it stands still although there
+/// is `more` to play.
+fn fair(l: &convoke_engine::live::Live, more: bool) {
+    if l.went_wrong() {
+        stop("an error came up in the game");
+    }
+    if more && !l.is_over() {
+        stop("the game did not go on");
+    }
+}
+
 /// How fast one game goes with everything its players would be sent, and where the time goes.
 fn bench(args: &[String]) {
     let f = Flags::decks(args, &["--ai", "--skill", "--answers", "--secs", "--think"], &["--new", "--profile"]);
@@ -589,6 +607,7 @@ fn bench(args: &[String]) {
         let start = diary::Start { rules: game::Rules::commander(seats.len()), seats, seed, secret: 1, room: config.room, think: f.num("--think", config.think), at: 0 };
         if f.has("--new") {
             let (n, took, bytes, mut live) = caller::bench(&prog, &start, seed, most, until, profile).unwrap_or_else(|e| stop(&e));
+            let more = n < most && std::time::Instant::now() < until;
             if n == 0 {
                 stop("nobody was asked anything");
             }
@@ -597,7 +616,7 @@ fn bench(args: &[String]) {
             if profile {
                 println!("{}", live.vm().profile_text());
             }
-            return;
+            return fair(&live, more);
         }
         let (b, mut live) = bots::bench(
             |send| {
@@ -609,6 +628,7 @@ fn bench(args: &[String]) {
             },
             seed, most, until,
         );
+        let more = b.answers < most && std::time::Instant::now() < until;
         if b.answers == 0 {
             stop("nobody was asked anything");
         }
@@ -629,6 +649,7 @@ fn bench(args: &[String]) {
             println!("{} in all, an answer:", all.iter().map(|c| *c.1).sum::<u64>() / b.answers);
             all.iter().take(60).for_each(|c| println!("{:9} {}", c.1 / b.answers, c.0));
         }
+        fair(&live, more);
     };
     deep(work);
 }

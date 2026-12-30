@@ -2,7 +2,7 @@
 //! playing dials again and finds every game as it was.
 use crate::caller::Crowd;
 use crate::client::Caller;
-use crate::crash::{address, behind_router, diaries, replay, serve, wants_key, Plays, Server, MOST_LATE, NAMES, RETURNS};
+use crate::crash::{address, behind_router, diaries, replay, serve, wants_key, Plays, Server, MOST_LATE, NAMES, NONE_ON, RETURNS};
 use crate::game::Seat;
 use crate::ids;
 use crate::live::FAILED;
@@ -74,6 +74,9 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
         let rest = k == kills;
         let before = if rest { c.settle()?; Some(look(&c)) } else { None };
         let (on, wholes) = (c.tables.iter().filter(|t| t.over.is_none()).count(), c.report.wholes);
+        if k == 0 && on == 0 {
+            faults.push(NONE_ON.into());
+        }
         server.kill();
         let mut down = Instant::now();
         if rest {

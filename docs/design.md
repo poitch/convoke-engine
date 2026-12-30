@@ -34,7 +34,7 @@ the same machine runs them, and each replacement has to keep them passing.
 ## Native code answers to the Java
 
 - `vm/fast.rs` does small methods natively, only for speed. Each gives what its
-  Java gives; `CHECK=1` runs both and stops where they differ, and XMage's tests
+  Java gives; `CHECK=1` runs both and says where they differ, and XMage's tests
   are run that way before a change to them is kept.
 - `vm/ours.rs` changes lines of XMage's Java as they are read. Each change names
   the exact text it replaces and how often it is there.

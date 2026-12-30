@@ -146,6 +146,8 @@ pub struct Desk {
     /// What the game's ids are hidden with.
     secret: u64,
     pub replay: Replay,
+    /// Whether an error was told in this game.
+    pub wrong: bool,
     known: Known,
     /// The turns before the move that is being made.
     before: Rounds,
@@ -242,7 +244,7 @@ impl Desk {
     pub fn begin(&mut self, seats: &[u32], names: &[String], secret: u64) {
         let mut eyes: Vec<Eye> = std::mem::take(&mut self.eyes).into_iter().map(|e| Eye { followers: e.followers, ..Default::default() }).collect();
         eyes.resize_with(seats.len() + 1, Eye::default);
-        *self = Desk { seats: seats.into(), names: names.into(), passing: vec![Until::default(); seats.len()], eyes, open: self.open, secret, checking: self.checking, ..Default::default() };
+        *self = Desk { seats: seats.into(), names: names.into(), passing: vec![Until::default(); seats.len()], eyes, open: self.open, secret, checking: self.checking, wrong: self.wrong, ..Default::default() };
     }
     /// Whether there is anything to be followed here: a game, or why there is none.
     pub fn has_begun(&self) -> bool {
@@ -319,6 +321,7 @@ impl Desk {
     /// Something to be told with the next update: to everyone, or to one seat.
     pub fn tell(&mut self, kind: Kind, text: &str, to: Option<u32>) {
         self.wake();
+        self.wrong |= kind == Kind::KIND_ERROR;
         let e = Event { kind: kind.into(), words: words(text, |s| self.id(s), |n| self.player(n)), at: self.replay.time() as u32, turn: self.known.rounds.now().number, ..Default::default() };
         if e.words.is_empty() {
             return;

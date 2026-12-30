@@ -59,6 +59,8 @@ struct Room {
     /// Of whom no view could be made during this move. They get none before it is over, so that nobody
     /// has to wait for that again and again.
     missed: Vec<u32>,
+    /// Whether there was an error for them, even if it is old news.
+    wrong: bool,
 }
 
 /// Is told of every move of a game that is played through a desk, before and after it is made. One
@@ -371,6 +373,7 @@ fn turn(vm: &mut Vm, game: &V, name: &str) -> Option<String> {
 /// it is no old news. They may still hear it twice, as a move can have ended without the diary saying so.
 fn deliver(room: &Mutex<Room>, send: &Send, user: &str, method: &'static str, data: String) {
     let mut r = lock(room);
+    r.wrong |= method == "GAME_ERROR";
     if !r.replay.quiet {
         drop(r);
         send(user, method, &data);
@@ -630,6 +633,10 @@ impl Live {
     }
     pub fn is_over(&self) -> bool {
         self.ended.is_some()
+    }
+    /// Whether an error was shown in the game by now, or would have been if it were not made again.
+    pub fn went_wrong(&self) -> bool {
+        lock(&self.room).wrong || self.desk.as_ref().is_some_and(|d| lock(d).wrong)
     }
     /// Stands for all that has happened in the game: after something else, it would be another.
     pub fn mark(&self) -> u32 {
@@ -1964,6 +1971,27 @@ pub mod tests {
             // The log has every error, and what was for Ann alone comes after it.
             let all = [&broke, &broke, "it begins", "number 6"];
             assert_eq!(said, [all.into_iter().filter(|x| !start || *x != "it begins").collect(), all[..2].to_vec()]);
+        }
+    }
+
+    #[test]
+    fn a_game_knows_that_something_went_wrong_in_it() {
+        let little = Little::new("wrong");
+        // By either protocol, also if that is old news, and if the game is begun anew.
+        for (at_desk, quiet) in [(false, false), (false, true), (true, false), (true, true)] {
+            let desk = Arc::new(Mutex::new(Desk::new(false)));
+            let mut l = if at_desk { Live::at_desk(little.game(), &TWO(), desk.clone()) } else { Live::new(little.game(), &TWO(), hearing().0) };
+            if quiet {
+                l.quiet();
+            }
+            l.recalls(Recall { pace: Some(Pace::InTime), told: ALL });
+            l.start();
+            for (n, wrong) in [(5, false), (0, true), (6, true)] {
+                l.answer("ann", Answer::Int(n));
+                assert_eq!(l.went_wrong(), wrong, "{at_desk} {quiet} {n}");
+            }
+            lock(&desk).begin(&[1, 2], &["ann".into(), "bob".into()], 0);
+            assert!(l.went_wrong());
         }
     }
 

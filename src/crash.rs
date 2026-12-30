@@ -132,11 +132,18 @@ pub fn replay(diary: &Path) -> Res<()> {
         Some(end) if end.success() => return Ok(()),
         _ => {}
     }
-    Err(all.lines().find(|l| l.starts_with("after move")).or(all.lines().last()).unwrap_or("it says nothing").into())
+    Err(reason(&all).into())
+}
+/// The first thing that `replay` found wrong, of all that it says.
+fn reason(all: &str) -> &str {
+    let is = |l: &&str| l.starts_with("after move") || l.starts_with("error: ") || l.contains(": GAME_ERROR ");
+    all.lines().find(is).or(all.lines().last()).unwrap_or("it says nothing")
 }
 
 /// Games have to be back by then. With computers in them that takes as long as those have thought.
 pub const RETURNS: Duration = Duration::from_secs(180);
+/// What is wrong if every game was over before the first kill.
+pub const NONE_ON: &str = "no game was on when the server was killed, so none could come back";
 /// How a game has ended whose table this took away, which is nothing its players hear.
 const TAKEN: &str = "its table was taken away";
 
@@ -487,6 +494,9 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
             hub.play(Duration::from_millis(more))?;
         }
         let on = hub.games.iter().filter(|g| g.end.is_none()).count();
+        if k == 0 && on == 0 {
+            faults.push(NONE_ON.into());
+        }
         server.kill();
         let down = Instant::now();
         server.again()?;
@@ -939,6 +949,15 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reason_is_the_first_thing_that_went_wrong() {
+        let end = "5 of 5 moves in 1ms";
+        for first in ["after move 3 the game is not what it was", "error: it broke", "ann: GAME_ERROR \"it broke\""] {
+            assert_eq!(reason(&format!("said\n{first}\nerror: more\n{end}\n")), first);
+        }
+        assert_eq!((reason(&format!("said\n{end}\n")), reason("")), (end, "it says nothing"));
+    }
 
     /// Tables with so many answers each, and whether the game there was played to its end.
     struct Still(Vec<(usize, bool)>);

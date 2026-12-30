@@ -191,7 +191,7 @@ goes to the engine that is least busy, and stays there.
 | `tour <deck>...` | watching, reconnecting, undo, skipping, chat and conceding, over the wire |
 | `crash <deck>...` | kill a server with games on, over and over, and check that every one comes back as it was; `--routed` with three engines behind a router. Whoever kills `crash` itself, or `tour --new`, has to stop the servers it had started |
 | `load <deck>... --at host:port` | many tables at a person's pace, for the waits, CPU and memory of a server (`--pids`) |
-| `bench <deck>...` | time per answer, with everything four players are sent |
+| `bench <deck>...` | time per answer, with everything its players are sent |
 | `test [name part]...` | XMage's own tests, and ours, for 55 seconds or `--secs n`; `--known failing.txt` for those that may fail |
 | `cards [name part]...` | build every card |
 | `check [package]...` | a list of the Java this engine does not understand |
@@ -202,24 +202,30 @@ goes to the engine that is least busy, and stays there.
 starting. `convoke-engine` alone lists every flag. The other commands are as strict, and a setting that
 is empty counts as not set.
 
-Whatever looks for mistakes, all but `check`, ends with an exit code other than 0 if it found one or had
-nothing to look at. `test` does so too if it did not get to all of the tests.
+Whatever looks for mistakes ends with an exit code other than 0 if a check failed, if an error came up in
+a game that it played, or if there was nothing to look at, and `test` also if it did not get to all of the
+tests. Some only tell: `check` makes a list, `listen` prints what it hears, and `tour` tells of an error only
+where that spoils one of its checks. Lines that begin with `note:` or `[engine]` change no exit code. What
+XMage only writes to its own log counts for `play`, `games` and our own tests.
 
 `bots`, `crash` and `tour` speak the bridge's protocol, and with `--new` the engine's own. The bridge's
 cannot say which sticker sheets are with a deck, so without `--new` they refuse one that has any, as `load`
-does. On a server that is named with `--at` they play only at tables of their own, and take those away in
-the end. If somebody interrupts them, those tables stay until they have been idle for a day.
+does. `bots`, `load` and, without `--new`, `tour` can be sent to a server with `--at`. They play only at
+tables of their own there, and take those away in the end. If somebody interrupts them, the tables stay
+until they have been idle for a day.
 
-`--random` in place of decks makes some up. A deck is a text file with lines like
-`1 Sol Ring`, its commanders under `Commander` and its sticker sheets under `Stickers`.
-Attractions can stand anywhere among the cards. What is under `Sideboard`, `Maybeboard`, `Companion` or
-`Tokens` is not played, and any other line without a number is refused.
+`--random` in place of decks makes some up. A deck is a text file with lines like `1 Sol Ring`: its
+commanders under `Commander`, its sticker sheets under `Stickers`, with or without a number, and
+everything else, Attractions too, under `Deck` or before any heading. What is under `Sideboard`,
+`Maybeboard`, `Companion` or `Tokens` is not played. Anywhere else a line that is neither a heading nor
+begins with a number is refused.
 
-`CHECK=1` with any of these runs the Java behind each shortcut of `src/vm/fast.rs` as well, and
-stops where the two differ. `STRESS=20000` packs a game away and takes it out again each
-time it waits for somebody, and while it is set up after every 20,000 new objects. That
-must change nothing. `WEIGH=1` with `play` or `replay` says what its memory goes on, and `TRACE=1` with
-`play`, `cards` or `test` what it is at.
+`CHECK=1` with any of these runs the Java behind each shortcut of `src/vm/fast.rs` as well. Where the
+two differ the move fails, or, if the game was only looked at, there is an `[engine]` line and nothing
+else. A server that is named with `--at` needs it itself.
+`STRESS=20000` packs a game away and takes it out again each time it waits for somebody, and while
+it is set up after every 20,000 new objects. That must change nothing. `WEIGH=1` with `play` or
+`replay` says what its memory goes on, and `TRACE=1` with `play`, `cards` or `test` what it is at.
 
 `scripts/replays` plays the games in `tests/games` again. `scripts/record` makes them anew, all but one,
 which a newer XMage needs: a diary only fits the cards it was played with. See

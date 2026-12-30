@@ -1,5 +1,5 @@
 //! Lookups the rules make thousands of times for each answer, done here instead of in their Java.
-//! They give what the Java gives: CHECK=1 runs both and stops where they differ.
+//! They give what the Java gives: CHECK=1 runs both, and it is an error where they differ.
 use super::compile::Quick;
 use super::program::Native;
 use super::run::{same, Vm, R};
