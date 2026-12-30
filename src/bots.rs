@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct Bot {
-    game: String,
-    id: String,
+    /// Its game, and which player it is there.
+    pub game: String,
+    pub id: String,
     turn: i64,
     /// How often each thing was tried this turn.
     tried: HashMap<String, u32>,
@@ -52,6 +53,17 @@ fn texts(v: &Value) -> Vec<String> {
 }
 
 impl Bot {
+    /// Takes its seat in the game that has started.
+    pub fn sit(&mut self, start: &Value) {
+        let of = |k: &str| start[k].as_str().unwrap_or("").to_string();
+        (self.game, self.id) = (of("gameId"), of("playerId"));
+    }
+    /// Leaves of a question only what an answer goes by, and drops the rest of the view, which is most of it.
+    pub fn trim(d: &mut Value) {
+        if let Some(view) = d.get_mut("gameView").and_then(Value::as_object_mut) {
+            view.retain(|k, _| k == "turn" || k == "canPlayObjects");
+        }
+    }
     pub fn answer(&mut self, method: &str, d: &Value, rng: &mut Heap) -> (&'static str, Value) {
         let mut below = |n: usize| (rng.random() >> 8) as usize % n.max(1);
         let text = d["message"].as_str().unwrap_or("").to_string();
@@ -354,10 +366,7 @@ fn play_over(wire: Wire, tables: &[Vec<Seat>], seed: u64, until: Instant, booked
         let bot = bots.entry(user.into()).or_default();
         out.latest = out.latest.max(d["gameView"]["turn"].as_i64().or(d["turn"].as_i64()).unwrap_or(0));
         match method {
-            "START_GAME" => {
-                bot.game = d["gameId"].as_str().unwrap_or("").into();
-                bot.id = d["playerId"].as_str().unwrap_or("").into();
-            }
+            "START_GAME" => bot.sit(d),
             "GAME_ERROR" => *out.errors.entry(d.as_str().unwrap_or("").lines().next().unwrap_or("").into()).or_default() += 1,
             "GAME_OVER" => {
                 let end = d["message"].as_str().unwrap_or("");
@@ -712,6 +721,26 @@ mod tests {
         let r = play(&at, &[two()], 1, soon()).unwrap();
         assert_eq!((r.finished, r.ends.len(), r.errors), (0, 0, [(crate::router::LOST.to_string(), 1)].into()));
         engine.join().unwrap();
+    }
+
+    #[test]
+    fn a_trimmed_question_is_answered_like_a_whole_one() {
+        let whole = json!({"message": "Play spells and abilities", "options": {}, "gameView": {"turn": 3, "players": [1, 2], "canPlayObjects": {"objects": {"a": {"other": ["x"]}, "b": {"other": ["x"]}}}}});
+        let mut lean = whole.clone();
+        Bot::trim(&mut lean);
+        assert_eq!(lean["gameView"], json!({"turn": 3, "canPlayObjects": whole["gameView"]["canPlayObjects"]}));
+        let answers = |d: &Value| {
+            let (mut bot, mut rng) = (Bot::default(), Heap::default());
+            rng.seed(1);
+            (0..20).map(|_| bot.answer("GAME_SELECT", d, &mut rng)).collect::<Vec<_>>()
+        };
+        assert!(answers(&lean) == answers(&whole) && answers(&lean).iter().any(|a| a.1 == "a"), "{:?}", answers(&lean));
+        // Another server may ask without a view, or with nothing but words.
+        for d in [json!({"message": "?"}), json!("?"), json!(null)] {
+            let mut same = d.clone();
+            Bot::trim(&mut same);
+            assert_eq!(same, d);
+        }
     }
 
     #[test]

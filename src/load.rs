@@ -7,8 +7,7 @@ use crate::server::asks;
 use crate::vm::value::Heap;
 use crate::wire::{refusal, Wire};
 use serde_json::{json, Value};
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -190,10 +189,11 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
     });
     let mut rng = Heap::default();
     rng.seed(plan.seed);
-    let mut bots: HashMap<String, (Bot, String, String)> = HashMap::new();
+    let mut bots: HashMap<String, Bot> = HashMap::new();
     let mut waiting: HashMap<u64, usize> = HashMap::new();
-    let mut due: BinaryHeap<Reverse<(Instant, u64, usize, String)>> = BinaryHeap::new();
-    let (mut kept, mut count): (HashMap<u64, Value>, u64) = (HashMap::new(), 0);
+    // What is to be answered, by when and in the order that it was asked: at which table, by whom, and what.
+    let mut due: BTreeMap<(Instant, u64), (usize, String, Value)> = BTreeMap::new();
+    let mut count = 0;
     let start = Instant::now();
     let mut opened = 0;
     // Nobody asked for that one, so the run does without it if it has to.
@@ -218,12 +218,11 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
             at[opened].steps = steps;
             opened += 1;
         }
-        while due.peek().is_some_and(|Reverse(d)| d.0 <= now) {
-            let Reverse((_, n, t, user)) = due.pop().unwrap();
-            let Some(d) = kept.remove(&n) else { continue };
-            let Some((bot, game, id)) = bots.get_mut(&user) else { continue };
+        while let Some(first) = due.first_entry().filter(|d| d.key().0 <= now) {
+            let (t, user, d) = first.remove();
+            let Some(bot) = bots.get_mut(&user) else { continue };
             let (kind, value) = bot.answer(d["method"].as_str().unwrap_or(""), &d["data"], &mut rng);
-            let say = json!({"op": "send", "user": user, "gameId": game, "kind": kind, "value": value, "playerId": id});
+            let say = json!({"op": "send", "user": user, "gameId": bot.game, "kind": kind, "value": value, "playerId": bot.id});
             at[t].asked = Some(Instant::now());
             if let Err(e) = to.tell(say) {
                 break 'played Err(e);
@@ -269,7 +268,7 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
             }
             _ => {}
         }
-        let next = due.peek().map_or(Duration::from_millis(20), |Reverse(d)| d.0.saturating_duration_since(Instant::now())).min(Duration::from_millis(20));
+        let next = due.keys().next().map_or(Duration::from_millis(20), |d| d.0.saturating_duration_since(Instant::now())).min(Duration::from_millis(20));
         let (came, long, line) = match rx.recv_timeout(next) {
             Ok(l) => l,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -279,7 +278,7 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
         if line.is_empty() {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(mut v) = serde_json::from_str::<Value>(&line) else {
             *out.errors.entry("not JSON".into()).or_default() += 1;
             continue;
         };
@@ -311,10 +310,7 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
         let Some(t) = user.strip_prefix(ours).and_then(|u| u.split('_').next()).and_then(|t| t.parse::<usize>().ok()) else { continue };
         match method.as_str() {
             "" => *out.errors.entry(format!("{} {}", v["event"].as_str().unwrap_or("?"), v["message"].as_str().unwrap_or("")).chars().take(120).collect()).or_default() += 1,
-            "START_GAME" => {
-                let id = |k: &str| v["data"][k].as_str().unwrap_or("").to_string();
-                bots.insert(user, (Bot::default(), id("gameId"), id("playerId")));
-            }
+            "START_GAME" => bots.entry(user).or_default().sit(&v["data"]),
             "GAME_ERROR" => *out.errors.entry(v["data"].to_string().chars().take(160).collect()).or_default() += 1,
             "GAME_OVER" => {
                 let end = v["data"]["message"].as_str().unwrap_or("");
@@ -335,8 +331,8 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
                 // Between half and one and a half times as long as usual.
                 let think = if at[t].answers < plan.warm { Duration::ZERO } else { plan.pace.mul_f64(0.5 + (rng.random() >> 44) as f64 / (1u64 << 20) as f64) };
                 count += 1;
-                due.push(Reverse((came + think, count, t, user)));
-                kept.insert(count, v);
+                Bot::trim(&mut v["data"]);
+                due.insert((came + think, count), (t, user, v));
             }
             _ => {}
         }
@@ -416,15 +412,36 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_goes_by_what_was_asked() {
+        let (tx, rx) = channel();
+        // Every answer brings the next question, in which one thing can be played.
+        let asks = move |r: &Value, out: &mut std::net::TcpStream| {
+            let ask = json!({"user": r["user"], "method": "GAME_SELECT", "data": {"message": "Play spells and abilities", "options": {}, "gameView": {"turn": 1, "canPlayObjects": {"objects": {"card": {"other": ["x"]}}}}}});
+            if r["op"] == "send" {
+                tx.send(r.clone()).unwrap();
+            }
+            asks_once(r, out) || r["op"] == "send" && say(out, ask).is_ok()
+        };
+        let (at, engine) = engine(2, asks);
+        run(&at, &[two()], &plan(400)).unwrap();
+        engine.join().unwrap();
+        let said: Vec<Value> = rx.iter().collect();
+        assert!(said.iter().all(|s| s["gameId"] == "1" && s["playerId"] == "p") && said.iter().any(|s| s["value"] == "card"), "{said:?}");
+    }
+
+    #[test]
     fn every_line_counts_for_what_was_sent() {
-        // Though nobody looks into this one.
+        // Nobody looks into the first of these, as it is written like the server does.
         let long = |r: &Value, out: &mut std::net::TcpStream| r["op"] == "startMatch" && {
-            say(out, json!({"user": r["user"], "method": "CHATMESSAGE", "data": "x".repeat(50_000)})).unwrap();
+            for m in ["CHATMESSAGE", "GAME_INFORM"] {
+                let line = format!("{{\"event\":\"callback\",\"user\":{},\"method\":\"{m}\",\"data\":\"{}\"}}\n", r["user"], "x".repeat(50_000));
+                std::io::Write::write_all(out, line.as_bytes()).unwrap();
+            }
             loses(r, out)
         };
         let (at, engine) = engine(2, long);
         let r = run(&at, &[two()], &plan(300)).unwrap();
-        assert!((50_000..60_000).contains(&r.bytes), "{}", r.bytes);
+        assert!((100_000..110_000).contains(&r.bytes), "{}", r.bytes);
         engine.join().unwrap();
     }
 
