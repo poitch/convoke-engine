@@ -1264,12 +1264,14 @@ mod tests {
     #[test]
     fn a_connection_from_before_the_router_lost_its_own_is_cut() {
         let (c, _) = client();
-        c.router.heard(0, json!({"name": "a"})).unwrap();
         let ago = |ms: u64| Instant::now().checked_sub(Duration::from_millis(ms));
         let (to, _engine) = pair();
         lock(&c.lines[0]).out = Some(to);
         let is_cut = |began: Option<Instant>, parted: Option<Instant>| {
             (lock(&c.lines[0]).began, lock(&c.router.engines[0].seen).parted) = (began, parted.map(|at| (at, READ)));
+            // The engine has come back since, which says nothing of a connection from before.
+            lock(&c.router.engines[0].seen).up = false;
+            c.router.heard(0, json!({"name": "a"})).unwrap();
             c.tick();
             let l = lock(&c.lines[0]);
             let mut at = l.out.as_ref().unwrap();
@@ -1279,7 +1281,6 @@ mod tests {
         assert!(!is_cut(ago(2000), ago(5000)));
         // There may be something to be read yet.
         assert!(!is_cut(ago(9000), ago(1)));
-        // The engine has answered since, which says nothing of this one.
         assert!(is_cut(ago(9000), ago(5000)));
         // There is nothing to be read from one that is silent, and somebody may be waiting for it.
         let is_stale = |end: End| {
@@ -1733,7 +1734,7 @@ mod tests {
         for over in [true, false] {
             for (op, said) in [("snapshot", format!("{{\"over\":{over},\"view\":{{}},\"prompt\":null,\"log\":[]}}")), ("watch", format!("{{\"done\":true,\"over\":{over}}}"))] {
                 let ask = |c: &Client| c.handle(json!({"id": 1, "op": op, "user": "ann", "gameId": game}));
-                if op == "snapshot" {
+                if op == "snapshot" && over {
                     // They have seen it before.
                     c.remember(&game, "ann", false);
                 }

@@ -121,11 +121,12 @@ the same machine runs them, and each replacement has to keep them passing.
   a table is, and that is in its id.
 - The router is a relay that keeps next to nothing. Which engine is least busy it asks
   them every second, and which games a client has it hears in passing. Losing one costs a
-  client no more than dialling again. It remembers for an hour where it sent a request to
-  begin a game, as whoever never heard the answer asks again and must not get a second game.
-  A request that was still waiting for one engine when another got the next goes there too.
-  An engine that takes no new tables may say so before the router has asked again, and then
-  the next one is tried.
+  client another dial, and `--wait` begins anew for an engine that is away. It remembers for
+  an hour where it sent a request to begin a game, as whoever never heard the answer asks
+  again and must not get a second game. A request that was still waiting for one engine when
+  another got the next goes there too. All that is lost with the router: whoever asks again
+  after it was started anew may get another engine, and so a second game. An engine that takes
+  no new tables may say so before the router has asked again, and then the next one is tried.
 - A client has connections of its own, so an engine sees the same as without a router, and
   what it sends is passed on as it is. By the bridge's protocol there is one to each engine
   that is up, and by the engine's own to each that the client has asked something of.
