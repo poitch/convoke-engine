@@ -15,10 +15,30 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::channel;
+use std::sync::{mpsc::channel, LazyLock};
 use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
+
+/// What went wrong so far. It is printed when it is found, whatever comes after that.
+#[derive(Default)]
+pub struct Faults(usize);
+impl Faults {
+    pub fn push(&mut self, what: String) {
+        println!("FAIL  {what}");
+        self.0 += 1;
+    }
+    pub fn extend(&mut self, all: impl IntoIterator<Item = String>) {
+        all.into_iter().for_each(|x| self.push(x));
+    }
+    /// Says how this went.
+    pub fn check(&mut self, ok: bool, what: String) {
+        if ok { println!("ok    {what}") } else { self.push(what) }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+}
 
 /// A server of its own process, so that nothing of it is left when it is killed.
 pub struct Server {
@@ -49,12 +69,13 @@ pub fn address() -> Res<String> {
 impl Server {
     /// Runs this command, listening at this address.
     pub fn start(at: &str, args: &[String], key: Option<&str>, players: bool) -> Res<Server> {
+        LazyLock::force(&BEGAN);
         let mut c = tested()?;
         c.args(args).args(["--port", at.rsplit(':').next().unwrap()]).env("TRIP", "1");
         if let Some(k) = key {
             c.env("ENGINE_KEY", k).env("ENGINE_PLAYERS", if players { "1" } else { "0" });
         }
-        let child = c.spawn().map_err(|e| e.to_string())?;
+        let child = c.spawn().map_err(|e| format!("{} does not start: {e}", c.get_program().display()))?;
         Ok(Server { child, at: at.into(), args: args.to_vec(), key: key.map(String::from), players })
     }
     /// By the shell's own `kill`: a small system may have no other.
@@ -73,7 +94,7 @@ impl Server {
     /// Starts it again whenever it goes down, until `is_up` is content with it after at least one time.
     /// Gives what that has, and how often it was started.
     pub fn outlive<T>(&mut self, is_up: impl Fn(&mut Server) -> Res<T>) -> Res<(T, usize)> {
-        let (until, mut starts) = (Instant::now() + Duration::from_secs(60), 0);
+        let (until, mut starts) = (Instant::now() + returns(), 0);
         loop {
             let why = match is_up(self) {
                 Ok(x) if starts > 0 => return Ok((x, starts)),
@@ -117,7 +138,7 @@ pub fn replay(diary: &Path) -> Res<()> {
     let end = loop {
         match child.try_wait().map_err(|e| e.to_string())? {
             Some(end) => break Some(end),
-            None if start.elapsed() > RETURNS => {
+            None if start.elapsed() > returns() => {
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -128,7 +149,7 @@ pub fn replay(diary: &Path) -> Res<()> {
     let all = std::fs::read_to_string(&said).unwrap_or_default();
     let _ = std::fs::remove_file(&said);
     match end {
-        None => return Err(format!("not through after {RETURNS:?}")),
+        None => return Err(format!("not through after {:?}", returns())),
         Some(end) if end.success() => return Ok(()),
         _ => {}
     }
@@ -146,8 +167,12 @@ fn reason(all: &str) -> String {
 }
 const PANICKED: &str = " panicked at ";
 
-/// Games have to be back by then. With computers in them that takes as long as those have thought.
-pub const RETURNS: Duration = Duration::from_secs(180);
+/// When the first server was started here.
+static BEGAN: LazyLock<Instant> = LazyLock::new(Instant::now);
+/// How long games may take to come back. That is no longer than they took to play, computers' thoughts included.
+pub fn returns() -> Duration {
+    BEGAN.elapsed().max(Duration::from_secs(180))
+}
 /// What is wrong with something that needs a game to look at, if there is none any more.
 pub fn none_on(what: &str) -> String {
     format!("{what}: every game was over by then, so none could come back")
@@ -193,15 +218,16 @@ pub trait Plays {
             self.play_for(Duration::from_millis(50))?;
         }
     }
-    /// Plays for a second, or until somebody at one of these has answered, who may have to wait for a computer
-    /// first, but no longer than this. Gives how many answers there were.
+    /// Plays for a second, or until one of these has gone on, where somebody may have to wait for a computer
+    /// first, but no longer than this. Gives how many answers there were if one has.
     fn play_meanwhile(&mut self, of: &[usize], most: Duration) -> Res<usize> {
-        let (start, before) = (Instant::now(), self.answered(of).iter().sum::<usize>());
+        let (start, before) = (Instant::now(), self.answered(of));
         loop {
             self.play_for(Duration::from_millis(50))?;
-            let new = self.answered(of).iter().sum::<usize>() - before;
-            if start.elapsed() > if new > 0 { Duration::from_secs(1) } else { most } {
-                return Ok(new);
+            let went = of.iter().zip(&before).any(|(t, b)| self.has_gone_on(*t, *b));
+            if start.elapsed() > if went { Duration::from_secs(1) } else { most } {
+                let new = self.answered(of).iter().sum::<usize>() - before.iter().sum::<usize>();
+                return Ok(if went { new } else { 0 });
             }
         }
     }
@@ -267,7 +293,7 @@ impl Plays for Hub {
 impl Hub {
     /// Plays on until every game is back.
     fn whole(&mut self) -> Res<()> {
-        let until = Instant::now() + RETURNS;
+        let until = Instant::now() + returns();
         while Instant::now() < until {
             let s = self.wire.ask(json!({"op": "status"}))?;
             if s["returning"] == json!(0) && s["engines"].as_array().is_none_or(|e| e.iter().all(|e| e["up"] == true)) {
@@ -275,11 +301,11 @@ impl Hub {
             }
             self.play(Duration::from_millis(100))?;
         }
-        Err(format!("the games are not all back after {RETURNS:?}"))
+        Err(format!("the games are not all back after {:?}", returns()))
     }
     /// Plays on until every game has begun.
     fn begun(&mut self) -> Res<()> {
-        let until = Instant::now() + RETURNS;
+        let until = Instant::now() + returns();
         while self.games.iter().any(|g| g.id.is_empty()) {
             if Instant::now() > until {
                 return Err("a new game does not begin".into());
@@ -350,7 +376,7 @@ impl Hub {
     }
     /// Waits until nothing more comes, with the open questions left open.
     fn settle(&mut self) -> Res<()> {
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = Instant::now() + returns();
         loop {
             match self.wire.next(Instant::now() + Duration::from_millis(1500))? {
                 Some(e) => self.hear(e),
@@ -362,10 +388,24 @@ impl Hub {
     }
     /// What each player of each game is shown.
     fn look(&mut self) -> Res<Vec<Vec<Value>>> {
-        let mut out = vec![];
-        for i in 0..self.games.len() {
-            let (id, names) = (self.games[i].id.clone(), self.games[i].names.clone());
-            out.push(names.iter().map(|n| self.wire.ask(json!({"op": "snapshot", "user": n, "gameId": id}))).collect::<Res<Vec<_>>>()?);
+        self.look_at(&(0..self.games.len()).collect::<Vec<_>>())
+    }
+    /// The same of these. Whoever asks for a game that is on its way back is told to wait, and asks again.
+    /// If it does not come, that is what they are shown.
+    fn look_at(&mut self, of: &[usize]) -> Res<Vec<Vec<Value>>> {
+        let (mut out, until) = (vec![], Instant::now() + returns());
+        for i in of {
+            let (id, mut all) = (self.games[*i].id.clone(), vec![]);
+            for n in self.games[*i].names.clone() {
+                all.push(loop {
+                    let s = self.wire.ask(json!({"op": "snapshot", "user": n, "gameId": id}))?;
+                    if !s["view"].is_null() || Instant::now() > until {
+                        break s;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                });
+            }
+            out.push(all);
         }
         Ok(out)
     }
@@ -397,11 +437,13 @@ fn short(v: &Value) -> String {
 /// game is to be as if it had not been made, and the others as if nothing had happened.
 fn trip(hub: &mut Hub, server: &mut Server, what: &str, i: usize) -> Res<String> {
     let q = hub.games[i].asked.clone().ok_or_else(|| format!("game {i} waits for nobody: {:?}", hub.games[i].end))?;
-    let (before, falls, user) = (hub.look()?, hub.games[i].falls, of(&q, "user").to_string());
+    // A server that goes down while it makes a game again that has ended goes on without that.
+    let all: Vec<usize> = (0..hub.games.len()).filter(|g| what == "thread" || hub.games[*g].end.is_none()).collect();
+    let (before, falls, user) = (hub.look_at(&all)?, hub.games[i].falls, of(&q, "user").to_string());
     hub.wire.tell(json!({"op": "send", "user": user, "gameId": hub.games[i].id, "kind": "string", "value": format!("trip {what}")}))?;
     let mut starts = 0;
     if what == "thread" {
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = Instant::now() + returns();
         while hub.games[i].falls == falls && Instant::now() < until {
             if let Some(e) = hub.wire.next(until)? {
                 hub.hear(e);
@@ -417,7 +459,7 @@ fn trip(hub: &mut Hub, server: &mut Server, what: &str, i: usize) -> Res<String>
         // It goes down with the move, then with the diary, and twice more to be sure where.
         let wire;
         (wire, starts) = server.outlive(|s| {
-            let (mut w, until) = (s.dial()?, Instant::now() + Duration::from_secs(60));
+            let (mut w, until) = (s.dial()?, Instant::now() + returns());
             while w.ask(json!({"op": "status"}))?["returning"] != json!(0) {
                 if Instant::now() > until {
                     return Err("the games do not come back".into());
@@ -428,22 +470,23 @@ fn trip(hub: &mut Hub, server: &mut Server, what: &str, i: usize) -> Res<String>
         })?;
         hub.dialled(wire);
     }
-    let after = hub.look()?;
+    let after = hub.look_at(&all)?;
     // By asking, whoever has just connected is also sent the open questions once more.
     hub.settle()?;
-    for (g, (a, b)) in before.iter().zip(&after).enumerate() {
+    for (g, (a, b)) in all.iter().zip(before.iter().zip(&after)) {
         for (a, b) in a.iter().zip(b) {
             if let Some(d) = differ(&a["view"], &b["view"], "").or(differ(&a["prompt"], &b["prompt"], "")) {
                 return Err(format!("game {g} is not as it was: {d}"));
             }
         }
     }
-    let q = after[i].iter().map(|s| &s["prompt"]).find(|p| question(p)).cloned();
+    let its = all.iter().zip(&after).filter(|x| *x.0 == i).flat_map(|x| x.1);
+    let q = its.map(|s| &s["prompt"]).find(|p| question(p)).cloned();
     if q.is_none() {
         return Err("nobody is asked anything".into());
     }
     hub.games[i].asked = q;
-    Ok(if starts > 0 { format!("every game is as it was, after {starts} starts") } else { "every game is as it was".into() })
+    Ok(if starts > 0 { format!("the {} games that are on are as they were, after {starts} starts", all.len()) } else { "every game is as it was".into() })
 }
 
 /// Seats these players at tables of their own and starts the games.
@@ -480,9 +523,9 @@ fn changed(before: &[Vec<Value>], after: &[Vec<Value>]) -> Vec<String> {
     out
 }
 
-/// Plays these tables and kills the server under them, `kills` times and once more at rest. What went
-/// wrong comes into `faults`, also if it cannot go on after that.
-pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: &Path, threads: u64) -> Res<()> {
+/// Plays these tables and kills the server under them, `kills` times and once more at rest. Gives an
+/// error if it cannot go on.
+pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: &Path, threads: u64) -> Res<()> {
     let mut server = Server::start(&address()?, &serve("east", dir, threads), None, false)?;
     let mut hub = hub(server.dial()?, tables, seed)?;
     for k in 0..=kills {
@@ -513,16 +556,11 @@ pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usi
                 break;
             }
         };
-        // If a game was slow to come, its players were told to wait and hear of it later.
-        let patient = after.iter().flatten().filter(|s| s["view"].is_null()).count();
-        if patient > 0 {
-            let until = Instant::now() + Duration::from_secs(60);
-            while hub.wire.ask(json!({"op": "status"}))?["returning"] != json!(0) && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(100));
-            }
+        let (back, away) = (down.elapsed(), after.iter().filter(|g| g.iter().any(|s| s["view"].is_null())).count());
+        if away > 0 {
+            faults.push(format!("kill {}: {away} of {} games are not back after {back:.1?}", k + 1, hub.games.len()));
+            break;
         }
-        let back = down.elapsed();
-        let after = if patient > 0 { hub.look()? } else { after };
         let mut lines = 0;
         for (i, g) in hub.games.iter_mut().enumerate() {
             let now: Vec<String> = after[i][0]["log"].as_array().into_iter().flatten().map(line).collect();
@@ -554,9 +592,8 @@ pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usi
         }
         faults.extend(changed(&before, &after));
         println!(
-            "kill {}{}: {on} of {} games on, {} answers so far; answering again after {dialled:.1?}, every game back after {back:.1?}{}; {lines} lines of the logs compared",
-            k + 1, if rest { ", at rest" } else { "" }, hub.games.len(), hub.games.iter().map(|g| g.answers).sum::<usize>(),
-            if patient > 0 { format!(", {patient} players asked to wait") } else { String::new() }
+            "kill {}{}: {on} of {} games on, {} answers so far; answering again after {dialled:.1?}, every game back after {back:.1?}; {lines} lines of the logs compared",
+            k + 1, if rest { ", at rest" } else { "" }, hub.games.len(), hub.games.iter().map(|g| g.answers).sum::<usize>()
         );
     }
     if faults.is_empty() {
@@ -582,11 +619,13 @@ pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usi
             // Before the next of these, as a server that starts again forgets what was wrong with this one.
             let before = hub.answered(&[of]);
             hub.play(play)?;
-            if hub.go_on(&[of], &before, Duration::from_secs(30))?.0 == 0 {
+            if hub.go_on(&[of], &before, returns())?.0 == 0 {
                 faults.push(format!("a move that brings down the {what}: game {of} does not go on after it, {:?}", hub.games[of].end));
             }
         }
     }
+    // What was just answered may end a game.
+    hub.settle()?;
     let s = hub.wire.ask(json!({"op": "status"}))?;
     println!("{s}");
     if s["games"] != json!(hub.games.iter().filter(|g| g.end.is_none()).count()) || s["name"] != "east" || !s["memory"].is_u64() {
@@ -605,19 +644,23 @@ pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usi
         }
     }
     let other = ids::new("west");
-    match hub.wire.ask(json!({"op": "snapshot", "user": hub.games[0].names[0], "gameId": other})) {
+    hub.wire.ask(json!({"op": "login", "user": "a_stranger"}))?;
+    match hub.wire.ask(json!({"op": "snapshot", "user": "a_stranger", "gameId": other})) {
         Err(e) if e.contains("on engine west") => {}
         r => faults.push(format!("asked for a game of another engine, it says {r:?}")),
     }
     // One table is removed as it is. The others are while their games come back, which nobody hears of,
-    // whether an engine has begun with that or not.
-    let remove = |hub: &mut Hub, g: usize| hub.wire.ask(json!({"op": "removeTable", "user": hub.games[g].names[0], "tableId": hub.games[g].table}));
-    faults.extend(remove(&mut hub, 0).err());
+    // whether an engine has begun with that or not. One that has ended may be gone already, as in `trip`.
+    let remove = |hub: &mut Hub, g: usize| {
+        let r = hub.wire.ask(json!({"op": "removeTable", "user": hub.games[g].names[0], "tableId": hub.games[g].table}));
+        r.err().filter(|e| hub.games[g].end.is_none() || !e.contains("no table") && !e.contains("not logged in"))
+    };
+    faults.extend(remove(&mut hub, 0));
     server.kill();
     server.again()?;
     hub.dialled(server.dial()?);
     for g in 1..hub.games.len() {
-        faults.extend(remove(&mut hub, g).err());
+        faults.extend(remove(&mut hub, g));
     }
     // One may have been about to be shown just then.
     let (start, mut shown) = (Instant::now(), 0);
@@ -666,15 +709,10 @@ pub fn behind_router(dir: &Path, threads: u64, wait: u64) -> Res<(Vec<Server>, S
 
 /// Plays these tables on three engines behind a router, and takes down each part of that in turn.
 /// The players hold one connection, to the router, and are never told of the rest.
-pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: Duration, dir: &Path, threads: u64) -> Res<()> {
+pub fn routed(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, play: Duration, dir: &Path, threads: u64) -> Res<()> {
     const WAIT: u64 = 12;
     let (mut engines, mut router, _) = behind_router(dir, threads, WAIT)?;
-    let mut check = |ok: bool, what: String| {
-        println!("{}  {what}", if ok { "ok  " } else { "FAIL" });
-        if !ok {
-            faults.push(what);
-        }
-    };
+    let mut check = |ok, what| faults.check(ok, what);
     let mut wire = router.dial()?;
     let refused = |at: &str| -> Res<bool> { Ok(wants_key(Wire::with(at, Some("not the key"), true)) && wants_key(Wire::with(at, None, true)?.ask(json!({"op": "status"})))) };
     check(refused(&engines[0].at)?, "an engine with a key says nothing without it".into());
@@ -730,7 +768,7 @@ pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: D
         let meanwhile = hub.play_meanwhile(&others, Duration::from_secs(WAIT / 2))?;
         engines[i].again()?;
         let before = hub.answered(&its);
-        let (on, back) = hub.go_on(&its, &before, RETURNS)?;
+        let (on, back) = hub.go_on(&its, &before, returns())?;
         hub.play(play)?;
         check(meanwhile > 0 && on == its.len(), format!("{n} is killed: {meanwhile} answers in the other games meanwhile, and {on} of its own {} go on {back:.1?} after it starts again", its.len()));
     }
@@ -757,7 +795,7 @@ pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: D
     hub.whole()?;
     let after = peek(&mut hub);
     check(meanwhile.is_ok_and(|s| s["view"].is_null()) && after.is_err_and(|e| e.contains(CLOSED)), "a stranger who asks for one of its games meanwhile is told to wait, and then that it is not for them".into());
-    let (went, _) = hub.go_on(&its, &before, RETURNS)?;
+    let (went, _) = hub.go_on(&its, &before, returns())?;
     hub.play(play)?;
     check(stopped && seen && went == its.len(), format!("west hangs, which is noticed after {noticed:.1?}, and {went} of its {} games go on when it does", its.len()));
 
@@ -813,11 +851,8 @@ pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: D
         its.iter().for_each(|g| hub.games[*g].asked = None);
         engines[i].kill();
         engines[i].again()?;
-        let until = Instant::now() + RETURNS;
-        // Nobody is asked anything in those that are over, and they have to be back as well. The router
-        // may not have noticed yet that they were away.
-        let mut direct = engines[i].dial()?;
-        while (its.iter().any(|g| asked.contains(g) && hub.games[*g].asked.is_none()) || direct.ask(json!({"op": "status"}))?["returning"] != json!(0)) && Instant::now() < until {
+        let until = Instant::now() + returns();
+        while its.iter().any(|g| asked.contains(g) && hub.games[*g].asked.is_none()) && Instant::now() < until {
             if let Some(e) = hub.wire.next(Instant::now() + Duration::from_millis(100))? {
                 hub.hear(e);
             }
@@ -845,7 +880,15 @@ pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: D
     };
 
     // The owner of a table takes it away. This router has only been asked for its game.
-    let mut its = some(&mut hub, &mut engines[0], "east", 2)?;
+    let mut its = loop {
+        some(&mut hub, &mut engines[0], "east", 2)?;
+        // What was just answered may end one.
+        hub.settle()?;
+        let its = on(&hub, "east");
+        if its.len() > 1 {
+            break its;
+        }
+    };
     let gone = its.remove(0);
     // Another player of it has a connection of their own, and does not see what the owner does. There is
     // none if the others are computers.
@@ -900,14 +943,14 @@ pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: D
     engines[1].dial()?.ask(json!({"op": "removeTable", "user": hub.games[gone].names[0], "tableId": hub.games[gone].table}))?;
     hub.games[gone].end = Some(TAKEN.into());
     router.signal("-CONT");
-    let (went, _) = hub.go_on(&its, &before, RETURNS)?;
+    let (went, _) = hub.go_on(&its, &before, returns())?;
     // The router asks for all of them at once.
     hub.play(Duration::from_millis(1000))?;
     let end = hub.games[gone].end.as_deref();
     check(stopped && went == its.len() && end.is_some_and(is_played), format!("a table is taken away while the router hears nothing: {went} of the other {} games go on, and nobody is told that this one is lost: {end:?}", its.len()));
 
     // One is to be upgraded.
-    let its = some(&mut hub, &mut engines[1], "west", 2)?;
+    some(&mut hub, &mut engines[1], "west", 2)?;
     // East has none of its games any more, and the next ones would go there.
     let mut direct = engines[0].dial()?;
     direct.ask(json!({"op": "drain"}))?;
@@ -921,8 +964,16 @@ pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: D
     direct.ask(json!({"op": "drain", "on": false}))?;
     drop(direct);
 
-    // It never comes back.
-    let last = some(&mut hub, &mut engines[2], "attic_2", 1)?;
+    // West goes down and never comes back.
+    let (its, last) = loop {
+        some(&mut hub, &mut engines[2], "attic_2", 2)?;
+        some(&mut hub, &mut engines[1], "west", 1)?;
+        hub.settle()?;
+        let (its, last) = (on(&hub, "west"), on(&hub, "attic_2"));
+        if !its.is_empty() && !last.is_empty() {
+            break (its, last);
+        }
+    };
     let total = |hub: &Hub| hub.answered(&last).iter().sum::<usize>();
     let before = total(&hub);
     engines[1].kill();
@@ -931,20 +982,23 @@ pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: D
     let s = hub.wire.ask(json!({"op": "snapshot", "user": hub.games[its[0]].names[0], "gameId": hub.games[its[0]].id}))?;
     check(s["view"].is_null() && start.elapsed().as_secs() < 9, format!("asked for a game of an engine that is down, the router says to wait, after {:.1?}", start.elapsed()));
     meant.extend(&its);
+    // Until shortly before the router gives it up.
+    lost(&mut hub, &its, start, WAIT - 2)?;
+    let meanwhile = total(&hub) - before;
     let n = lost(&mut hub, &its, start, WAIT + 6)?;
     check(n == its.len() && start.elapsed().as_secs() >= WAIT, format!("west stays away, and {n} of {} games are said to be lost after {:.1?}", its.len(), start.elapsed()));
 
-    // Its games may all be over by now, or end meanwhile, which the router hears of within a second.
+    // The games on attic_2 may all be over by now, or end meanwhile, which the router hears of within a second.
     let start = Instant::now();
-    let (s, left, after) = loop {
+    let (s, left) = loop {
         hub.play(Duration::from_millis(1000))?;
         let s = hub.wire.ask(json!({"op": "status"}))?;
-        let (left, after) = (on(&hub, "attic_2").len(), total(&hub));
-        if s["games"] == json!(left) && after > before || start.elapsed() > RETURNS {
-            break (s, left, after);
+        let left = on(&hub, "attic_2").len();
+        if s["games"] == json!(left) || start.elapsed() > returns() {
+            break (s, left);
         }
     };
-    check(after > before && s["up"] == json!(2) && s["games"] == json!(left), format!("attic_2 never noticed: {} answers in its {} games, and the router counts {} games on {} engines", after - before, last.len(), s["games"], s["up"]));
+    check(meanwhile > 0 && s["up"] == json!(2) && s["games"] == json!(left), format!("attic_2 never noticed: {meanwhile} answers in its {} games before west is given up, and the router counts {} games on {} engines", last.len(), s["games"], s["up"]));
     let others = hub.games.iter().enumerate().filter(|(i, g)| !meant.contains(i) && !g.is_played());
     let odd: Vec<String> = others.filter_map(|(i, g)| Some(format!("game {i}: {}", g.end.as_ref()?))).collect();
     check(odd.is_empty(), format!("no game was lost but those that were meant to be {odd:?}"));
@@ -973,8 +1027,9 @@ mod tests {
         assert_eq!((&*reason(&format!("said\n{end}\n")), &*reason("")), (end, "it says nothing"));
     }
 
-    /// Tables with so many answers each, and whether the game there was played to its end.
-    struct Still(Vec<(usize, bool)>);
+    /// Tables with so many answers each, and whether the game there was played to its end. The first gets so
+    /// many more, one at a time.
+    struct Still(Vec<(usize, bool)>, usize);
     impl Plays for Still {
         fn answers(&self, table: usize) -> usize {
             self.0[table].0
@@ -983,15 +1038,24 @@ mod tests {
             self.0[table].1
         }
         fn play_for(&mut self, _: Duration) -> Res<()> {
+            if self.1 > 0 {
+                (self.0[0].0, self.1) = (self.0[0].0 + 1, self.1 - 1);
+            }
+            std::thread::sleep(Duration::from_millis(5));
             Ok(())
         }
     }
 
     #[test]
     fn a_game_goes_on_with_a_second_answer_or_to_its_end() {
-        let mut s = Still(vec![(4, false), (5, false), (6, false), (4, true)]);
+        let mut s = Still(vec![(4, false), (5, false), (6, false), (4, true)], 0);
         assert_eq!([0, 1, 2, 3].map(|t| s.has_gone_on(t, 4)), [false, false, true, true]);
         assert_eq!(s.go_on(&[2, 3], &[4, 4], Duration::from_secs(60)).unwrap().0, 2);
         assert_eq!(s.go_on(&[1, 2, 3], &[4, 4, 4], Duration::ZERO).unwrap().0, 2);
+        // One that was on its way does not count, and with another both do.
+        for (more, counted) in [(1, 0), (2, 2)] {
+            s.1 = more;
+            assert_eq!(s.play_meanwhile(&[0, 1], Duration::from_millis(100)).unwrap(), counted);
+        }
     }
 }

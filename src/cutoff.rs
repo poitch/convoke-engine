@@ -2,7 +2,7 @@
 //! playing dials again and finds every game as it was.
 use crate::caller::Crowd;
 use crate::client::Caller;
-use crate::crash::{address, behind_router, diaries, none_on, replay, serve, wants_key, Plays, Server, MOST_LATE, NAMES, RETURNS};
+use crate::crash::{address, behind_router, diaries, none_on, replay, returns, serve, wants_key, Faults, Plays, Server, MOST_LATE, NAMES};
 use crate::game::Seat;
 use crate::ids;
 use crate::live::FAILED;
@@ -46,6 +46,15 @@ fn status(c: &mut Caller) -> Res<proto::Status> {
         r => Err(format!("no status but {r:?}")),
     }
 }
+/// Listens until so many `seats` have been shown their game from the start, on top of the `wholes` that were
+/// before, but no longer than games may take to come back, or than one is on. Gives how many have.
+fn shown_again(c: &mut Crowd, wholes: u64, seats: u64) -> Res<u64> {
+    let start = Instant::now();
+    while c.report.wholes < wholes + seats && start.elapsed() < returns() && !c.is_over() {
+        c.play(Duration::from_millis(20), false)?;
+    }
+    Ok(c.report.wholes - wholes)
+}
 
 /// Has every file in this directory be written to so much longer ago.
 fn older(dir: &std::path::Path, by: Duration) -> std::io::Result<()> {
@@ -57,8 +66,8 @@ fn older(dir: &std::path::Path, by: Duration) -> std::io::Result<()> {
 }
 
 /// Plays these tables on one engine, kills it `kills` times and once at rest, and then makes moves
-/// that bring down a thread and all of it. Gives what went wrong.
-pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: &Path, threads: u64) -> Res<()> {
+/// that bring down a thread and all of it. Gives an error if it cannot go on.
+pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: &Path, threads: u64) -> Res<()> {
     let mut server = Server::start(&address()?, &serve("east", dir, threads), None, false)?;
     let mut old = server.dial()?;
     let mut c = Crowd::sit(&server.at, "", tables, seed)?;
@@ -92,12 +101,10 @@ pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usi
         server.again()?;
         c.again()?;
         let seats: u64 = c.tables.iter().filter(|t| t.over.is_none()).map(|t| t.keys.len() as u64).sum();
-        while c.report.wholes < wholes + seats && down.elapsed() < Duration::from_secs(40) {
-            c.play(Duration::from_millis(20), false)?;
-        }
-        println!("kill {}{}: {on} of {} games on, {} answers so far; {} of {seats} seats are shown their game again after {:.1?}", k + 1, if rest { ", at rest" } else { "" }, c.tables.len(), c.report.answers, c.report.wholes - wholes, down.elapsed());
-        if c.report.wholes < wholes + seats {
-            faults.push(format!("kill {}: {} of {seats} seats are shown their game again", k + 1, c.report.wholes - wholes));
+        let shown = shown_again(&mut c, wholes, seats)?;
+        println!("kill {}{}: {on} of {} games on, {} answers so far; {shown} of {seats} seats are shown their game again after {:.1?}", k + 1, if rest { ", at rest" } else { "" }, c.tables.len(), c.report.answers, down.elapsed());
+        if shown < seats {
+            faults.push(format!("kill {}: {shown} of {seats} seats are shown their game again", k + 1));
         }
         if let Some(b) = before {
             c.settle()?;
@@ -112,7 +119,7 @@ pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usi
     c.play_on(play)?;
     // How often somebody was told that a thread fell, and how often because it was made to here.
     let falls = |c: &Crowd| c.report.errors.get(FAILED).copied().unwrap_or(0);
-    let mut tripped = 0;
+    let (mut tripped, mut hit) = (0, vec![]);
     // Moves that the engine cannot survive. The game is to go on as if they had not been made.
     for what in ["thread", "server"] {
         c.settle()?;
@@ -128,7 +135,10 @@ pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usi
         };
         // At this table, and at all the others.
         let errors = |c: &Crowd| (c.tables[t].errors, c.tables.iter().map(|x| x.errors).sum::<usize>() - c.tables[t].errors);
-        let (before, was, fallen) = (look(&c), errors(&c), falls(&c));
+        let (before, was, fallen, wholes) = (look(&c), errors(&c), falls(&c), c.report.wholes);
+        if !hit.contains(&t) {
+            hit.push(t);
+        }
         let (a, stream) = (c.views[&n].ask.clone().unwrap(), c.views[&n].stream);
         let late = proto::Answer { game: 1, q: a.q, stream, ..Default::default() };
         c.send(n, a, vec![Pick { text: format!("trip {what}"), ..Default::default() }])?;
@@ -146,6 +156,11 @@ pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usi
             };
             c.again()?;
         }
+        let seats = c.tables.iter().enumerate().filter(|(i, p)| p.over.is_none() && (what == "server" || *i == t)).map(|(_, p)| p.keys.len() as u64).sum::<u64>();
+        let shown = shown_again(&mut c, wholes, seats)?;
+        if shown < seats {
+            faults.push(format!("a move that brings down the {what}: {shown} of {seats} seats are shown their game again"));
+        }
         c.settle()?;
         let now = errors(&c);
         let (told, others) = (now.0 - was.0, now.1 - was.1);
@@ -153,7 +168,7 @@ pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usi
             tripped += falls(&c) - fallen;
         }
         let d = changed(&before, &look(&c));
-        println!("a move that brings down the {what}: {} seats of {} are shown something else{}", d.len(), c.views.len(), if starts > 0 { format!(", after {starts} starts") } else { String::new() });
+        println!("a move that brings down the {what}: {shown} of {seats} seats are shown their game again, with {} differences{}", d.len(), if starts > 0 { format!(", after {starts} starts") } else { String::new() });
         faults.extend(d);
         // Of a server that starts again they are told nothing.
         if told != (what == "thread") as usize {
@@ -173,7 +188,7 @@ pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usi
         }
         // Before the next of these, as a server that starts again forgets what was wrong with this one.
         c.play_on(play)?;
-        if c.go_on(&[t], &before, Duration::from_secs(30))?.0 == 0 {
+        if c.go_on(&[t], &before, returns())?.0 == 0 {
             faults.push(format!("a move that brings down the {what}: nobody goes on with game {t}, {:?}", c.tables[t].over));
         }
     }
@@ -183,11 +198,18 @@ pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usi
     faults.extend(c.tables.iter().enumerate().filter_map(|(t, p)| Some(format!("game {t} was not played to its end: {}", p.lost()?))));
     println!("{} games ended, {} answers, connected {} more times", c.report.finished, c.report.answers, c.report.redialled);
 
-    // What was written down is the game that was played, also after all that.
+    // What was written down is the game that was played, also after such a move.
     c.settle()?;
-    for d in diaries(dir, "east").into_iter().take(2) {
-        if let Err(why) = replay(&d) {
-            faults.push(format!("{} cannot be played again: {why}", d.display()));
+    for t in hit {
+        let d = dir.join(format!("engine-east/{}.jsonl", c.tables[t].id));
+        // A server that goes down while it makes a game again that has ended goes on without that.
+        if c.tables[t].over.is_some() && !d.exists() {
+            println!("game {t} is over, and its diary is gone");
+            continue;
+        }
+        match replay(&d) {
+            Ok(()) => println!("game {t} is played again from its diary"),
+            Err(why) => faults.push(format!("{} cannot be played again: {why}", d.display())),
         }
     }
 
@@ -220,6 +242,7 @@ pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usi
     w.ask(proto::Stop { game: id.clone(), ..Default::default() })?;
 
     // Nothing is left once the games are stopped.
+    let on: Vec<usize> = (0..c.tables.len()).filter(|t| c.tables[*t].over.is_none()).collect();
     for t in &c.tables {
         let r = w.reply(proto::Stop { game: t.id.clone(), ..Default::default() }, Duration::from_secs(60))?;
         // A server that has started again is without those that had ended.
@@ -230,10 +253,11 @@ pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usi
     // Whoever is in the middle of a long move is told after it.
     let stopped = Instant::now();
     c.play(Duration::from_secs(10), false)?;
-    println!("everybody has heard that the games were stopped after {:.1?}", stopped.elapsed());
+    let heard = on.iter().filter(|t| c.tables[**t].over.is_some()).count();
+    println!("{heard} of {} tables have heard that their game was stopped after {:.1?}", on.len(), stopped.elapsed());
     let (s, left) = (status(&mut w)?, diaries(dir, "east").len());
     if s.games != 0 || left > 0 || !c.is_over() {
-        faults.push(format!("with every game stopped there are {} games and {left} diaries, and {} tables were told", s.games, c.tables.iter().filter(|t| t.over.is_some()).count()));
+        faults.push(format!("with every game stopped there are {} games and {left} diaries, and {heard} of {} tables were told", s.games, on.len()));
     }
     if dir.join("engine-east/lost").exists() {
         faults.push(format!("a diary was given up, in {}", dir.join("engine-east/lost").display()));
@@ -243,16 +267,11 @@ pub fn run(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, kills: usi
 
 /// Three engines behind a router. Those who play know only the router's address, and that when their
 /// connection is gone they have to dial again.
-pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: Duration, dir: &Path, threads: u64) -> Res<()> {
+pub fn routed(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, play: Duration, dir: &Path, threads: u64) -> Res<()> {
     /// How long the router waits for an engine. More than any of them is away for here, but the last.
     const WAIT: u64 = 20;
     let (mut engines, mut router, key) = behind_router(dir, threads, WAIT)?;
-    let mut check = |ok: bool, what: String| {
-        println!("{}  {what}", if ok { "ok  " } else { "FAIL" });
-        if !ok {
-            faults.push(what);
-        }
-    };
+    let mut check = |ok, what| faults.check(ok, what);
     check([(&engines[0], ""), (&router, ""), (&router, "no")].into_iter().all(|(s, key)| wants_key(Caller::with(&s.at, key))), "nobody gets in without the engines' key, by the router either".into());
     let mut c = Crowd::sit(&router.at, &key, tables, seed)?;
     c.play_on(play)?;
@@ -260,12 +279,13 @@ pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: D
     let spread: Vec<usize> = NAMES.iter().map(|n| c.tables.iter().filter(|t| ids::engine(&t.id) == Some(n)).count()).collect();
     check(spread.iter().all(|n| *n > 0), format!("{} games are spread over the engines: {spread:?}", tables.len()));
 
-    // The games of an engine that are on, and those elsewhere. All may be over by now, and then new ones begin
-    // until there is one of each.
+    // The games of an engine that are on, and those elsewhere.
+    let on = |c: &Crowd, i: usize| -> (Vec<usize>, Vec<usize>) { (0..c.tables.len()).filter(|t| c.tables[*t].over.is_none()).partition(|t| ids::engine(&c.tables[*t].id) == Some(NAMES[i])) };
+    // All may be over by now, and then new ones begin until there is one of each.
     let mut late = 0;
     let mut some = |c: &mut Crowd, engines: &[Server], i: usize| -> Res<(Vec<usize>, Vec<usize>)> {
         loop {
-            let (its, others): (Vec<usize>, Vec<usize>) = (0..c.tables.len()).filter(|t| c.tables[*t].over.is_none()).partition(|t| ids::engine(&c.tables[*t].id) == Some(NAMES[i]));
+            let (its, others) = on(c, i);
             let at = if its.is_empty() {
                 i
             } else if others.is_empty() {
@@ -298,7 +318,7 @@ pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: D
         let (kept, refused) = (status(&mut host).is_ok(), ask_of(&mut host, n));
         engines[i].again()?;
         let before = c.answered(&its);
-        let (on, back) = c.go_on(&its, &before, RETURNS)?;
+        let (on, back) = c.go_on(&its, &before, returns())?;
         c.play_on(play)?;
         check(meanwhile > 0 && on == its.len(), format!("{n} is killed: {meanwhile} answers in the other games meanwhile, {again} seats were shown a game in full, and {on} of its own {} go on {back:.1?} after it starts again", its.len()));
         let after = ask_of(&mut host, n);
@@ -318,21 +338,22 @@ pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: D
     let noticed = start.elapsed();
     engines[1].signal("-CONT");
     let before = c.answered(&its);
-    let (on_again, _) = c.go_on(&its, &before, RETURNS)?;
+    let (on_again, _) = c.go_on(&its, &before, returns())?;
     c.play_on(play)?;
     check(stopped && noticed < Duration::from_secs(14) && on_again == its.len(), format!("west hangs, which is noticed after {noticed:.1?}, and {on_again} of its {} games go on when it does", its.len()));
 
-    // At rest, so that what is shown can be compared. A game may end as it comes to that.
-    let easts = |c: &Crowd| -> Vec<usize> { (0..c.tables.len()).filter(|t| ids::engine(&c.tables[*t].id) == Some("east") && c.tables[*t].over.is_none()).collect() };
-    loop {
-        some(&mut c, &engines, 0)?;
+    // The same at rest, so that what is shown can be compared. What was just answered may end one.
+    let mut at_rest = |c: &mut Crowd, engines: &[Server], i: usize| loop {
+        some(c, engines, i)?;
         c.settle()?;
-        if !easts(&c).is_empty() {
-            break;
+        let (its, others) = on(c, i);
+        if !its.is_empty() && !others.is_empty() {
+            return Res::Ok((its, others));
         }
-    }
+    };
+    let easts = at_rest(&mut c, &engines, 0)?.0;
     let before = look(&c);
-    let seats: Vec<u32> = easts(&c).into_iter().flat_map(|t| (0..c.tables[t].keys.len()).map(move |i| Crowd::number(t, i))).collect();
+    let seats: Vec<u32> = easts.into_iter().flat_map(|t| (0..c.tables[t].keys.len()).map(move |i| Crowd::number(t, i))).collect();
     let streams = |c: &Crowd| seats.iter().map(|n| c.views[n].stream).collect::<Vec<_>>();
     let (was, start) = (streams(&c), Instant::now());
     engines[0].kill();
@@ -341,7 +362,7 @@ pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: D
     // Its games are made again, which takes about as long as they took to play, and then each seat is
     // shown its game from the start.
     let shown = |c: &Crowd| streams(c).iter().zip(&was).filter(|(a, b)| a != b).count();
-    while shown(&c) < seats.len() && start.elapsed() < Duration::from_secs(120) {
+    while shown(&c) < seats.len() && start.elapsed() < returns() {
         c.play(Duration::from_millis(50), false)?;
     }
     c.settle()?;
@@ -357,7 +378,7 @@ pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: D
 
     let (mut w, start) = (Caller::with(&router.at, &key)?, Instant::now());
     let (mut s, games) = (status(&mut w)?, c.tables.iter().filter(|t| t.over.is_none()).count());
-    // One that has ended comes back too, and is counted until then.
+    // It asks each engine now and then.
     while s.games as usize != games && start.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(200));
         s = status(&mut w)?;
@@ -370,32 +391,36 @@ pub fn routed(faults: &mut Vec<String>, tables: &[Vec<Seat>], seed: u64, play: D
         }
     }
 
+    // Plays until each of these games has ended, or for so long at most. Gives how many are said to be gone.
+    let gone = |c: &mut Crowd, of: &[usize], start: Instant, long: u64| -> Res<usize> {
+        while of.iter().any(|t| c.tables[*t].over.is_none()) && start.elapsed() < Duration::from_secs(long) {
+            c.play_on(Duration::from_millis(100))?;
+        }
+        Ok(of.iter().filter(|t| c.tables[**t].lost().is_some()).count())
+    };
+
     // One comes back without its files.
-    let (its, others) = some(&mut c, &engines, 0)?;
+    let (its, others) = at_rest(&mut c, &engines, 0)?;
     let mut meant = its.clone();
     engines[0].kill();
     for f in diaries(&dir, "east") {
         std::fs::remove_file(f).map_err(|e| e.to_string())?;
     }
     engines[0].again()?;
+    let start = Instant::now();
     let meanwhile = c.play_meanwhile(&others, Duration::from_secs(WAIT / 2))?;
-    c.play_on(Duration::from_secs(3))?;
-    let gone = its.iter().filter(|t| c.tables[**t].over.is_some()).count();
-    check(gone == its.len(), format!("east comes back without its files, and {gone} of its {} games are said to be gone", its.len()));
+    let n = gone(&mut c, &its, start, WAIT)?;
+    check(n == its.len(), format!("east comes back without its files, and {n} of its {} games are said to be gone", its.len()));
     check(meanwhile > 0, format!("the other {} go on, with {meanwhile} answers", others.len()));
 
     // And one goes for good. Its games are not said to be gone until it has been away for long.
-    let its = some(&mut c, &engines, 1)?.0;
+    let its = at_rest(&mut c, &engines, 1)?.0;
     meant.extend(&its);
     engines[1].kill();
     let down = Instant::now();
-    c.play_on(Duration::from_secs(WAIT - 5))?;
-    let soon = its.iter().filter(|t| c.tables[**t].over.is_some()).count();
-    while its.iter().any(|t| c.tables[*t].over.is_none()) && down.elapsed() < Duration::from_secs(WAIT + 15) {
-        c.play_on(Duration::from_millis(200))?;
-    }
-    let gone = its.iter().filter(|t| c.tables[**t].over.is_some()).count();
-    check(soon == 0 && gone == its.len(), format!("west does not come back: {soon} of its {} games are said to be gone at once, and {gone} after {:.0?}", its.len(), down.elapsed()));
+    let soon = gone(&mut c, &its, down, WAIT - 5)?;
+    let n = gone(&mut c, &its, down, WAIT + 15)?;
+    check(soon == 0 && n == its.len(), format!("west does not come back: {soon} of its {} games are said to be gone at once, and {n} after {:.0?}", its.len(), down.elapsed()));
     let lost: Vec<_> = (0..c.tables.len()).filter(|t| !meant.contains(t)).filter_map(|t| Some(format!("game {t}: {}", c.tables[t].lost()?))).collect();
     check(lost.is_empty(), format!("no other game was lost {lost:?}"));
     let errors: Vec<_> = c.report.errors.iter().map(|(e, n)| format!("{n} times: {e}")).collect();

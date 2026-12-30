@@ -3,26 +3,26 @@
 # protocols. What each is for, and how some went wrong once, is in tests/games/README.md.
 cd "$(dirname "$0")/.."
 exec scripts/build-host 'cargo build --release --message-format short 2>&1 | grep -E "^(error|src.*error)" -A12 | head -60; [ ${PIPESTATUS[0]} = 0 ] || exit 1
-T=$(mktemp -d); bad=0
+T=$(mktemp -d) || exit 1; bad=0
 # A game that goes wrong may never end, so each has ten minutes of CPU, also if nobody waits for it any more.
-ulimit -t 600; trap "kill \$(jobs -p) 2>/dev/null; rm -rf $T" EXIT; trap "exit 1" INT TERM HUP
+ulimit -t 600; trap "kill \$(jobs -p) 2>/dev/null; rm -rf \"\$T\"" EXIT; trap "exit 1" INT TERM HUP
 # With so little room that moves only fit because they are known to have ended. Of the last one nobody knows.
-sed "1s/\"room\":[0-9]*/\"room\":100000/" tests/games/many-blocks.jsonl > $T/tight.jsonl
-known="--moves $(($(tail -n +2 $T/tight.jsonl | grep -c "\"user\"") - 1))"
+sed "1s/\"room\":[0-9]*/\"room\":100000/" tests/games/many-blocks.jsonl > "$T/tight.jsonl"
+known="--moves $(($(tail -n +2 "$T/tight.jsonl" | grep -c "\"user\"") - 1))"
 # With even less, up to the first move that does not fit: that is an error, which has to be told.
-sed "1s/\"room\":[0-9]*/\"room\":20000/" tests/games/random.jsonl > $T/little
-"$ENGINE" replay $T/little --quiet > $T/fits 2>&1; fits=$(sed -nE "s/^([0-9]+) of .*/\1/p" $T/fits); head -n $((fits + 1)) $T/little > $T/broken.jsonl
-for f in tests/games/*.jsonl $T/tight.jsonl $T/broken.jsonl; do for how in --quiet --doubt; do
-    case $f in */tight*) moves=$known;; *) moves=;; esac
-    o=$T/$(basename $f)$how; nice "$ENGINE" replay $f $how $moves > $o 2>&1 & echo $! > $o.exit
+sed "1s/\"room\":[0-9]*/\"room\":20000/" tests/games/random.jsonl > "$T/little"
+"$ENGINE" replay "$T/little" --quiet > "$T/fits" 2>&1; fits=$(sed -nE "s/^([0-9]+) of .*/\1/p" "$T/fits"); head -n $((fits + 1)) "$T/little" > "$T/broken.jsonl"
+for f in tests/games/*.jsonl "$T/tight.jsonl" "$T/broken.jsonl"; do for how in --quiet --doubt; do
+    name=$(basename "$f")$how; case $name in tight*) moves=$known;; *) moves=;; esac
+    nice "$ENGINE" replay "$f" $how $moves > "$T/$name" 2>&1 & echo $! > "$T/$name.exit"
 done; done
-for x in $T/*.exit; do wait $(cat $x); echo $? > $x; done 2>/dev/null
-for x in $T/*.exit; do o=${x%.exit}; n=$(sed -nE "s/.*at most ([0-9]+) objects.*/\1/p" $o)
-    s=$(cat $x); [ $s -lt 128 ] || echo "it was killed by $(kill -l $s), as with XCPU or KILL after ten minutes of CPU" >> $o
-    case $o in
-    */many-blocks*) [ "${n:-9999999}" -lt 800000 ] || { echo "it holds ${n:-nobody knows how many} objects" >> $o; echo 1 > $x; };;
-    */broken*) if [ "$(cat $x)" = 1 ] && grep -q "could not carry that out" $o && grep -q "^$fits of $fits moves" $o; then echo 0 > $x
-        else [ -n "$fits" ] || cat $T/fits >> $o; echo "its last move had to fail, with exit code 1" >> $o; echo 1 > $x; fi;;
+for x in "$T"/*.exit; do wait $(cat "$x"); echo $? > "$x"; done 2>/dev/null
+for x in "$T"/*.exit; do o=${x%.exit}; name=$(basename "$o"); s=$(cat "$x"); n=$(sed -nE "s/.*at most ([0-9]+) objects.*/\1/p" "$o")
+    [ $s -lt 128 ] || echo "it was killed by $(kill -l $s), as with XCPU or KILL after ten minutes of CPU" >> "$o"
+    case $name in
+    many-blocks*) [ "${n:-9999999}" -lt 800000 ] || { echo "it holds ${n:-nobody knows how many} objects" >> "$o"; s=1; };;
+    broken*) if [ $s = 1 ] && grep -q "could not carry that out" "$o" && grep -q "^$fits of $fits moves" "$o"; then s=0
+        else [ -n "$fits" ] || cat "$T/fits" >> "$o"; echo "its last move had to fail, with exit code 1" >> "$o"; s=1; fi;;
     esac
-    if [ "$(cat $x)" = 0 ]; then echo "ok    $(basename $o), at most $n objects"; else bad=1; echo "FAIL  $(basename $o)"; tail -20 $o | cut -c1-300; fi; done
+    if [ $s = 0 ]; then echo "ok    $name, at most $n objects"; else bad=1; echo "FAIL  $name"; tail -20 "$o" | cut -c1-300; fi; done
 exit $bad'

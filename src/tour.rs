@@ -1,6 +1,7 @@
 //! What a table is asked to do besides answering questions, tried over the wire one thing at a time:
 //! watching, coming back after a lost connection, undoing, skipping, chatting, conceding.
 use crate::bots::{clear, open_table, own, Booked, Bot};
+use crate::crash::Faults;
 use crate::game::Seat;
 use crate::live::DESERTED;
 use crate::server::{asks, TABLE_REMOVED};
@@ -141,25 +142,19 @@ const FAN: &str = "fan";
 /// Comes by the connection of the other watcher, which hears both as their names begin alike.
 const LATECOMER: &str = "fan_late";
 
-/// Runs through it all, printing each thing as it is found to work. Gives what did not.
-pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
+/// Runs through it all, printing each thing as it is found to work or not.
+pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Faults {
     let run = Run { addr, seats, seed, own: own("tour"), booked: Default::default() };
-    let mut failed = everything(&run);
-    if let Err(e) = run.clear() {
-        println!("FAIL  everything is taken away: {e}");
-        failed.push(e);
-    }
-    failed
+    let mut faults = Faults::default();
+    everything(&run, &mut faults);
+    faults.extend(run.clear().err().map(|e| format!("everything is taken away: {e}")));
+    faults
 }
-fn everything(run: &Run) -> Vec<String> {
+fn everything(run: &Run, faults: &mut Faults) {
     let seats = run.seats;
-    let mut failed = vec![];
-    let mut report = |what: &str, r: Res<String>| match r {
-        Ok(more) => println!("ok    {what}{}{more}", if more.is_empty() { "" } else { ": " }),
-        Err(e) => {
-            println!("FAIL  {what}: {e}");
-            failed.push(format!("{what}: {e}"));
-        }
+    let mut report = |what: &str, r: Res<String>| {
+        let (ok, more) = (r.is_ok(), r.unwrap_or_else(|e| e));
+        faults.check(ok, format!("{what}{}{more}", if more.is_empty() { "" } else { ": " }));
     };
     ranks(run, &mut report);
     report("a game without people ends", alone(run));
@@ -171,7 +166,7 @@ fn everything(run: &Run) -> Vec<String> {
         Ok(t) => t,
         Err(e) => {
             report("a table starts", Err(e));
-            return failed;
+            return;
         }
     };
     report("a table starts", Ok(String::new()));
@@ -183,7 +178,7 @@ fn everything(run: &Run) -> Vec<String> {
     })();
     let Ok(first) = r else {
         report("a player gets to act", r.map(|_| String::new()));
-        return failed;
+        return;
     };
     let user = of(&first, "user").to_string();
     report("a player gets to act", Ok(String::new()));
@@ -339,7 +334,6 @@ fn everything(run: &Run) -> Vec<String> {
         told(&mut watches(&t.game)?, its).map_err(|e| format!("asked again: {e}"))?;
         Ok(String::new())
     })());
-    failed
 }
 
 /// What only the owner of a table may do, and what only its players may: each is tried by somebody who

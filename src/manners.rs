@@ -2,7 +2,7 @@
 //! server's key, with a seat's, with none, and by somebody who only sends noise.
 use crate::caller::{table, Crowd, View};
 use crate::client::Caller;
-use crate::crash::{address, Server};
+use crate::crash::{address, Faults, Server};
 use crate::desk::framed;
 use crate::door::{self, MAGIC};
 use crate::game::{Seat, FREEFORM};
@@ -52,8 +52,8 @@ fn request(what: impl Into<What>) -> Vec<u8> {
 }
 
 /// Tries it all against an engine started for it, and once more through a router.
-pub fn run(seats: &[Seat], seed: u64) -> Vec<String> {
-    let mut faults = vec![];
+pub fn run(seats: &[Seat], seed: u64) -> Faults {
+    let mut faults = Faults::default();
     let key = format!("{:x}{:x}", crate::ids::random(), crate::ids::random());
     // This one has no key, so it would not let in players beside its hosts.
     let bare = address().and_then(|a| Server::start(&a, &["serve", "--threads", "2"].map(String::from), None, false));
@@ -66,24 +66,19 @@ pub fn run(seats: &[Seat], seed: u64) -> Vec<String> {
     };
     let (engine, router) = match start() {
         Ok(s) => s,
-        Err(e) => return vec![e],
+        Err(e) => {
+            faults.push(e);
+            return faults;
+        }
     };
     let what = "a router with a key asks for it, also in front of an engine that has none";
     match bare.and_then(|e| keyless(e, &key)) {
         Ok(true) => println!("ok    {what}"),
-        r => {
-            println!("FAIL  {what}: {r:?}");
-            faults.push(what.into());
-        }
+        r => faults.push(format!("{what}: {r:?}")),
     }
     for (who, at) in [("the engine", &engine.at), ("the router", &router.at)] {
         println!("== {who}");
-        let mut check = |ok: bool, what: &str| {
-            println!("{}  {what}", if ok { "ok  " } else { "FAIL" });
-            if !ok {
-                faults.push(format!("{who}: {what}"));
-            }
-        };
+        let mut check = |ok: bool, what: &str| faults.check(ok, what.into());
         if let Err(e) = tour(at, &key, seats, seed, &mut check) {
             check(false, &format!("it stopped: {e}"));
         }

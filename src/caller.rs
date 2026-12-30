@@ -3,7 +3,7 @@
 //! like this, and that what they have been sent adds up.
 use crate::bots::{own, Waits};
 use crate::client::{said, Caller};
-use crate::crash::{is_played, Plays};
+use crate::crash::{is_played, returns, Plays};
 use crate::game::{self, Seat};
 use crate::proto::{self, ask::Kind, choice::Act, packet, reply, request::What, Ask, Code, Object, Packet, Pick, State, Update};
 use crate::state;
@@ -549,7 +549,7 @@ impl Crowd {
     }
     /// Listens until nothing more comes, with every question left open.
     pub fn settle(&mut self) -> Res<()> {
-        let until = Instant::now() + Duration::from_secs(30);
+        let until = Instant::now() + returns();
         loop {
             // Those that are open are kept to be answered later.
             let open = std::mem::take(&mut self.open);

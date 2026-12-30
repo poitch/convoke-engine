@@ -220,10 +220,11 @@ everything else, Attractions too, under `Deck` or before any heading. What is un
 `Maybeboard`, `Companion` or `Tokens` is not played. Anywhere else a line that is neither a heading nor
 begins with a number is refused.
 
-`CHECK=1` with any of these also runs the Java behind each shortcut of `src/vm/fast.rs`, and puts together
-what a client by the engine's own protocol has. A difference is printed, and is an error like others, but
-one that comes up while the game is only shown to somebody may be an `[engine]` line and nothing else. A
-server that is named with `--at` needs it itself.
+`CHECK=1` with any of these also runs the Java behind each shortcut of `src/vm/fast.rs`, and where a game
+is played by the engine's own protocol, as with `--new` and `replay --doubt`, it puts together what a
+client has. A difference is printed, and is an error like others, but one that comes up while the game is
+only shown to somebody may be an `[engine]` line and nothing else. A server that is named with `--at` needs
+it itself.
 `STRESS=20000` packs a game away and takes it out again each time it waits for somebody, and while
 it is set up after every 20,000 new objects. That must change nothing. `WEIGH=1` with `play` or
 `replay` says what its memory goes on, and `TRACE=1` with `play`, `cards` or `test` what it is at.

@@ -460,8 +460,7 @@ fn take_tour(args: &[String]) {
         std::process::exit(!convoke_engine::manners::run(&seats, seed).is_empty() as i32);
     }
     let at = server_for(&f, &prog, seed);
-    let failed = tour::run(&at, &seats, seed);
-    std::process::exit(!failed.is_empty() as i32);
+    std::process::exit(!tour::run(&at, &seats, seed).is_empty() as i32);
 }
 
 /// Kills a server with games on, and checks that the next one has them as they were.
@@ -477,7 +476,7 @@ fn take_down(args: &[String]) {
     // What an earlier run left there to be looked at stays as it is.
     let dir = std::env::temp_dir().join(format!("convoke-engine-crash-{:x}", ids::random()));
     let (play, threads, kills) = (Duration::from_secs(f.num("--play", 5)), f.some("--threads", 3), f.num("--kills", 4) as usize);
-    let mut faults = vec![];
+    let mut faults = crash::Faults::default();
     let r = match (f.has("--new"), routed) {
         (true, true) => cutoff::routed(&mut faults, &tables, seed, play, &dir, threads),
         (true, false) => cutoff::run(&mut faults, &tables, seed, kills, play, &dir, threads),
@@ -486,11 +485,10 @@ fn take_down(args: &[String]) {
     };
     // What kept it from going on may have come of what was found before.
     faults.extend(r.err());
-    faults.iter().for_each(|e| println!("FAIL  {e}"));
     if faults.is_empty() {
         println!("ok");
         let _ = std::fs::remove_dir_all(&dir);
-    } else {
+    } else if dir.exists() {
         println!("the diaries are in {}", dir.display());
     }
     std::process::exit(!faults.is_empty() as i32);
