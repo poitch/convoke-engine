@@ -327,7 +327,7 @@ const NATIVES: &[(&str, &str, Native)] = &[
         let name = vm.str(&a[0])?;
         let p = vm.prog.clone();
         let tests = p.data.roots.iter().find(|r| r.ends_with("Mage.Tests/src/test/java"));
-        let text = tests.and_then(|r| std::fs::read_to_string(r.join("../../..").join(&name)).ok());
+        let text = tests.and_then(|r| disk::text(&r.join("../../..").join(&name)));
         let Some(text) = text else { return Err(vm.fatal(format!("no deck {name}"))) };
         dck(vm, &text)
     }),
@@ -431,7 +431,7 @@ pub fn stale(p: &Program) -> Vec<String> {
         }
     }
     for x in super::ours::PATCHES {
-        let src = p.source(x.class).map_or(String::new(), |f| std::fs::read_to_string(f).unwrap_or_default());
+        let src = p.source(x.class).and_then(|f| disk::text(f)).unwrap_or_default();
         out.extend(super::ours::patched(x.class, src).1);
     }
     out.sort();

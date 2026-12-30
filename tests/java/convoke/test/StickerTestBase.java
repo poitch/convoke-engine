@@ -11,19 +11,13 @@ import mage.constants.PhaseStep;
 import mage.constants.Zone;
 import mage.game.permanent.Permanent;
 import org.junit.Assert;
-import org.mage.test.serverside.base.CardTestPlayerBase;
 
-abstract class StickerTestBase extends CardTestPlayerBase {
+abstract class StickerTestBase extends RichTestBase {
 
-    protected static final PhaseStep MAIN = PhaseStep.PRECOMBAT_MAIN;
-
-    /** Player A has these sheets and all the mana there could be a use for. */
+    /** Player A has these sheets too. */
     protected void ready(String... sheets) {
-        setStrictChooseMode(true);
+        ready();
         Stickers.bring(playerA.getId(), Arrays.asList(sheets));
-        for (String land : new String[]{"Plains", "Island", "Swamp", "Mountain", "Forest"}) {
-            addCard(Zone.BATTLEFIELD, playerA, land, 8);
-        }
     }
 
     /** Puts a sticker on something of player A's without a card for it, and without tickets. */
@@ -52,23 +46,10 @@ abstract class StickerTestBase extends CardTestPlayerBase {
         stick(1, MAIN, on, kind, choices);
     }
 
-    protected void cast(String card) {
-        castSpell(1, MAIN, playerA, card);
-    }
-
-    protected void resolve() {
-        waitStackResolved(1, MAIN);
-    }
-
     protected void assertTappedLands(int count) {
         long tapped = currentGame.getBattlefield().getAllActivePermanents(playerA.getId()).stream()
                 .filter(permanent -> permanent.isLand(currentGame) && permanent.isTapped())
                 .count();
         Assert.assertEquals("tapped lands", count, tapped);
-    }
-
-    protected void stopAt(int turn, PhaseStep step) {
-        setStopAt(turn, step);
-        execute();
     }
 }

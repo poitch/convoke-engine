@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
 
+/// How long one try to read goes on, after which it is seen whether there is still time.
+const PATIENCE: Duration = Duration::from_millis(100);
+
 /// Connects, or gives up soon: a machine that is off does not even refuse.
 pub fn dial(addr: &str) -> std::io::Result<TcpStream> {
     let mut why = std::io::Error::other("no such address");
@@ -43,38 +46,51 @@ pub struct Wire {
     /// What has come of the next line.
     line: Vec<u8>,
     sent: u64,
+    /// What the names of those begin with whose events it hears. A server sends every event to everybody.
+    whose: String,
     /// Events not looked at yet.
     pub events: VecDeque<Value>,
 }
 
 impl Wire {
-    /// The key, where the engine wants one, is taken from the environment.
-    pub fn open(addr: &str) -> Res<Wire> {
-        Wire::with(addr, setting("ENGINE_KEY")?.as_deref(), true)
+    /// For the players whose names begin with this. The key, where the engine wants one, is taken from the
+    /// environment.
+    pub fn open(addr: &str, whose: &str) -> Res<Wire> {
+        let w = Wire::with(addr, setting("ENGINE_KEY")?.as_deref(), true)?;
+        Ok(Wire { whose: whose.into(), ..w })
     }
     /// Without `events` it only hears the answers to what it asks.
     pub fn with(addr: &str, key: Option<&str>, events: bool) -> Res<Wire> {
         let out = dial(addr).map_err(|e| format!("cannot connect to {addr}: {e}"))?;
-        out.set_read_timeout(Some(Duration::from_millis(100))).map_err(|e| e.to_string())?;
+        out.set_read_timeout(Some(PATIENCE)).map_err(|e| e.to_string())?;
         let from = BufReader::with_capacity(1 << 20, out.try_clone().map_err(|e| e.to_string())?);
-        let mut w = Wire { out, from, line: vec![], sent: 0, events: VecDeque::new() };
+        let mut w = Wire { out, from, line: vec![], sent: 0, whose: String::new(), events: VecDeque::new() };
         if key.is_some() || !events {
             w.ask(hello(key, events))?;
         }
         Ok(w)
     }
+    /// The next line, whoever it is for, if one is there before the socket gives up waiting.
+    fn line(&mut self) -> Res<Option<Value>> {
+        match self.from.read_until(b'\n', &mut self.line) {
+            Ok(0) => Err("the server closed the connection".into()),
+            Ok(_) if self.line.ends_with(b"\n") => {
+                let v = serde_json::from_slice(&self.line).map_err(|e| format!("not JSON: {e}"));
+                self.line.clear();
+                v.map(Some)
+            }
+            Ok(_) => Ok(None),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    fn is_ours(&self, v: &Value) -> bool {
+        v["user"].as_str().is_none_or(|u| u.starts_with(&self.whose))
+    }
     pub fn read(&mut self, until: Instant) -> Res<Option<Value>> {
         while Instant::now() < until {
-            match self.from.read_until(b'\n', &mut self.line) {
-                Ok(0) => return Err("the server closed the connection".into()),
-                Ok(_) if self.line.ends_with(b"\n") => {
-                    let v = serde_json::from_slice(&self.line).map_err(|e| format!("not JSON: {e}"));
-                    self.line.clear();
-                    return v.map(Some);
-                }
-                Ok(_) => {}
-                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-                Err(e) => return Err(e.to_string()),
+            if let Some(v) = self.line()?.filter(|v| self.is_ours(v)) {
+                return Ok(Some(v));
             }
         }
         Ok(None)
@@ -86,6 +102,22 @@ impl Wire {
             None => self.read(until),
         }
     }
+    /// Reads what has come by now and keeps it, for a connection that is not looked at for a while. A server
+    /// hangs up on whoever lets too much gather.
+    pub fn keep_up(&mut self) -> Res<()> {
+        self.out.set_read_timeout(Some(Duration::from_millis(1))).map_err(|e| e.to_string())?;
+        // No longer than this, however much there is.
+        let until = Instant::now() + Duration::from_secs(1);
+        while let Some(e) = self.line()? {
+            if self.is_ours(&e) {
+                self.events.push_back(e);
+            }
+            if Instant::now() > until {
+                break;
+            }
+        }
+        self.out.set_read_timeout(Some(PATIENCE)).map_err(|e| e.to_string())
+    }
     /// Sends a request and does not wait for its reply, which has this number.
     pub fn tell(&mut self, mut v: Value) -> Res<u64> {
         self.sent += 1;
@@ -94,14 +126,10 @@ impl Wire {
         Ok(self.sent)
     }
     pub fn ask(&mut self, v: Value) -> Res<Value> {
-        self.ask_for(v, 20)
-    }
-    /// Gives up after so many seconds.
-    pub fn ask_for(&mut self, v: Value, secs: u64) -> Res<Value> {
         let what = v["op"].as_str().unwrap_or("").to_string();
         let failed = |why: String| format!("{what}: {why}");
         self.tell(v).map_err(failed)?;
-        let until = Instant::now() + Duration::from_secs(secs);
+        let until = Instant::now() + Duration::from_secs(20);
         while let Some(mut r) = self.read(until).map_err(failed)? {
             if r["id"].as_u64() == Some(self.sent) {
                 return refusal(&r).map_or_else(|| Ok(r["result"].take()), |why| Err(failed(why)));
@@ -191,9 +219,38 @@ mod tests {
                 to.write_all(b).unwrap();
             });
             let out = dial(&addr).unwrap();
-            out.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-            let mut w = Wire { from: BufReader::new(out.try_clone().unwrap()), out, line: Default::default(), sent: 0, events: VecDeque::new() };
+            out.set_read_timeout(Some(PATIENCE)).unwrap();
+            let mut w = Wire { from: BufReader::new(out.try_clone().unwrap()), out, line: Default::default(), sent: 0, whose: String::new(), events: VecDeque::new() };
             assert_eq!(w.ask(json!({"op": "status"})), Ok(json!({"name": "Séance"})));
+        });
+    }
+
+    #[test]
+    fn whatever_others_on_the_server_are_told_is_left_out() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::scope(|s| {
+            let (sent, all) = std::sync::mpsc::channel();
+            s.spawn(move || {
+                let mut to = l.accept().unwrap().0;
+                // It takes longer to read what the first is told than to wait for more once.
+                for e in [json!({"user": "bot_1", "n": 1, "data": vec![json!({"": 0}); 20_000]}), json!({"user": "tour_2", "n": 2}), json!({"user": "tour_1_guest", "n": 3}), json!({"method": "TABLE_REMOVED", "n": 4})] {
+                    writeln!(to, "{e}").unwrap();
+                }
+                sent.send(()).unwrap();
+                // Until the other end hangs up.
+                let _ = std::io::Read::read(&mut to, &mut [0]);
+            });
+            let mut w = Wire::open(&addr, "tour_1_").unwrap();
+            // It all lies there. If this machine has no room for that, the rest comes as it is read.
+            let _ = all.recv_timeout(Duration::from_secs(2));
+            w.keep_up().unwrap();
+            let heard: Vec<Value> = w.events.iter().map(|e| e["n"].clone()).collect();
+            assert_eq!(heard, [3, 4]);
+            // Nothing more comes, and it waits for that as before.
+            let asked = Instant::now();
+            assert_eq!(w.read(asked + Duration::from_millis(50)), Ok(None));
+            assert!(asked.elapsed() > PATIENCE * 9 / 10);
         });
     }
 

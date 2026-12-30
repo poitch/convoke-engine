@@ -5,23 +5,15 @@ import java.util.ArrayList;
 import java.util.List;
 import mage.cards.Card;
 import mage.cards.repository.CardRepository;
-import mage.constants.PhaseStep;
 import mage.constants.Zone;
-import mage.game.permanent.Permanent;
 import org.junit.Assert;
 import org.mage.test.player.TestPlayer;
-import org.mage.test.serverside.base.CardTestPlayerBase;
 
-abstract class AttractionTestBase extends CardTestPlayerBase {
+abstract class AttractionTestBase extends RichTestBase {
 
-    protected static final PhaseStep MAIN = PhaseStep.PRECOMBAT_MAIN;
-
-    /** Player A has all the mana there could be a use for, and an Attraction deck of these, by their numbers in UNF. */
+    /** Player A has an Attraction deck of these too, by their numbers in UNF. */
     protected void ready(String... numbers) {
-        setStrictChooseMode(true);
-        for (String land : new String[]{"Plains", "Island", "Swamp", "Mountain", "Forest"}) {
-            addCard(Zone.BATTLEFIELD, playerA, land, 8);
-        }
+        ready();
         bring(playerA, numbers);
     }
 
@@ -37,19 +29,6 @@ abstract class AttractionTestBase extends CardTestPlayerBase {
     protected void visit(String attraction) {
         addCard(Zone.BATTLEFIELD, playerA, attraction);
         setDieRollResult(playerA, 6);
-    }
-
-    protected void cast(String card) {
-        castSpell(1, MAIN, playerA, card);
-    }
-
-    protected void resolve() {
-        waitStackResolved(1, MAIN);
-    }
-
-    protected void stopAt(int turn, PhaseStep step) {
-        setStopAt(turn, step);
-        execute();
     }
 
     /** What is in a player's junkyard, and nowhere else. */
@@ -69,14 +48,5 @@ abstract class AttractionTestBase extends CardTestPlayerBase {
 
     protected void assertAttractionsLeft(TestPlayer player, int count) {
         Assert.assertEquals(count, Attractions.left(player.getId(), currentGame));
-    }
-
-    protected Permanent permanent(TestPlayer player, String name) {
-        for (Permanent permanent : currentGame.getBattlefield().getAllActivePermanents(player.getId())) {
-            if (permanent.getName().equals(name)) {
-                return permanent;
-            }
-        }
-        throw new AssertionError("no " + name);
     }
 }

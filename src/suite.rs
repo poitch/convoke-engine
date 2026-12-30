@@ -1,5 +1,6 @@
 //! Runs XMage's own tests: JUnit classes that set up a board, play a few turns by script and check
 //! what came of it.
+use crate::flags;
 use crate::java::ast::{m, Kind};
 use crate::java::sym::{intern, Sym};
 use crate::vm::program::Program;
@@ -45,13 +46,19 @@ fn marked(p: &Program, c: Cls, mark: &str) -> Vec<(Sym, Option<Sym>)> {
     d.methods.iter().filter_map(|x| x.marks.iter().find(|k| k.0.str() == mark).map(|k| (x.name, k.1))).collect()
 }
 
-pub fn cases(p: &Program, wanted: impl Fn(&str) -> bool) -> Vec<Case> {
+/// The tests in every file of them, and the files that could not be read.
+pub fn cases(p: &Program, wanted: impl Fn(&str) -> bool) -> (Vec<Case>, Vec<String>) {
     let mut files: Vec<Sym> = p.source_files().map(|f| *f.0).filter(|f| f.str().starts_with("org.mage.test.") || f.str().starts_with("convoke.test.")).collect();
     files.sort_by_key(|f| f.str());
-    let mut out = vec![];
+    let (mut out, mut unread) = (vec![], vec![]);
     for f in files {
         let short = f.str().trim_start_matches("org.mage.test.");
-        let Some(c) = p.find(f) else { continue };
+        let Some(c) = p.find(f) else {
+            if wanted(short) {
+                unread.push(short.into());
+            }
+            continue;
+        };
         let k = p.class(c);
         if k.kind != Kind::Class || k.decl.as_ref().is_none_or(|d| d.mods & m::ABSTRACT != 0) {
             continue;
@@ -66,6 +73,19 @@ pub fn cases(p: &Program, wanted: impl Fn(&str) -> bool) -> Vec<Case> {
                     out.push(Case { class: c, name, expects, ignored: off || ignored.iter().any(|i| i.0 == name) });
                 }
                 seen.push(name);
+            }
+        }
+    }
+    (out, unread)
+}
+/// The methods to be run before each test, or after it, by how far up they are. One that is overridden is run
+/// once, as whoever overrides it has it.
+fn around(p: &Program, c: Cls, mark: &str) -> Vec<(usize, Sym)> {
+    let mut out: Vec<(usize, Sym)> = vec![];
+    for (up, c) in line(p, c).into_iter().enumerate() {
+        for (name, _) in marked(p, c, mark) {
+            if !out.iter().any(|x| x.1 == name) {
+                out.push((up, name));
             }
         }
     }
@@ -100,17 +120,19 @@ pub fn run(p: &Arc<Program>, case: &Case, until: Instant) -> Outcome {
     let mut vm = Vm::new(p.clone());
     vm.room = 4_000_000;
     vm.deadline = Some(until);
-    let echo = std::env::var_os("LOG").is_some();
+    let echo = flags::talk().unwrap_or_default().log;
     // XMage's own tests go past many an error that it only logs. Ours log none.
     let ours = case.title(p).starts_with("convoke.");
     let mut logged = None;
-    let mut go = |vm: &mut Vm| -> Result<(), Exc> {
+    // What the test ended without, if it should have ended with an exception.
+    let mut go = |vm: &mut Vm| -> Result<Option<Sym>, Exc> {
         let it = vm.construct(case.class, &[])?;
         vm.roots.push(it.clone());
-        let mut before: Vec<Sym> = line(p, case.class).iter().rev().flat_map(|&c| marked(p, c, "Before")).map(|x| x.0).collect();
-        before.dedup();
-        let after = line(p, case.class).iter().flat_map(|&c| marked(p, c, "After")).map(|x| x.0).collect::<Vec<_>>();
-        for name in before.into_iter().chain([case.name]).chain(after) {
+        let (mut before, after) = (around(p, case.class, "Before"), around(p, case.class, "After"));
+        before.sort_by_key(|x| std::cmp::Reverse(x.0));
+        let steps = before.iter().map(|x| (x.1, None)).chain([(case.name, case.expects)]).chain(after.iter().map(|x| (x.1, None)));
+        let mut without = None;
+        for (name, expects) in steps {
             let r = vm.start(&it, name, &[]);
             let news = vm.news();
             if echo {
@@ -125,20 +147,21 @@ pub fn run(p: &Arc<Program>, case: &Case, until: Instant) -> Outcome {
                 });
             }
             match r {
-                Out::Done(_) => {}
+                Out::Done(_) => without = without.or(expects),
+                // Only from the test itself, and not from what is done before and after it.
+                Out::Fail(Exc::Throw(e)) if expects.and_then(|x| p.find(x)).is_some_and(|c| vm.is_a(&e, c).unwrap_or(false)) => {}
                 Out::Ask => return Err(vm.fatal("asked a person")),
                 Out::Fail(e) => return Err(e),
             }
         }
-        Ok(())
+        Ok(without)
     };
     let r = go(&mut vm);
     let late = matches!(r, Err(Exc::Late(_))) && Instant::now() > until;
-    let failed = match (r, case.expects) {
-        (Ok(()), None) => logged,
-        (Ok(()), Some(x)) => Some(format!("ended without the {x} it should")),
-        (Err(Exc::Throw(e)), Some(x)) if p.find(x).or_else(|| p.known(intern(x.str()))).is_some_and(|c| vm.is_a(&e, c).unwrap_or(false)) => None,
-        (Err(e), _) => Some(vm.describe(&e)),
+    let failed = match r {
+        Ok(None) => logged,
+        Ok(Some(x)) => Some(format!("ended without the {x} it should")),
+        Err(e) => Some(vm.describe(&e)),
     };
     Outcome { failed, late, time: start.elapsed() }
 }

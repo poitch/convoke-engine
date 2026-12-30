@@ -1,20 +1,20 @@
 //! What a table is asked to do besides answering questions, tried over the wire one thing at a time:
 //! watching, coming back after a lost connection, undoing, skipping, chatting, conceding.
-use crate::bots::{open_table, Bot};
+use crate::bots::{clear_requests, open_table, own, Bot};
 use crate::game::Seat;
 use crate::live::DESERTED;
-use crate::server::TABLE_REMOVED;
+use crate::server::{asks, TABLE_REMOVED};
 use crate::vm::value::Heap;
 use crate::wire::Wire;
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
 
 pub fn question(e: &Value) -> bool {
-    const TOLD: &[&str] = &["GAME_INIT", "GAME_UPDATE", "GAME_UPDATE_AND_INFORM", "GAME_ERROR", "GAME_OVER", "GAME_INFORM_PERSONAL"];
-    e["method"].as_str().is_some_and(|m| m.starts_with("GAME_") && !TOLD.contains(&m))
+    asks(of(e, "method"))
 }
 /// A main phase with nothing on the stack.
 fn main_phase(e: &Value) -> bool {
@@ -26,6 +26,8 @@ pub fn of<'a>(e: &'a Value, k: &str) -> &'a str {
 
 struct Tour {
     wire: Wire,
+    /// Whoever watches, by a connection of their own.
+    fan: Option<Wire>,
     game: String,
     ids: HashMap<String, String>,
     bots: HashMap<String, Bot>,
@@ -45,6 +47,9 @@ impl Tour {
             if left == 0 {
                 self.trail.iter().rev().take(24).rev().for_each(|l| println!("      {l}"));
                 return Err(format!("waited {secs} s for {what}"));
+            }
+            if let Some(fan) = &mut self.fan {
+                fan.keep_up().map_err(|e| format!("whoever watches: {e}"))?;
             }
             let e = self.wire.event(what, left.max(1), |e| question(e) || of(e, "method") == "GAME_OVER" || is(e))?;
             if is(&e) {
@@ -88,8 +93,63 @@ fn pool(view: &Value) -> i64 {
     me(view)["manaPool"].as_object().map_or(0, |p| p.values().filter_map(Value::as_i64).sum())
 }
 
+/// One time through it all. Others may be playing on the same server.
+struct Run<'a> {
+    addr: &'a str,
+    seats: &'a [Seat],
+    seed: u64,
+    /// The names of everybody in it begin with this.
+    own: String,
+    /// Every table that was opened, and who was to sit there.
+    opened: RefCell<Vec<(Value, Vec<String>)>>,
+}
+impl Run<'_> {
+    fn name(&self, who: &str) -> String {
+        format!("{}_{who}", self.own)
+    }
+    /// So many names for one part of it.
+    fn names(&self, part: &str, n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("{}_{i}", self.name(part))).collect()
+    }
+    /// A connection that hears what those in this part are told, or everybody in the run if there is none.
+    fn dial(&self, part: &str) -> Res<Wire> {
+        Wire::open(self.addr, &self.name(part))
+    }
+    fn open(&self, w: &mut Wire, seats: &[Seat], names: &[String], title: &str, watchable: bool) -> Res<(Value, Vec<Value>)> {
+        let (table, joins) = open_table(w, seats, names, title, watchable)?;
+        self.opened.borrow_mut().push((table.clone(), names.into()));
+        Ok((table, joins))
+    }
+    /// Takes away whatever is left of it. Most tables are gone by now, which is no matter, and the server
+    /// may be too, which has been said.
+    fn clear(&self) {
+        let Ok(mut w) = self.dial("") else { return };
+        let tables = self.opened.take();
+        let all = tables.iter().flat_map(|(table, names)| clear_requests(table.as_str().unwrap_or(""), names));
+        let watchers = [STRANGER, FAN, LATECOMER].map(|n| json!({"op": "logout", "user": self.name(n)}));
+        for r in all.chain(watchers) {
+            if w.tell(r).is_err() {
+                return;
+            }
+        }
+        // By the reply to this it has read them all.
+        let _ = w.ask(json!({"op": "status"}));
+    }
+}
+const STRANGER: &str = "stranger";
+const FAN: &str = "fan";
+/// Comes by the connection of the other watcher, which hears both as their names begin alike.
+const LATECOMER: &str = "fan_late";
+
 /// Runs through it all, printing each thing as it is found to work. Gives what did not.
 pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
+    let run = Run { addr, seats, seed, own: own("tour"), opened: Default::default() };
+    let failed = everything(&run);
+    run.clear();
+    failed
+}
+fn everything(run: &Run) -> Vec<String> {
+    let seats = run.seats;
     let mut failed = vec![];
     let mut report = |what: &str, r: Res<String>| {
         match &r {
@@ -101,13 +161,13 @@ pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
         }
         r.is_ok()
     };
-    ranks(addr, seats, seed, &mut report);
-    report("a game without people ends", alone(addr, seats, seed));
-    report("a table is gone for good, whenever it is removed", early(addr, seats, seed));
-    report("whoever leaves while it is being dealt, and logs out, has left", hasty(addr, seats, seed));
-    report("whoever comes too late for the start of a match is told of it, and nobody else", late(addr, seats, seed));
-    let names: Vec<String> = (0..seats.len()).map(|i| format!("guest_{seed}_{i}")).collect();
-    let mut t = match sit(addr, seats, &names, seed) {
+    ranks(run, &mut report);
+    report("a game without people ends", alone(run));
+    report("a table is gone for good, whenever it is removed", early(run));
+    report("whoever leaves while it is being dealt, and logs out, has left", hasty(run));
+    report("whoever comes too late for the start of a match is told of it, and nobody else", late(run));
+    let names = run.names("guest", seats.len());
+    let mut t = match sit(run, seats, &names, "guest") {
         Ok(t) => t,
         Err(e) => {
             report("a table starts", Err(e));
@@ -129,17 +189,17 @@ pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
     report("a player gets to act", Ok(String::new()));
 
     // Someone else, on a connection of their own.
-    let mut fan = None;
+    let (its, latecomer) = (&run.name(FAN), &run.name(LATECOMER));
     let watches = |game: &str| -> Res<Wire> {
-        let mut w = Wire::open(addr)?;
-        w.ask(json!({"op": "login", "user": "fan"}))?;
-        w.ask(json!({"op": "watch", "user": "fan", "gameId": game}))?;
+        let mut w = run.dial(FAN)?;
+        w.ask(json!({"op": "login", "user": its}))?;
+        w.ask(json!({"op": "watch", "user": its, "gameId": game}))?;
         Ok(w)
     };
     report("someone can watch, and sees no hand, also if they lose the connection and come again", (|| {
         for _ in 0..2 {
-            let fan = fan.insert(watches(&t.game)?);
-            let e = fan.event("a first view", 10, |e| of(e, "user") == "fan" && of(e, "method") == "GAME_INIT")?;
+            let fan = t.fan.insert(watches(&t.game)?);
+            let e = fan.event("a first view", 10, |e| of(e, "user") == its && of(e, "method") == "GAME_INIT")?;
             let v = &e["data"];
             if v["players"].as_array().map_or(0, |p| p.len()) != seats.len() {
                 return Err("not every player is in the view".into());
@@ -152,7 +212,7 @@ pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
     })());
 
     report("a lost connection can be taken up again", (|| {
-        t.wire = Wire::open(addr)?;
+        t.wire = run.dial("guest")?;
         for n in &names {
             t.wire.ask(json!({"op": "login", "user": n}))?;
         }
@@ -164,7 +224,7 @@ pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
             return Err("the view came back without the hand".into());
         }
         let log = s["log"].as_array().map_or(&[][..], |l| l);
-        let came = log.iter().filter(|l| l["username"] == "fan" && of(l, "message").contains("has started watching")).count();
+        let came = log.iter().filter(|l| l["username"] == **its && of(l, "message").contains("has started watching")).count();
         match (log.len(), came) {
             (0, _) => Err("the log is empty".into()),
             (n, 1) => Ok(format!("{n} lines of the log")),
@@ -175,8 +235,8 @@ pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
     report("everyone reads what one says", (|| {
         t.wire.ask(json!({"op": "chat", "user": user, "gameId": t.game, "message": "a < b"}))?;
         t.wire.event("the line", 10, |e| of(e, "method") == "CHATMESSAGE" && e["data"]["message"] == json!("a &lt; b"))?;
-        let fan = fan.as_mut().ok_or("no connection")?;
-        fan.event("the line, for the watcher", 10, |e| of(e, "user") == "fan" && of(e, "method") == "CHATMESSAGE" && e["data"]["message"] == json!("a &lt; b")).map(|_| String::new())
+        let fan = t.fan.as_mut().ok_or("no connection")?;
+        fan.event("the line, for the watcher", 10, |e| of(e, "user") == its && of(e, "method") == "CHATMESSAGE" && e["data"]["message"] == json!("a &lt; b")).map(|_| String::new())
     })());
 
     report("mana can be taken back", (|| {
@@ -225,17 +285,16 @@ pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
     })());
 
     report("the watcher was kept up to date, and never saw a hand", (|| {
-        let fan = fan.as_mut().ok_or("no connection")?;
+        let fan = t.fan.as_mut().ok_or("no connection")?;
         // A player has a seat to leave, which this is not.
-        for (user, left) in [("fan", true), (names[0].as_str(), false)] {
+        for (user, left) in [(its.as_str(), true), (names[0].as_str(), false)] {
             let said = fan.ask(json!({"op": "stopWatching", "user": user, "gameId": t.game}))?;
             if (said["left"] == true) != left {
                 return Err(format!("{user} stops watching, and is told {said}"));
             }
         }
         let (mut seen, mut turn) = (0, 0);
-        // A connection hears what everyone is sent, as the one from a game server has to.
-        for e in std::mem::take(&mut fan.events).into_iter().filter(|e| of(e, "user") == "fan") {
+        for e in std::mem::take(&mut fan.events) {
             let v = if e["data"]["players"].is_array() { &e["data"] } else { &e["data"]["gameView"] };
             if v.is_object() {
                 seen += 1;
@@ -256,24 +315,24 @@ pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
             t.send(who, "action", json!("CONCEDE"), Value::Null)?;
         }
         // The game may not have got to the last of these yet.
-        fan.as_mut().ok_or("no connection")?.ask(json!({"op": "watch", "user": "fan", "gameId": t.game}))?;
+        t.fan.as_mut().ok_or("no connection")?.ask(json!({"op": "watch", "user": its, "gameId": t.game}))?;
         let e = t.wire.event("the end of the game", 20, |e| of(e, "method") == "GAME_OVER")?;
         let end = of(&e["data"], "message").to_string();
         if end.contains(&names[stays]) { Ok(end) } else { Err(end) }
     })());
     report("whoever comes to watch as it ends, or after that, is shown how it did, and no hand", (|| {
-        let there = fan.as_mut().ok_or("no connection")?;
-        there.ask(json!({"op": "login", "user": "late"}))?;
-        there.ask(json!({"op": "watch", "user": "late", "gameId": t.game}))?;
+        let there = t.fan.as_mut().ok_or("no connection")?;
+        there.ask(json!({"op": "login", "user": latecomer}))?;
+        there.ask(json!({"op": "watch", "user": latecomer, "gameId": t.game}))?;
         let told = |fan: &mut Wire, user: &str| -> Res<()> {
             let e = fan.event("the end of the game, for a watcher", 10, |e| of(e, "user") == user && of(e, "method") == "GAME_OVER")?;
             let fine = !of(&e["data"], "message").is_empty() && e["data"]["gameView"].is_object() && hands(&e["data"]["gameView"]) == 0;
             if fine { Ok(()) } else { Err(format!("{user} is told {}", e["data"])) }
         };
-        told(there, "fan")?;
-        told(there, "late")?;
+        told(there, its)?;
+        told(there, latecomer)?;
         // Somebody whose connection was lost before that may ask again.
-        told(&mut watches(&t.game)?, "fan").map_err(|e| format!("asked again: {e}"))?;
+        told(&mut watches(&t.game)?, its).map_err(|e| format!("asked again: {e}"))?;
         Ok(String::new())
     })());
     failed
@@ -281,13 +340,13 @@ pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Vec<String> {
 
 /// What only the owner of a table may do, and what only its players may: each is tried by somebody who
 /// may not and then by somebody who may.
-fn ranks(addr: &str, seats: &[Seat], seed: u64, report: &mut dyn FnMut(&str, Res<String>) -> bool) {
-    let names = ["owner", "player", "computer"].map(|n| format!("{n}_{seed}"));
-    let (owner, player, stranger) = (&names[0], &names[1], format!("stranger_{seed}"));
-    let three: Vec<Seat> = [None, None, Some(1)].into_iter().zip(seats.iter().cycle()).map(|(skill, s)| Seat { skill, ..s.clone() }).collect();
-    let opened = Wire::open(addr).and_then(|mut w| {
+fn ranks(run: &Run, report: &mut dyn FnMut(&str, Res<String>) -> bool) {
+    let names = ["owner", "player", "computer"].map(|n| run.name(n));
+    let (owner, player, stranger) = (&names[0], &names[1], run.name(STRANGER));
+    let three: Vec<Seat> = [None, None, Some(1)].into_iter().zip(run.seats.iter().cycle()).map(|(skill, s)| Seat { skill, ..s.clone() }).collect();
+    let opened = run.dial("").and_then(|mut w| {
         w.ask(json!({"op": "login", "user": stranger}))?;
-        let (table, joins) = open_table(&mut w, &three, &names, "a closed table", false)?;
+        let (table, joins) = run.open(&mut w, &three, &names, "a closed table", false)?;
         Ok((w, table, joins))
     });
     let (mut w, table, joins) = match opened {
@@ -342,10 +401,10 @@ fn ranks(addr: &str, seats: &[Seat], seed: u64, report: &mut dyn FnMut(&str, Res
 }
 
 /// The only person at a table gives up, and the computers do not play on by themselves.
-fn alone(addr: &str, seats: &[Seat], seed: u64) -> Res<String> {
-    let names = ["person", "machine", "robot"].map(|n| format!("{n}_{seed}"));
-    let three: Vec<Seat> = [None, Some(6), Some(6)].into_iter().zip(seats.iter().cycle()).map(|(skill, s)| Seat { skill, ..s.clone() }).collect();
-    let mut t = sit(addr, &three, &names, seed)?;
+fn alone(run: &Run) -> Res<String> {
+    let names = run.names("alone", 3);
+    let three: Vec<Seat> = [None, Some(6), Some(6)].into_iter().zip(run.seats.iter().cycle()).map(|(skill, s)| Seat { skill, ..s.clone() }).collect();
+    let mut t = sit(run, &three, &names, "alone")?;
     t.wire.event("a first question", 40, question)?;
     t.send(&names[0], "action", json!("CONCEDE"), Value::Null)?;
     let e = t.wire.event("the end of the game", 20, |e| of(e, "method") == "GAME_OVER")?;
@@ -354,10 +413,10 @@ fn alone(addr: &str, seats: &[Seat], seed: u64) -> Res<String> {
 }
 
 /// The owner removes a table while its game is being dealt. Nothing of the game is there after that.
-fn early(addr: &str, seats: &[Seat], seed: u64) -> Res<String> {
-    let names: Vec<String> = (0..seats.len()).map(|i| format!("early_{seed}_{i}")).collect();
-    let mut w = Wire::open(addr)?;
-    let (table, joins) = open_table(&mut w, seats, &names, "a short evening", true)?;
+fn early(run: &Run) -> Res<String> {
+    let names = run.names("early", run.seats.len());
+    let mut w = run.dial("early")?;
+    let (table, joins) = run.open(&mut w, run.seats, &names, "a short evening", true)?;
     for j in joins {
         w.ask(j)?;
     }
@@ -380,18 +439,18 @@ fn early(addr: &str, seats: &[Seat], seed: u64) -> Res<String> {
 }
 
 /// A router asks about a table whose match has started, by a connection that was there and by a new one.
-fn late(addr: &str, seats: &[Seat], seed: u64) -> Res<String> {
-    let names: Vec<String> = (0..seats.len()).map(|i| format!("late_{seed}_{i}")).collect();
-    let mut w = Wire::open(addr)?;
-    let (table, joins) = open_table(&mut w, seats, &names, "a late evening", true)?;
+fn late(run: &Run) -> Res<String> {
+    let names = run.names("late", run.seats.len());
+    let mut w = run.dial("late")?;
+    let (table, joins) = run.open(&mut w, run.seats, &names, "a late evening", true)?;
     for j in joins {
         w.ask(j)?;
     }
     w.ask(json!({"op": "startMatch", "user": names[0], "tableId": table}))?;
-    let mut t = begun(w, seats.iter().filter(|s| s.skill.is_none()).count(), seed)?;
+    let mut t = begun(w, run.seats, run.seed)?;
     let asks = json!({"op": "fate", "user": names[0], "gameId": table});
     let there = t.wire.ask(asks.clone())?;
-    let mut new = Wire::open(addr)?;
+    let mut new = run.dial("late")?;
     let told = new.ask(asks)?;
     let start = &told["start"];
     if there["start"] != Value::Null || told["fate"] != "begun" || start["gameId"] != t.game.as_str() || start["playerId"] != t.ids[&names[0]].as_str() {
@@ -403,12 +462,12 @@ fn late(addr: &str, seats: &[Seat], seed: u64) -> Res<String> {
 }
 
 /// Somebody leaves while the game is being dealt, and logs out at once. It goes on without them.
-fn hasty(addr: &str, seats: &[Seat], seed: u64) -> Res<String> {
-    let names: Vec<String> = (0..seats.len().max(3)).map(|i| format!("hasty_{seed}_{i}")).collect();
-    let all: Vec<Seat> = seats.iter().cycle().take(names.len()).cloned().collect();
-    let mut w = Wire::open(addr)?;
+fn hasty(run: &Run) -> Res<String> {
+    let names = run.names("hasty", run.seats.len().max(3));
+    let all: Vec<Seat> = run.seats.iter().cycle().take(names.len()).cloned().collect();
+    let mut w = run.dial("hasty")?;
     for wait in 0.. {
-        let (table, joins) = open_table(&mut w, &all, &names, "a short stay", true)?;
+        let (table, joins) = run.open(&mut w, &all, &names, "a short stay", true)?;
         for j in joins {
             w.ask(j)?;
         }
@@ -427,23 +486,24 @@ fn hasty(addr: &str, seats: &[Seat], seed: u64) -> Res<String> {
         // That was before the deal, when a seat is only free again.
         w.ask(json!({"op": "removeTable", "user": names[0], "tableId": table}))?;
     }
-    let mut t = begun(w, all.len(), seed)?;
+    let mut t = begun(w, &all, run.seed)?;
     t.ids.remove(&names[1]);
     let e = t.until("the game to go on without them", 20, |e| left(&e["data"]["gameView"], &names[1]))?;
     if left(&e["data"]["gameView"], &names[2]) { Err("somebody else has left".into()) } else { Ok(String::new()) }
 }
 
-fn sit(addr: &str, seats: &[Seat], names: &[String], seed: u64) -> Res<Tour> {
-    let mut wire = Wire::open(addr)?;
-    let (table, joins) = open_table(&mut wire, seats, names, "a tour", true)?;
+fn sit(run: &Run, seats: &[Seat], names: &[String], part: &str) -> Res<Tour> {
+    let mut wire = run.dial(part)?;
+    let (table, joins) = run.open(&mut wire, seats, names, "a tour", true)?;
     for j in joins {
         wire.ask(j)?;
     }
     wire.ask(json!({"op": "startMatch", "user": names[0], "tableId": table}))?;
-    begun(wire, seats.iter().filter(|s| s.skill.is_none()).count(), seed)
+    begun(wire, seats, run.seed)
 }
-/// Hears for so many people that their game has begun.
-fn begun(mut wire: Wire, people: usize, seed: u64) -> Res<Tour> {
+/// Hears for each person at a table that their game has begun.
+fn begun(mut wire: Wire, seats: &[Seat], seed: u64) -> Res<Tour> {
+    let people = seats.iter().filter(|s| s.skill.is_none()).count();
     let mut ids = HashMap::new();
     let mut game = String::new();
     while ids.len() < people {
@@ -453,5 +513,5 @@ fn begun(mut wire: Wire, people: usize, seed: u64) -> Res<Tour> {
     }
     let mut rng = Heap::default();
     rng.seed(seed);
-    Ok(Tour { wire, game, ids, bots: HashMap::new(), rng, trail: vec![] })
+    Ok(Tour { wire, fan: None, game, ids, bots: HashMap::new(), rng, trail: vec![] })
 }

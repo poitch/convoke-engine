@@ -7,7 +7,7 @@ The bulk file may be a JSON array, one JSON object per line, or an API list; gzi
 xmage_cards.py has to be in the same folder as this script.
 
 Writes to the folder:
-  missing.tsv     every missing card, most played first
+  missing.tsv     every missing card, by group, and in each the most played first
   mechanics.md    missing Commander cards by the mechanic that holds them up
   respelled.tsv   cards XMage has whose Scryfall name our engine would not find
   xmage_only.tsv  names of XMage's that are no Scryfall card (a check on the matching)
@@ -61,15 +61,18 @@ def cards(path):
     else:
         f.seek(0)
     text = io.TextIOWrapper(f, encoding='utf-8')
-    whole = None
+    whole, opened = None, ''
     for line in text:
         s = line.strip().rstrip(',')
+        if s == '[':
+            opened = s
         if s in ('', '[', ']'):
             continue
         try:
             c = json.loads(s)
         except ValueError:
-            whole = line + text.read()
+            # It goes over several lines, so all of it is read at once, with what came before.
+            whole = opened + line + text.read()
             break
         if isinstance(c, list):
             yield from c

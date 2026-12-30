@@ -239,8 +239,10 @@ card sources in a small package.
 
 ## How it is checked
 
-- `replay --doubt` plays a recorded game and compares, at each question, what the new protocol shows and
-  offers with what the old one does. The recorded games and dozens between random decks agree.
+- `replay --doubt` plays a recorded game again and compares the two protocols: at every second question what
+  whoever is asked is shown and offered, at every tenth what everybody else is shown too, and at each
+  question that the recorded answer can be given. The recorded games and dozens between random decks agree.
+  It does not compare piles, or what emblems, dungeons and planes are called.
 - `bots --new` has players that only know the protocol, and check that what they put together from
   the changes is what the engine has.
 - `crash --new`, also `--routed`, kills engines and routers under such games.

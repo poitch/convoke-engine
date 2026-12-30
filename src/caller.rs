@@ -7,7 +7,7 @@ use crate::game::{self, Seat};
 use crate::proto::{self, ask::Kind, choice::Act, packet, reply, request::What, Ask, Code, Object, Packet, Pick, State, Update};
 use crate::state;
 use crate::vm::value::Heap;
-use crate::flags::setting;
+use crate::flags::{setting, talk};
 use buffa::Message;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,7 +23,7 @@ pub fn deck(d: &game::Deck) -> proto::Deck {
 }
 pub fn table(seats: &[Seat], name: &str, open: bool) -> proto::Start {
     let seats = seats.iter().enumerate().map(|(i, s)| proto::Seat { name: format!("{} {}", s.name, i + 1), deck: deck(&s.deck).into(), computer: s.skill.unwrap_or(0) as u32, ..Default::default() });
-    proto::Start { name: name.into(), seats: seats.collect(), deck_type: "Variant Magic - Freeform Unlimited Commander".into(), open, ..Default::default() }
+    proto::Start { name: name.into(), seats: seats.collect(), deck_type: game::FREEFORM.into(), open, ..Default::default() }
 }
 
 /// What somebody who follows a game has of it.
@@ -352,27 +352,45 @@ impl Crowd {
         rng.seed(seed);
         let mut c = Crowd {
             at: at.into(), key: key.into(), wire: Caller::with(at, key)?, tables: vec![], views: Default::default(), rng, report: Report { games: tables.len(), ..Default::default() },
-            bots: Default::default(), open: Default::default(), said: Default::default(), last: Default::default(), asked: Default::default(), away: vec![], restless: false, trace: std::env::var_os("TRACE").is_some(),
+            bots: Default::default(), open: Default::default(), said: Default::default(), last: Default::default(), asked: Default::default(), away: vec![], restless: false, trace: talk()?.trace,
         };
         let ids = tables.iter().enumerate().map(|(t, seats)| c.wire.tell(table(seats, &format!("table {t}"), t % 2 == 1))).collect::<Res<Vec<_>>>()?;
         let mut started: FxHashMap<u32, proto::Started> = Default::default();
+        let (mut heard, mut fine) = (0, Ok(()));
         let until = Instant::now() + Duration::from_secs(60);
-        while started.len() < ids.len() {
+        while heard < ids.len() {
             match c.wire.packet(until)? {
-                Some(packet::What::Reply(r)) => match r.what {
-                    Some(reply::What::Started(s)) => drop(started.insert(r.id, *s)),
-                    _ => return Err(format!("no game: {}", r.error.text)),
-                },
+                Some(packet::What::Reply(r)) => {
+                    heard += 1;
+                    match r.what {
+                        Some(reply::What::Started(s)) => drop(started.insert(r.id, *s)),
+                        _ => fine = fine.and(Err(format!("no game: {}", r.error.text))),
+                    }
+                }
                 Some(packet::What::Update(_)) => {}
-                None => return Err("the games do not start".into()),
+                None => {
+                    fine = fine.and(Err("the games do not start".into()));
+                    break;
+                }
             }
         }
-        for id in ids {
-            let s = started.remove(&id).unwrap();
+        for s in ids.iter().filter_map(|id| started.remove(id)) {
             c.tables.push(Place { id: s.game.clone(), keys: s.keys.iter().chain([&s.watch_key]).cloned().collect(), ..Default::default() });
         }
-        c.follow()?;
+        if let Err(why) = fine.and_then(|_| c.follow()) {
+            // That is what went wrong, whether they can be stopped or not.
+            let _ = c.leave();
+            return Err(why);
+        }
         Ok(c)
+    }
+    /// Stops every game that is still on. Else the server keeps it for a day.
+    fn leave(&mut self) -> Res<()> {
+        for t in self.tables.iter().filter(|t| t.over.is_none()) {
+            // It may have ended just now, and then it is refused.
+            self.wire.reply(proto::Stop { game: t.id.clone(), ..Default::default() }, Duration::from_secs(20)).map_err(|e| format!("a game cannot be stopped: {e}"))?;
+        }
+        Ok(())
     }
     /// The number for a seat at a table.
     pub fn number(t: usize, i: usize) -> u32 {
@@ -683,7 +701,10 @@ struct Said {
 pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> Res<Report> {
     let mut c = Crowd::sit(addr, &setting("ENGINE_KEY")?.unwrap_or_default(), tables, seed)?;
     c.restless = true;
-    c.play(until.saturating_duration_since(Instant::now()), true)?;
+    // If the connection goes down there is still something to report.
+    if let Err(e) = c.play(until.saturating_duration_since(Instant::now()), true).and_then(|_| c.leave()) {
+        c.wrong(e);
+    }
     let mut out = c.report;
     if out.finished > 0 && out.named == 0 {
         out.errors.insert("the log never says which card it is about".into(), 1);
@@ -764,4 +785,40 @@ pub fn bench(prog: &std::sync::Arc<crate::vm::program::Program>, start: &crate::
         answers += 1;
     }
     (answers, took, bytes, live)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{desk::framed, door};
+    use std::io::{BufReader, Read, Write};
+
+    #[test]
+    fn if_one_game_is_refused_the_others_are_stopped() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap().to_string();
+        let engine = std::thread::spawn(move || {
+            let mut out = l.accept().unwrap().0;
+            let mut from = BufReader::new(out.try_clone().unwrap());
+            from.read_exact(&mut [0; door::MAGIC.len()]).unwrap();
+            let mut stopped = vec![];
+            while let Some(b) = door::read(&mut from, 1 << 20).unwrap() {
+                let r = proto::Request::decode_from_slice(&b).unwrap();
+                let mut to = proto::Reply { id: r.id, ..Default::default() };
+                match r.what.unwrap() {
+                    What::Hello(_) => to.what = Some(proto::Welcome::default().into()),
+                    What::Start(x) if x.name == "table 1" => to.error = proto::Error { text: "no cards".into(), ..Default::default() }.into(),
+                    What::Start(x) => to.what = Some(proto::Started { game: x.name.clone(), ..Default::default() }.into()),
+                    What::Stop(x) => stopped.push(x.game.clone()),
+                    r => panic!("{r:?}"),
+                }
+                out.write_all(&framed(&Packet { what: Some(to.into()), ..Default::default() }.encode_to_vec())).unwrap();
+            }
+            stopped
+        });
+        let two = vec![Seat { name: "one".into(), deck: Default::default(), skill: None }; 2];
+        let why = Crowd::sit(&at, "", &[two.clone(), two.clone(), two], 1).err();
+        assert_eq!(why.as_deref(), Some("no game: no cards"));
+        assert_eq!(engine.join().unwrap(), ["table 0", "table 2"]);
+    }
 }

@@ -1,11 +1,15 @@
 package convoke.test;
 
 import convoke.rules.Sectors;
+import java.util.List;
+import mage.abilities.Ability;
+import mage.abilities.effects.SearchEffect;
 import mage.abilities.keyword.HexproofAbility;
 import mage.constants.PhaseStep;
 import mage.constants.Zone;
 import mage.counters.CounterType;
 import mage.game.permanent.Permanent;
+import mage.target.common.TargetCardInLibrary;
 import org.junit.Assert;
 import org.junit.Test;
 import org.mage.test.player.TestPlayer;
@@ -319,6 +323,13 @@ public class LeftOutTest extends RichTestBase {
         addCard(Zone.BATTLEFIELD, playerB, "Grizzly Bears");
         addCard(Zone.HAND, playerA, "Regicide");
         cast("Smuggler Captain");
+        waitStackResolved(1, MAIN, true);
+        runCode("what it can find", 1, MAIN, playerA, (info, player, game) -> {
+            Ability trigger = game.getStack().getFirst().getStackAbility();
+            SearchEffect search = (SearchEffect) trigger.getEffects().get(0);
+            Assert.assertFalse("in the library", new TargetCardInLibrary().possibleTargets(player.getId(), trigger, game).isEmpty());
+            Assert.assertTrue("noted", search.getTarget().possibleTargets(player.getId(), trigger, game).isEmpty());
+        });
         setChoice(playerA, true);
         addTarget(playerA, TestPlayer.TARGET_SKIP);
         resolve();
@@ -430,7 +441,7 @@ public class LeftOutTest extends RichTestBase {
         setChoice(playerA, "@theirs");
         stopAt(3, PhaseStep.BEGIN_COMBAT);
 
-        java.util.List<String> colors = new java.util.ArrayList<>();
+        List<String> colors = new java.util.ArrayList<>();
         for (Permanent land : currentGame.getBattlefield().getAllActivePermanents(playerA.getId())) {
             for (mage.abilities.mana.ActivatedManaAbilityImpl ability : land.getAbilities(currentGame).getActivatedManaAbilities(Zone.BATTLEFIELD)) {
                 java.util.TreeSet<String> each = new java.util.TreeSet<>();

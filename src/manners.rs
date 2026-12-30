@@ -5,7 +5,7 @@ use crate::client::Caller;
 use crate::crash::{address, Server};
 use crate::desk::framed;
 use crate::door::{self, MAGIC};
-use crate::game::Seat;
+use crate::game::{Seat, FREEFORM};
 use crate::proto::{self, ask::Kind, choice::Act, packet, reply, request::What, Always, Ask, Code, Pick, Step, Until, Zone};
 use crate::vm::value::Heap;
 use crate::wire::dial;
@@ -138,7 +138,7 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
     check(host.welcome.host && host.welcome.version == 1, "whoever has the key is a host");
     check(host.welcome.cards.len() == 40, &format!("they are told which cards there are: {}", host.welcome.cards));
     let mut deck = crate::caller::deck(&seats[0].deck);
-    let good = code(&mut host, proto::Check { deck: deck.clone().into(), deck_type: "Variant Magic - Freeform Unlimited Commander".into(), ..Default::default() })?;
+    let good = code(&mut host, proto::Check { deck: deck.clone().into(), deck_type: FREEFORM.into(), ..Default::default() })?;
     deck.cards.push(proto::Line { count: 1, name: "Black Lotus Petal of Doom".into(), ..Default::default() });
     let bad = match host.ask(proto::Check { deck: deck.clone().into(), ..Default::default() })? {
         Some(reply::What::Checked(c)) => c.unknown.iter().map(|l| l.name.clone()).collect(),
@@ -343,15 +343,8 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
 /// One answer pays with the same thing several times: mana that is there, and an ability that uses up
 /// nothing but life. And a land that makes any color for a life offers that beside its {C}.
 fn paying(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
-    let line = |count: u32, name: &str| proto::Line { count, name: name.into(), ..Default::default() };
     let (ape, ogre, goblin, town) = ("Simian Spirit Guide", "Treasonous Ogre", "Goblin Piker", "Starting Town");
-    let deck = proto::Deck { commanders: vec![line(1, "Norin the Wary")], cards: vec![line(30, ape), line(14, ogre), line(10, goblin), line(10, town)], ..Default::default() };
-    let seat = |name: &str| proto::Seat { name: name.into(), deck: deck.clone().into(), ..Default::default() };
-    let start = proto::Start { name: "paying".into(), seats: vec![seat("One"), seat("Two")], deck_type: "Variant Magic - Freeform Unlimited Commander".into(), ..Default::default() };
-    let Some(reply::What::Started(game)) = host.ask(start)? else { return Err("no game to pay in".into()) };
-    for (i, k) in game.keys.iter().enumerate() {
-        code(host, proto::Follow { r#as: i as u32 + 1, game: game.game.clone(), key: k.clone(), ..Default::default() })?;
-    }
+    let d = Duel::led(host, "paying", "Norin the Wary", &[(30, ape), (14, ogre), (10, goblin), (10, town)], &["One", "Two"])?;
     // What was paid with one answer, and what was still asked for after it.
     let mut paid: Vec<(String, i32, String)> = vec![];
     let kinds = |paid: &[(String, i32, String)]| paid.iter().map(|p| p.0.as_str()).collect::<std::collections::BTreeSet<_>>().len();
@@ -361,7 +354,7 @@ fn paying(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
     let mut views = Views::new();
     let until = Instant::now() + Duration::from_secs(40);
     while (kinds(&paid) < 2 || land.is_none() || open.is_some()) && Instant::now() < until {
-        for (n, a) in hear(&mut views, host, 30)? {
+        for (n, a) in hear(&mut views, d.host, 30)? {
             if let Some((_, q, color)) = open.filter(|o| o.0 == n) {
                 if a.q == q {
                     continue;
@@ -414,13 +407,13 @@ fn paying(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
                 a.choices.iter().take(a.min.max(1) as usize).map(|c| c.id).collect()
             };
             let picks = picks.into_iter().map(|choice| Pick { choice, ..Default::default() }).collect();
-            let said = code(host, proto::Answer { game: n, q: a.q, picks, ..Default::default() })?;
+            let said = code(d.host, proto::Answer { game: n, q: a.q, picks, ..Default::default() })?;
             if said != FINE && said != Code::CODE_TOO_LATE {
                 return Err(format!("{:?} for {:?}", said, a.text));
             }
         }
     }
-    code(host, proto::Stop { game: game.game.clone(), ..Default::default() })?;
+    d.stop()?;
     check(kinds(&paid) == 2 && paid.iter().all(|p| p.2.is_empty()), &format!("one answer pays with the same thing several times: {paid:?}"));
     let fine = land.as_ref().is_some_and(|l| ["any color", "Add {C}"].iter().all(|w| l.0.iter().any(|t| t.contains(w))) && !l.2.is_empty() && !l.2.contains("{R}"));
     check(fine, &format!("a land that makes {{C}}, or any color for a life, offers both: {land:?}"));
@@ -463,7 +456,7 @@ impl<'a> Duel<'a> {
         let line = |count: u32, name: &str| proto::Line { count, name: name.into(), ..Default::default() };
         let deck = proto::Deck { commanders: vec![line(1, by)], cards: cards.iter().map(|c| line(c.0, c.1)).collect(), ..Default::default() };
         let seat = |name: &str| proto::Seat { name: name.into(), deck: deck.clone().into(), ..Default::default() };
-        let start = proto::Start { name: name.into(), seats: who.iter().map(|n| seat(n)).collect(), deck_type: "Variant Magic - Freeform Unlimited Commander".into(), ..Default::default() };
+        let start = proto::Start { name: name.into(), seats: who.iter().map(|n| seat(n)).collect(), deck_type: FREEFORM.into(), ..Default::default() };
         let Some(reply::What::Started(game)) = host.ask(start)? else { return Err(format!("no game for {name}")) };
         for (i, k) in game.keys.iter().enumerate() {
             code(host, proto::Follow { r#as: i as u32 + 1, game: game.game.clone(), key: k.clone(), ..Default::default() })?;

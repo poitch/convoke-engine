@@ -6,6 +6,7 @@ use convoke_engine::crash;
 use convoke_engine::cutoff;
 use convoke_engine::desk::{lock, Desk, Follower, Out};
 use convoke_engine::diary;
+use convoke_engine::disk;
 use convoke_engine::flags::{self, setting};
 use convoke_engine::ids;
 use convoke_engine::live;
@@ -32,10 +33,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn walk(d: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(d) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
+    for p in disk::list(d) {
+        if disk::is_dir(&p) {
             walk(&p, out);
         } else if p.extension().is_some_and(|x| x == "java") {
             out.push(p);
@@ -44,7 +43,7 @@ fn walk(d: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn checkout() -> PathBuf {
-    std::env::var_os("XMAGE_SRC").filter(|v| !v.is_empty()).map_or("xmage".into(), PathBuf::from)
+    flags::path("XMAGE_SRC").unwrap_or_else(|| "xmage".into())
 }
 fn roots() -> Vec<PathBuf> {
     game::roots(&checkout())
@@ -54,9 +53,25 @@ fn roots() -> Vec<PathBuf> {
 fn deep<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|s| std::thread::Builder::new().stack_size(1 << 30).spawn_scoped(s, work).unwrap().join()).unwrap_or_else(|_| std::process::exit(101))
 }
-/// So many tables with the decks the flags name.
+/// So many tables with the decks the flags name, to be played over the wire.
 fn tables(f: &Flags, prog: &Arc<Program>, n: u64, seed: u64) -> Vec<Vec<Seat>> {
-    deep(|| (0..n).map(|i| f.table(prog, seed + i)).collect())
+    let all: Vec<Vec<Seat>> = deep(|| (0..n).map(|i| f.table(prog, seed + i)).collect());
+    if let Some(s) = all.iter().flatten().find(|s| !f.has("--new") && !s.deck.stickers.is_empty()) {
+        stop(&format!("{}: the bridge's protocol cannot say which sticker sheets are with a deck", s.name));
+    }
+    all
+}
+/// What went wrong, of a thread that went down.
+fn panicked(e: Box<dyn std::any::Any + Send>) -> String {
+    let why = match e.downcast::<disk::Unread>() {
+        Ok(e) => e.0,
+        Err(e) => e.downcast_ref::<String>().cloned().or(e.downcast_ref::<&str>().map(|x| x.to_string())).unwrap_or_default(),
+    };
+    format!("panicked: {why}")
+}
+/// What a test is to say besides.
+fn talk() -> flags::Talk {
+    flags::talk().unwrap_or_else(|e| stop(&e))
 }
 
 const USAGE: &str = "\
@@ -69,8 +84,8 @@ usage: convoke-engine <command>. `<deck>...` is the files of decks, or --random 
   listen <host:port> <game> [key] [--raw]
   play <deck>... [--seed n] [--turns n] [--secs n] [--quiet] [--profile]
   games <deck>... [--games n] [--threads n] [--seed n] [--turns n] [--secs n] [--errors n]
-  bots <deck>... [--new] [--at host:port | --threads n --sleep secs --diary dir] [--games n] [--seed n] [--secs n] [--ai n] [--skill n] [--all] [--save file]
-  tour <deck>... [--new | --at host:port | --threads n --sleep secs --diary dir] [--seed n] [--ai n] [--skill n]
+  bots <deck>... [--new [--all] | --save file] [--at host:port | --threads n --sleep secs --diary dir] [--games n] [--seed n] [--secs n] [--ai n] [--skill n]
+  tour <deck>... [--new | --at host:port | --threads n --sleep secs --diary dir] [--seed n]
   crash <deck>... [--new] [--routed | --kills n] [--games n] [--play secs] [--threads n] [--seed n] [--ai n] [--skill n]
   load <deck>... --at host:port [--pids a,b] [--games n] [--pace ms] [--warm n] [--secs n] [--most secs] [--seed n] [--ai n] [--skill n]
   bench <deck>... [--new] [--answers n] [--secs n] [--seed n] [--ai n] [--skill n] [--think n] [--profile]
@@ -85,6 +100,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // A check that was misspelled must not look like one that found nothing.
     done(flags::trials().map(|_| ()));
+    // These say nothing besides, and whoever starts one may have a LOG of their own.
+    if !matches!(args.first().map(String::as_str), Some("serve" | "route" | "status" | "drain")) {
+        talk();
+    }
     match args.first().map(String::as_str) {
         Some("parse") => parse_all(&args[1..]),
         Some("cards") => cards(&args[1..]),
@@ -244,16 +263,16 @@ fn replay(args: &[String]) {
     let past = diary::read(Path::new(path)).unwrap_or_else(|e| stop(&e.to_string()));
     // The way a server makes a game again after going down, showing nobody anything until the end.
     let (most, quiet, doubt, lines) = (f.num("--moves", u64::MAX) as usize, f.has("--quiet"), f.has("--doubt"), f.num("--most", 40) as usize);
+    let say = talk();
     let work = move || {
         let prog = Program::new(&roots());
         let hash = Arc::new(std::sync::Mutex::new((0u64, 0usize)));
         let h = hash.clone();
-        let echo = std::env::var_os("LOG").is_some();
         let send: convoke_engine::live::Send = Arc::new(move |user, method, data| {
             let mut h = h.lock().unwrap();
             // Lines of the log carry the time of day.
             if method == "CHATMESSAGE" {
-                if echo && data.contains("GAME") {
+                if say.log && data.contains("GAME") {
                     println!("{data}");
                 }
                 return;
@@ -262,7 +281,7 @@ fn replay(args: &[String]) {
                 h.0 = (h.0 ^ b as u64).wrapping_mul(0x100_0000_01b3);
             }
             h.1 += data.len();
-            if method == "GAME_ERROR" || method == "GAME_OVER" || method == "GAME_INFORM_PERSONAL" && std::env::var_os("ASKED").is_some() {
+            if method == "GAME_ERROR" || method == "GAME_OVER" || method == "GAME_INFORM_PERSONAL" && say.asked {
                 println!("{user}: {method} {}", data.chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect::<String>());
             }
         });
@@ -278,7 +297,8 @@ fn replay(args: &[String]) {
         if desk.is_some() {
             let watch = past.start.seats.len();
             for i in if doubt { 0..=watch } else { watch..=watch } {
-                let out: Out = if doubt { Arc::new(|_| {}) } else { Arc::new(|p| overheard(&p)) };
+                // One of them is enough to hear it from.
+                let out: Out = if i < watch { Arc::new(|_| {}) } else { Arc::new(move |p| overheard(&p, say.log)) };
                 l.follow(i, Follower { peer: 1, game: i as u32 + 1, out }, 0, 0);
             }
         }
@@ -313,8 +333,7 @@ fn replay(args: &[String]) {
                 }
                 found.into_iter().for_each(|w| wrong.entry(w).or_insert((0, i)).0 += 1);
             }
-            // ASKED=1 is for reading along.
-            if std::env::var_os("ASKED").is_some() {
+            if say.asked {
                 println!("{} {} {} {}", i + 1, x.user, l.about().chars().take(200).collect::<String>(), l.name_of(x.m.answer(&l)));
             }
             // The rounds of a loop are only for what is shown when all of it is over.
@@ -326,8 +345,7 @@ fn replay(args: &[String]) {
             x.m.make(&mut l, &x.user);
             slow = slow.max((t.elapsed(), i + 1));
             big = big.max((l.vm().heap.len(), i + 1));
-            // MARKS=1 is for comparing two runs.
-            if std::env::var_os("MARKS").is_some() {
+            if say.marks {
                 println!("mark {} {:08x}", i + 1, l.mark());
             }
         }
@@ -341,7 +359,7 @@ fn replay(args: &[String]) {
         if quiet {
             l.loud();
         }
-        if std::env::var_os("WEIGH").is_some() {
+        if say.weigh {
             println!("{}", l.vm().weigh());
         }
         let h = hash.lock().unwrap();
@@ -352,8 +370,13 @@ fn replay(args: &[String]) {
         if !l.is_over() {
             println!("open: {}", l.about().chars().take(400).collect::<String>());
         }
+        // No move came after the last one, to say what that had come to.
+        let ends = made < n || !past.over || l.is_over();
+        if !ends {
+            println!("it had ended, and now it has not");
+        }
         // What was answered and did nothing, back then either, need not be offered.
-        if !same || wrong.iter().any(|w| !w.0.starts_with("(did nothing)")) {
+        if made == 0 || !same || !ends || wrong.iter().any(|w| !w.0.starts_with("(did nothing)")) {
             std::process::exit(1);
         }
     };
@@ -361,20 +384,34 @@ fn replay(args: &[String]) {
 }
 
 /// Says what of this update somebody who plays a game again wants to know: what went wrong, and how
-/// it ended.
-fn overheard(packet: &[u8]) {
+/// it ended, and everything if it is all to be printed.
+fn overheard(packet: &[u8], all: bool) {
     let Ok(Packet { what: Some(What::Update(u)), .. }) = buffa::Message::decode_from_slice(&packet[4..]) else { return };
-    for e in u.events.iter().filter(|e| e.kind == Kind::KIND_ERROR) {
-        println!("error: {}", client::said(e));
+    for e in &u.events {
+        if e.kind == Kind::KIND_ERROR {
+            println!("error: {}", client::said(e));
+        } else if all {
+            println!("{}", client::said(e));
+        }
     }
     if u.over.is_set() {
         println!("over: {}", u.over.text);
     }
 }
 
-/// The server named with `--at`, or else one started here.
+/// What there is to say of a server that is started here.
+const SERVER: &[&str] = &["--threads", "--sleep", "--diary"];
+/// The server named with `--at`, if there is one.
+fn named(f: &Flags) -> Option<String> {
+    let at = f.text("--at")?;
+    if let Some(x) = SERVER.iter().find(|x| f.has(x)) {
+        stop(&format!("{x} is for a server that is started here, and --at names one that is there"));
+    }
+    Some(at)
+}
+/// That one, or else one that is started here.
 fn server_for(f: &Flags, prog: &Arc<Program>, seed: u64) -> String {
-    f.text("--at").unwrap_or_else(|| {
+    named(f).unwrap_or_else(|| {
         let on = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at = on.local_addr().unwrap().to_string();
         let mut config = server::Config { threads: f.some("--threads", 4) as usize, seed: Some(seed), ..Default::default() };
@@ -392,7 +429,8 @@ fn server_for(f: &Flags, prog: &Arc<Program>, seed: u64) -> String {
 fn take_tour(args: &[String]) {
     // With --new it starts the engines itself.
     let new = args.iter().any(|a| a == "--new");
-    let f = Flags::decks(args, if new { &["--ai", "--skill"] } else { &["--ai", "--skill", "--at", "--threads", "--sleep", "--diary"] }, &["--new"]);
+    let f = Flags::decks(args, &if new { vec![] } else { [&["--at"], SERVER].concat() }, &["--new"]);
+    named(&f);
     let seed = f.num("--seed", 1);
     let prog = Program::new(&roots());
     let seats = tables(&f, &prog, 1, seed).remove(0);
@@ -435,13 +473,16 @@ fn ended(r: Result<Vec<String>, String>, dir: &Path) {
 
 /// Plays games over the wire, against a server started here unless one is named.
 fn play_bots(args: &[String]) {
-    let f = Flags::decks(args, &["--ai", "--skill", "--at", "--threads", "--sleep", "--diary", "--games", "--secs", "--save"], &["--new", "--all"]);
+    let new = args.iter().any(|a| a == "--new");
+    let (with, alone): (&[&str], &[&str]) = if new { (&[], &["--new", "--all"]) } else { (&["--save"], &[]) };
+    let f = Flags::decks(args, &[&["--ai", "--skill", "--at", "--games", "--secs"], SERVER, with].concat(), alone);
+    named(&f);
     let (n, seed) = (f.some("--games", 4) as usize, f.num("--seed", 1));
     let prog = Program::new(&roots());
     let tables: Vec<Vec<Seat>> = tables(&f, &prog, n as u64, seed);
     let at = server_for(&f, &prog, seed);
     let start = std::time::Instant::now();
-    if f.has("--new") {
+    if new {
         let r = caller::play(&at, &tables, seed, start + Duration::from_secs(f.num("--secs", 45))).unwrap_or_else(|e| stop(&e));
         r.errors.iter().for_each(|(e, n)| println!("{n:5}  {e}"));
         r.nowhere.iter().filter(|n| *n.1 > 1 || f.has("--all")).for_each(|(e, n)| println!("{n:5}  led nowhere: {}", e.replace('\n', " / ").chars().take(300).collect::<String>()));
@@ -452,7 +493,7 @@ fn play_bots(args: &[String]) {
             "{} of {} games finished, {} turns, the longest {}, {} answers in {:.1?}; {} updates, {} KB, {} of it for {} cards; {} whole, {} compared, {} resumed; {} answers led nowhere, {} loops, {} cards named in the log; next question after {:.1} ms (half), {:.1} ms (95%), {:.1} ms (99%)",
             r.finished, r.games, r.turns, r.latest, r.answers, start.elapsed(), r.updates, r.bytes >> 10, r.card_bytes >> 10, r.cards, r.wholes, r.compared, r.resumed, r.nowhere.values().sum::<u32>(), r.loops, r.named, wait(50), wait(95), wait(99)
         );
-        std::process::exit(!r.errors.is_empty() as i32);
+        std::process::exit((r.answers == 0 || !r.errors.is_empty()) as i32);
     }
     let r = bots::play(&at, &tables, seed, start + Duration::from_secs(f.num("--secs", 45))).unwrap_or_else(|e| stop(&e.to_string()));
     let took = start.elapsed();
@@ -470,7 +511,7 @@ fn play_bots(args: &[String]) {
         "{} of {} games finished, {} turns, the longest {}, {} answers in {took:.1?}; {} lines, {} MB; next question after {:.1} ms (half), {:.1} ms (95%), {:.1} ms (99%)",
         r.finished, r.games, r.turns, r.latest, r.answers, r.lines, r.bytes >> 20, wait(50), wait(95), wait(99)
     );
-    std::process::exit(!r.errors.is_empty() as i32);
+    std::process::exit((r.answers == 0 || !r.errors.is_empty()) as i32);
 }
 
 /// Many tables at a person's pace against a running server, and what they cost it.
@@ -502,49 +543,56 @@ fn load(args: &[String]) {
         r.answers, r.secs, of(&r.waits, 50), of(&r.waits, 95), of(&r.waits, 99), r.waits.last().unwrap_or(&0.0),
         list(&r.cpu), cpu / r.secs, cpu * 1e3 / r.answers.max(1) as f64, list(&r.mb), r.own / r.secs, r.bytes >> 20
     );
-    std::process::exit(!r.errors.is_empty() as i32);
+    std::process::exit((r.answers == 0 || !r.errors.is_empty()) as i32);
 }
 
 /// How fast one game goes with everything its players would be sent, and where the time goes.
 fn bench(args: &[String]) {
     let f = Flags::decks(args, &["--ai", "--skill", "--answers", "--secs", "--think"], &["--new", "--profile"]);
     let (seed, most, profile) = (f.num("--seed", 1), f.num("--answers", 400), f.has("--profile"));
+    // LOADED=Combat lists the files it has read with that in their names, and how much there is of all.
+    let loaded = setting("LOADED").unwrap_or_else(|e| stop(&e));
     let until = std::time::Instant::now() + Duration::from_secs(f.num("--secs", 50));
     let prog = Program::new(&roots());
+    let print_loaded = || {
+        if let Some(v) = &loaded {
+            println!("files, classes, linked, methods, run: {:?}", prog.loaded());
+            prog.read_files().iter().filter(|p| p.to_string_lossy().contains(v.as_str())).for_each(|p| println!("{}", p.display()));
+        }
+    };
     let work = || {
         let seats = f.table(&prog, seed);
+        // As a server would.
+        let config = server::Config::default();
+        let start = diary::Start { rules: game::Rules::commander(seats.len()), seats, seed, secret: 1, room: config.room, think: f.num("--think", config.think), at: 0 };
         if f.has("--new") {
-            let start = diary::Start { rules: game::Rules::commander(seats.len()), seats, seed, secret: 1, room: 2_000_000, think: 0, at: 0 };
             let (n, took, bytes, mut live) = caller::bench(&prog, &start, seed, most, until, profile);
+            if n == 0 {
+                stop("nobody was asked anything");
+            }
+            print_loaded();
             println!("{n} answers: {:.1} ms and {:.1} KB each; {:?}", took.as_secs_f64() * 1e3 / n as f64, bytes as f64 / 1024.0 / n as f64, convoke_engine::desk::spent());
             if profile {
                 println!("{}", live.vm().profile_text());
             }
             return;
         }
-        let g = Game::new(prog.clone(), &game::Rules::commander(seats.len()), &seats, seed, 1).unwrap();
-        let users: Vec<Option<String>> = seats.iter().map(|s| s.skill.is_none().then(|| s.name.clone())).collect();
-        let think = f.num("--think", server::Config::default().think);
         let (b, mut live) = bots::bench(
             |send| {
-                let mut l = convoke_engine::live::Live::new(g, &users, send);
-                if users.contains(&None) {
-                    l.vm().think = think;
-                    l.vm().room *= 3;
-                }
+                let mut l = start.deal(&prog, send).unwrap_or_else(|e| stop(&e));
                 if profile {
                     l.vm().start_profile();
                 }
                 l
             },
-            users.len(), seed, most, until,
+            start.seats.len(), seed, most, until,
         );
-        if let Some(v) = std::env::var_os("LOADED") {
-            println!("files, classes, linked, methods, run: {:?}", prog.loaded());
-            prog.read_files().iter().filter(|p| p.to_string_lossy().contains(&*v.to_string_lossy())).for_each(|p| println!("{}", p.display()));
+        if b.answers == 0 {
+            stop("nobody was asked anything");
         }
+        print_loaded();
         let v: Vec<f64> = convoke_engine::live::VIEWS.iter().map(|n| n.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6).collect();
-        let (ms, n) = (b.took.as_secs_f64() * 1e3, b.answers.max(1) as f64);
+        let (ms, n) = (b.took.as_secs_f64() * 1e3, b.answers as f64);
         println!(
             "{} answers to turn {}{}: {:.1} ms each; of which {:.1} plain views, {:.1} views with what can be played, {:.1} writing them; {} views, {} KB an answer; {} objects; print {:016x}",
             b.answers, b.turn, if b.over { ", over" } else { "" }, ms / n, v[0] / n, v[1] / n, v[2] / n, v[3] * 1e6, b.bytes as usize / 1024 / n as usize, live.vm().heap.len(), b.print
@@ -567,6 +615,9 @@ fn bench(args: &[String]) {
 fn parse_all(dirs: &[String]) {
     let mut files = vec![];
     for d in Flags::new(dirs, &[], &[]).names {
+        if !disk::is_dir(Path::new(d)) {
+            stop(&format!("{d} is not a directory"));
+        }
         walk(Path::new(d), &mut files);
     }
     let start = std::time::Instant::now();
@@ -575,9 +626,9 @@ fn parse_all(dirs: &[String]) {
         for _ in 0..6 {
             s.spawn(|| loop {
                 let Some(f) = files.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                let src = std::fs::read_to_string(f).unwrap_or_default();
-                bytes.fetch_add(src.len(), Ordering::Relaxed);
-                if let Err(e) = parse(&src) {
+                let src = disk::read(f).and_then(|s| s.ok_or_else(|| std::io::ErrorKind::NotFound.into()));
+                bytes.fetch_add(src.as_ref().map_or(0, String::len), Ordering::Relaxed);
+                if let Err(e) = src.map_err(|e| e.to_string()).and_then(|s| parse(&s).map_err(|e| e.to_string())) {
                     if bad.fetch_add(1, Ordering::Relaxed) < 40 {
                         println!("{}: {e}", f.display());
                     }
@@ -613,29 +664,37 @@ fn cards(args: &[String]) {
             println!("left out, since XMage does not have the set: {} {} {}", p.set, p.number, p.name);
         }
     }
-    let next = AtomicUsize::new(0);
+    let (next, say) = (AtomicUsize::new(0), talk());
     let results = std::sync::Mutex::new((0usize, BTreeMap::<String, Vec<String>>::new()));
     std::thread::scope(|s| {
         for _ in 0..8 {
             std::thread::Builder::new()
                 .stack_size(256 << 20)
                 .spawn_scoped(s, || {
-                    let mut vm = Vm::new(prog.clone());
-                    vm.budget = 2_000_000;
+                    let new = || {
+                        let mut vm = Vm::new(prog.clone());
+                        vm.budget = 2_000_000;
+                        vm
+                    };
+                    let mut vm = new();
                     loop {
                         let Some(name) = classes.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                        if std::env::var_os("TRACE").is_some() {
+                        if say.trace {
                             eprintln!("{name}");
                         }
                         vm.stack.clear();
                         vm.frames.clear();
                         vm.ops = 0;
-                        let r = build(&mut vm, name);
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&mut vm, name).map_err(|e| vm.describe(&e))));
+                        let r = r.unwrap_or_else(|e| {
+                            // It may have been left in the middle of something.
+                            vm = new();
+                            Err(panicked(e))
+                        });
                         let mut out = results.lock().unwrap();
                         match r {
                             Ok(()) => out.0 += 1,
                             Err(e) => {
-                                let e = vm.describe(&e);
                                 let first = e.lines().next().unwrap_or("").to_string();
                                 out.1.entry(first).or_default().push(format!("{name}\n{e}"));
                             }
@@ -712,7 +771,7 @@ impl<'a> Flags<'a> {
     fn seats(&self) -> Vec<Seat> {
         let mut out = vec![];
         for f in self.names {
-            out.push(Seat { name: Path::new(f).file_stem().unwrap().to_string_lossy().into(), deck: Deck::parse(&read(f)), skill: None });
+            out.push(Seat { name: Path::new(f).file_stem().unwrap().to_string_lossy().into(), deck: Deck::parse(&read(f)).unwrap_or_else(|e| stop(&format!("{f}: {e}"))), skill: None });
         }
         out
     }
@@ -775,7 +834,7 @@ fn run_game(prog: &Arc<Program>, seats: &[Seat], seed: u64, turns: i32, until: s
     let start = std::time::Instant::now();
     let mut pilots: BTreeMap<u32, Autopilot> = BTreeMap::new();
     let mut status = g.start();
-    let trace = std::env::var_os("TRACE").is_some();
+    let say = talk();
     loop {
         r.ops += g.vm.ops;
         for l in autopilot::log(&mut g) {
@@ -818,7 +877,7 @@ fn run_game(prog: &Arc<Program>, seats: &[Seat], seed: u64, turns: i32, until: s
                 break;
             }
         };
-        if trace {
+        if say.trace {
             println!("  ? {} {} -> {a:?}", q.kind, convoke_engine::see::plain(&q.text));
         }
         r.answers += 1;
@@ -832,7 +891,7 @@ fn run_game(prog: &Arc<Program>, seats: &[Seat], seed: u64, turns: i32, until: s
         g.vm.gc();
         r.profile += &g.vm.live_text();
     }
-    if std::env::var_os("WEIGH").is_some() {
+    if say.weigh {
         let mut at = std::time::Instant::now();
         let mut lap = || std::mem::replace(&mut at, std::time::Instant::now()).elapsed().as_secs_f64() * 1e3;
         g.rest();
@@ -877,10 +936,7 @@ fn games(args: &[String]) {
                         };
                         run_game(&prog, seats, seed, turns, until, false, false)
                     }));
-                    let r = r.unwrap_or_else(|e| Report {
-                        end: format!("panicked: {}", e.downcast_ref::<String>().cloned().or(e.downcast_ref::<&str>().map(|x| x.to_string())).unwrap_or_default()),
-                        ..Default::default()
-                    });
+                    let r = r.unwrap_or_else(|e| Report { end: panicked(e), ..Default::default() });
                     all.lock().unwrap().push((seed, r));
                 })
                 .unwrap();
@@ -901,10 +957,11 @@ fn games(args: &[String]) {
         }
     }
     let mut errors: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+    // They differ from game to game.
+    let ids = regex::Regex::new(r"\[[0-9a-f]{3}\]|[0-9a-f]{8}-[0-9a-f-]+").unwrap();
     for (seed, r) in &all {
         for e in &r.errors {
-            // Ids differ from game to game.
-            let e = regex::Regex::new(r"\[[0-9a-f]{3}\]|[0-9a-f]{8}-[0-9a-f-]+").unwrap().replace_all(e.lines().take(5).collect::<Vec<_>>().join("\n").as_str(), "#").into_owned();
+            let e = ids.replace_all(e.lines().take(5).collect::<Vec<_>>().join("\n").as_str(), "#").into_owned();
             errors.entry(e).or_insert((0, *seed)).0 += 1;
         }
     }
@@ -927,7 +984,7 @@ fn games(args: &[String]) {
 }
 
 /// Runs XMage's own tests and groups what fails. It ends well only if there was something to run, all of it
-/// was reached, and nothing failed but what `--known` lists.
+/// was reached, and nothing failed but what `--known` lists or, without that, what `suite::not_ours` names.
 fn test(args: &[String]) {
     let f = Flags::new(args, &["--part", "--known", "--out", "--again", "--threads", "--secs", "--each", "--groups", "--lines", "--notes"], &[]);
     let start = std::time::Instant::now();
@@ -935,7 +992,7 @@ fn test(args: &[String]) {
     let known = f.text("--known").map(|p| read(&p));
     let prog = Program::new(&game::test_roots(&checkout()));
     prog.take_notes();
-    let mut cases = deep(|| suite::cases(&prog, |n| f.names.is_empty() || f.names.iter().any(|p| n.contains(p.as_str()))));
+    let (mut cases, unread) = deep(|| suite::cases(&prog, |n| f.names.is_empty() || f.names.iter().any(|p| n.contains(p.as_str()))));
     let found = cases.len();
     cases.retain(|c| !c.ignored);
     let ignored = found - cases.len();
@@ -961,7 +1018,7 @@ fn test(args: &[String]) {
         println!("these do not stop: {}", seen.lock().unwrap().join(", "));
         std::process::exit(3);
     });
-    let each = Duration::from_secs(f.num("--each", 20));
+    let (each, say) = (Duration::from_secs(f.num("--each", 20)), talk());
     std::thread::scope(|s| {
         for _ in 0..f.some("--threads", 8) {
             std::thread::Builder::new()
@@ -971,18 +1028,14 @@ fn test(args: &[String]) {
                         if std::time::Instant::now() > until {
                             break;
                         }
-                        if std::env::var_os("TRACE").is_some() {
-                            println!("  {}", c.title(&prog));
-                        }
                         let title = c.title(&prog);
+                        if say.trace {
+                            println!("  {title}");
+                        }
                         running.lock().unwrap().push(title.clone());
                         let limit = until.min(std::time::Instant::now() + each);
                         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| suite::run(&prog, c, limit)));
-                        let r = r.unwrap_or_else(|e| suite::Outcome {
-                            failed: Some(format!("panicked: {}", e.downcast_ref::<String>().cloned().or(e.downcast_ref::<&str>().map(|x| x.to_string())).unwrap_or_default())),
-                            late: false,
-                            time: Duration::ZERO,
-                        });
+                        let r = r.unwrap_or_else(|e| suite::Outcome { failed: Some(panicked(e)), late: false, time: Duration::ZERO });
                         running.lock().unwrap().retain(|x| *x != title);
                         // Cut short by the end of the whole run, so it says nothing.
                         if limit < until || !r.late {
@@ -1032,9 +1085,11 @@ fn test(args: &[String]) {
         println!("{not_ours} failed that test what this server does not have: {}", theirs.iter().map(|(w, n)| format!("{w} ({n})")).collect::<Vec<_>>().join(", "));
     }
     println!("{} other tests failed", all.len() - ok - not_ours);
-    let known: std::collections::HashSet<&str> = known.iter().flat_map(|k| k.lines()).filter_map(|l| l.split('\t').next()).collect();
-    let new: Vec<&str> = all.iter().filter(|r| r.1.failed.is_some() && suite::not_ours(&r.0).is_none() && !known.contains(r.0.as_str())).map(|r| r.0.as_str()).collect();
-    if !known.is_empty() && !new.is_empty() {
+    let known: Option<std::collections::HashSet<&str>> = known.as_ref().map(|k| k.lines().filter_map(|l| l.split('\t').next()).collect());
+    // A list of those that may fail has them all.
+    let may = |title: &str| known.as_ref().map_or_else(|| suite::not_ours(title).is_some(), |k| k.contains(title));
+    let new: Vec<&str> = all.iter().filter(|r| r.1.failed.is_some() && !may(&r.0)).map(|r| r.0.as_str()).collect();
+    if known.is_some() && !new.is_empty() {
         println!("not known to fail: {}", new.join(", "));
     }
     let left = cases.len() - all.len();
@@ -1045,24 +1100,19 @@ fn test(args: &[String]) {
     if left > 0 {
         println!("--secs gives it longer");
     }
-    std::process::exit((!new.is_empty() || left > 0 || all.is_empty()) as i32);
+    if !unread.is_empty() {
+        println!("no Java that this engine can read, so nobody knows what tests are in there: {}", unread.join(", "));
+    }
+    std::process::exit((!new.is_empty() || !unread.is_empty() || left > 0 || all.is_empty()) as i32);
 }
 
 /// Compiles whole packages at once and groups what the machine does not know.
 fn check(args: &[String]) {
-    let wanted = Flags::new(args, &[], &[]).names.to_vec();
+    let wanted = Flags::new(args, &[], &[]).names;
     let start = std::time::Instant::now();
     let prog = Program::new(&roots());
     prog.take_notes();
-    let n = std::thread::Builder::new()
-        .stack_size(1 << 30)
-        .spawn({
-            let prog = prog.clone();
-            move || prog.compile_all(|c| wanted.is_empty() || wanted.iter().any(|a| c.starts_with(a.as_str())))
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    let n = deep(|| prog.compile_all(|c| wanted.is_empty() || wanted.iter().any(|a| c.starts_with(a.as_str()))));
     let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for n in &prog.noted() {
         let (at, why) = n.trim_start_matches("cannot compile ").split_once(": ").unwrap_or(("", n));

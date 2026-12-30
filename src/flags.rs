@@ -3,6 +3,7 @@
 use std::env::VarError;
 use std::fmt::Display;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
 use std::str::FromStr;
 
 type Res<T> = Result<T, String>;
@@ -112,6 +113,28 @@ pub struct Trials {
 pub fn trials() -> Res<Trials> {
     let on = |name| is_on(name, setting(name)?.as_deref());
     Ok(Trials { check: on("CHECK")?, stress: Flags(&[]).number("", "STRESS")?.unwrap_or(0), trip: on("TRIP")? })
+}
+
+/// What a command that tests things is to say besides.
+#[derive(Default)]
+pub struct Talk {
+    /// TRACE=1: what it is at, and what everybody is asked and answers.
+    pub trace: bool,
+    /// LOG=1: the log of each game.
+    pub log: bool,
+    /// ASKED=1, for reading along with `replay`, and MARKS=1, for comparing two runs of it.
+    pub asked: bool,
+    pub marks: bool,
+    /// WEIGH=1: what the memory goes on.
+    pub weigh: bool,
+}
+pub fn talk() -> Res<Talk> {
+    let on = |name| is_on(name, setting(name)?.as_deref());
+    Ok(Talk { trace: on("TRACE")?, log: on("LOG")?, asked: on("ASKED")?, marks: on("MARKS")?, weigh: on("WEIGH")? })
+}
+/// A path that the environment names, which need not be text. An empty one says nothing here either.
+pub fn path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 /// Where this machine finds what listens on that address and port.

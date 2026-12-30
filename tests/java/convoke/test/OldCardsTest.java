@@ -12,6 +12,7 @@ import mage.abilities.costs.mana.GenericManaCost;
 import mage.abilities.costs.mana.ManaCost;
 import mage.abilities.costs.mana.ManaCosts;
 import mage.abilities.costs.mana.VariableManaCost;
+import mage.cards.Card;
 import mage.constants.CardType;
 import mage.constants.ColoredManaSymbol;
 import mage.constants.EmptyNames;

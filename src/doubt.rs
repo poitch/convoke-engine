@@ -1,7 +1,7 @@
 //! Checks the new protocol against the old one: that a state shows what XMage's own view of the same
 //! moment does. Only for `replay --doubt`.
 use crate::proto::{ask::Kind, choice::Act, Ask, Card, Choice, Counters, Object, State, Zone};
-use crate::see::plain;
+use crate::see::{plain, step_of};
 use crate::state::card;
 use serde_json::Value;
 
@@ -24,12 +24,14 @@ pub fn compare(text: &str, now: &State, ask: Option<&Ask>, number: &dyn Fn(&str)
     // Before the first turn there is no turn yet. XMage says 1.
     if now.turn.number > 0 {
         c.same("turn", &old["turn"].as_u64().unwrap_or(0), &(now.turn.number as u64), "");
+        c.same("step", &step_of(old["step"].as_str().unwrap_or("")), &now.turn.step.as_known().unwrap_or_default(), "");
     }
     for (what, id, is) in [("active player", "activePlayerId", now.turn.active), ("priority", "priorityPlayerId", now.turn.priority)] {
         if let Some(p) = old[id].as_str() {
             c.same(what, &(c.number)(p), &is, "");
         }
     }
+    c.combat(&old["combat"]);
     c.out
 }
 struct Doubts<'a> {
@@ -93,6 +95,30 @@ impl Doubts<'_> {
         self.zone("battlefield", &old["battlefield"], Zone::ZONE_BATTLEFIELD, id, false);
         self.zone("graveyard", &old["graveyard"], Zone::ZONE_GRAVEYARD, id, true);
         self.zone("exile", &old["exile"], Zone::ZONE_EXILE, id, false);
+        self.command(&old["commandList"], id);
+    }
+    /// What a player has in the command zone. Emblems, dungeons and planes are called something else there.
+    fn command(&mut self, old: &Value, id: u32) {
+        let there: Vec<&str> = self.now.objects.iter().filter(|o| o.zone.unwrap_or_default() == Zone::ZONE_COMMAND && o.controller == Some(id)).map(|o| card(self.now, o.card.unwrap_or(0)).map_or("?", |c| &c.name)).collect();
+        let was: Vec<&Value> = old.as_array().into_iter().flatten().collect();
+        let lost: Vec<&str> = was.iter().filter(|o| o["mageObjectType"] == "COMMANDER").map(|o| o["name"].as_str().unwrap_or("")).filter(|n| !there.contains(n)).collect();
+        if there.len() != was.len() || !lost.is_empty() {
+            self.out.push(format!("command zone: {} things were {there:?}, without {lost:?}", was.len()));
+        }
+    }
+    /// Who attacks whom, and who blocks that.
+    fn combat(&mut self, old: &Value) {
+        let mut was = vec![];
+        for g in old.as_array().into_iter().flatten() {
+            let all = |k: &str| -> Vec<u32> { g[k].as_object().into_iter().flatten().map(|x| (self.number)(x.0)).collect() };
+            let (attackers, whom) = (all("attackers"), (self.number)(g["defenderId"].as_str().unwrap_or("")));
+            was.extend(attackers.iter().map(|a| (*a, whom, true)));
+            was.extend(all("blockers").into_iter().flat_map(|b| attackers.iter().map(move |a| (b, *a, false))));
+        }
+        let of = |o: &Object| o.attacking.into_iter().map(|w| (o.id, w, true)).chain(o.blocking.all.iter().map(|a| (o.id, *a, false))).collect::<Vec<_>>();
+        let mut now: Vec<_> = self.now.objects.iter().flat_map(of).collect();
+        (was.sort(), now.sort());
+        self.same("combat", &was, &now, "");
     }
     /// Everything of one zone, `whose` it is where that matters, and in which order.
     fn zone(&mut self, name: &str, old: &Value, zone: Zone, whose: u32, ordered: bool) {
@@ -105,7 +131,7 @@ impl Doubts<'_> {
         let mut ids = vec![];
         let mut all: Vec<_> = old.as_object().into_iter().flatten().collect();
         // As they were written, which a parsed object has forgotten.
-        all.sort_by_key(|x| self.text.find(&format!("\"{}\":{{", x.0)));
+        all.sort_by_cached_key(|x| self.text.find(&format!("\"{}\":{{", x.0)));
         for (id, v) in all {
             let n = (self.number)(id);
             ids.push(n);
@@ -172,5 +198,58 @@ impl Doubts<'_> {
                 self.out.push(format!("{zone} rules: {name}: {r:?} is not in the old view"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::{Ids, Step, Turn};
+    use serde_json::json;
+
+    /// Number 1 attacks player 9, and 2 blocks it. A commander is still where it was.
+    fn both() -> (Value, State) {
+        let card = |id: u32, name: &str| Card { id, name: name.into(), ..Default::default() };
+        let object = |id: u32, zone: Zone, card: u32| Object { id, zone: Some(zone.into()), card: Some(card), ..Default::default() };
+        let now = State {
+            cards: vec![card(5, "Norin the Wary")],
+            objects: vec![
+                Object { attacking: Some(9), ..object(1, Zone::ZONE_BATTLEFIELD, 4) },
+                Object { blocking: Ids { all: vec![1], ..Default::default() }.into(), ..object(2, Zone::ZONE_BATTLEFIELD, 4) },
+                Object { controller: Some(8), ..object(3, Zone::ZONE_COMMAND, 5) },
+            ],
+            turn: Turn { number: 3, step: Step::STEP_BLOCKERS.into(), ..Default::default() }.into(),
+            ..Default::default()
+        };
+        let old = json!({"turn": 3, "step": "DECLARE_BLOCKERS", "combat": [{"attackers": {"1": {}}, "blockers": {"2": {}}, "defenderId": "9"}]});
+        (old, now)
+    }
+    fn doubts(old: &Value, now: &State) -> Vec<String> {
+        compare(&old.to_string(), now, None, &|id| id.parse().unwrap_or(0))
+    }
+
+    #[test]
+    fn combat_and_the_step_are_compared() {
+        let (mut old, now) = both();
+        assert_eq!(doubts(&old, &now), [""; 0]);
+        for (at, is) in [("/combat/0/attackers", json!({})), ("/combat/0/blockers", json!({})), ("/combat/0/defenderId", json!("7")), ("/combat", json!([]))] {
+            let was = std::mem::replace(old.pointer_mut(at).unwrap(), is);
+            assert!(matches!(&doubts(&old, &now)[..], [d] if d.starts_with("combat")), "{at}");
+            *old.pointer_mut(at).unwrap() = was;
+        }
+        old["step"] = json!("DECLARE_ATTACKERS");
+        assert!(matches!(&doubts(&old, &now)[..], [d] if d.starts_with("step")));
+    }
+
+    #[test]
+    fn what_is_in_the_command_zone_is_compared() {
+        let (_, now) = both();
+        let found = |all: Value| {
+            let mut c = Doubts { text: "", now: &now, number: &|_| 0, out: vec![] };
+            c.command(&all, 8);
+            c.out.len()
+        };
+        let one = |name: &str| json!({"name": name, "mageObjectType": "COMMANDER"});
+        assert_eq!([json!([one("Norin the Wary")]), json!([one("Krenko, Mob Boss")]), json!([]), json!([one("Norin the Wary"), {"name": "Emblem Koth"}])].map(found), [0, 1, 1, 1]);
     }
 }

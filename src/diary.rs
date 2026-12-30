@@ -532,6 +532,8 @@ impl Went {
 pub struct Past {
     pub start: Start,
     pub moves: Vec<Made>,
+    /// It had ended by the last of them.
+    pub over: bool,
     /// How far it had come when something was cut last, as far as it is still there.
     by_cut: Went,
 }
@@ -539,10 +541,12 @@ impl Past {
     fn read(all: &[u8]) -> Result<Past, Fault> {
         let mut lines = lines(all).map(|l| l.1);
         let start = lines.next().as_ref().and_then(Start::read).ok_or("this is not a game's diary")?;
-        let (mut moves, mut by_cut): (Vec<Made>, _) = (vec![], Went::default());
+        let (mut moves, mut over, mut by_cut): (Vec<Made>, _, _) = (vec![], false, Went::default());
         for l in lines {
             if let Some(user) = l["user"].as_str() {
                 moves.push(Made { user: user.into(), m: Move::read(&l)?, at: l["at"].as_u64(), mark: Mark::read(&l["mark"]), lap: Lap::read(&l["loop"]), late: false });
+            } else if l["over"] == true {
+                over = true;
             } else if let Some(m) = l["late"].as_u64().and_then(|i| moves.get_mut(i as usize)) {
                 m.late = true;
             } else if let Some(from) = l["cut"].as_u64() {
@@ -553,7 +557,7 @@ impl Past {
                 moves.extend(after.into_iter().skip(1).filter(|x| x.m.holds()).map(|x| Made { mark: None, lap: None, late: false, ..x }));
             }
         }
-        Ok(Past { start, moves, by_cut })
+        Ok(Past { start, moves, over, by_cut })
     }
     /// How many moves there are up to the last one that is about the game. Taking the game back costs
     /// nobody those after it.
@@ -716,6 +720,9 @@ pub mod tests {
             assert_eq!(first.went().start(), if ended { Recall { pace: Some(Pace::InTime), told: ALL } } else { Recall::default() });
         }
         d.note("ann", &Move::Watch, None, 1, None);
+        assert!(!read(&path).unwrap().over);
+        d.over();
+        assert!(read(&path).unwrap().over);
         d.late(2);
         // What comes after those bytes is not there yet, though the whole diary has it.
         let late = |p: Past| p.moves.iter().map(|m| m.late).collect::<Vec<_>>();

@@ -1,7 +1,8 @@
 //! Many tables played at once at a person's pace, against any server that speaks the bridge's
 //! protocol, and what that costs the server: processor time, memory, and how long players wait.
-use crate::bots::{table_requests, Bot};
+use crate::bots::{clear_requests, own, table_requests, Bot};
 use crate::game::Seat;
+use crate::server::asks;
 use crate::vm::value::Heap;
 use crate::wire::{dial_in, refusal};
 use serde_json::{json, Value};
@@ -125,7 +126,9 @@ pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> std::io::Result<Fou
     let mut waiting: HashMap<u64, usize> = HashMap::new();
     let mut due: BinaryHeap<Reverse<(Instant, u64, usize, String)>> = BinaryHeap::new();
     let (mut kept, mut count): (HashMap<u64, Value>, u64) = (HashMap::new(), 0);
-    let mut at: Vec<Table> = (0..tables.len()).map(|t| Table { names: (0..tables[t].len()).map(|s| format!("l{}_{t}_{s}", plan.seed)).collect(), ..Default::default() }).collect();
+    // The seats of a table are named after it.
+    let ours = own("load") + "_";
+    let mut at: Vec<Table> = (0..tables.len()).map(|t| Table { names: (0..tables[t].len()).map(|s| format!("{ours}{t}_{s}")).collect(), ..Default::default() }).collect();
     let start = Instant::now();
     let mut opened = 0;
     let own = [std::process::id()];
@@ -225,7 +228,7 @@ pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> std::io::Result<Fou
             continue;
         }
         let (user, method) = (v["user"].as_str().unwrap_or("").to_string(), v["method"].as_str().unwrap_or("").to_string());
-        let Some(t) = user.strip_prefix(&format!("l{}_", plan.seed)).and_then(|u| u.split('_').next()).and_then(|t| t.parse::<usize>().ok()) else { continue };
+        let Some(t) = user.strip_prefix(&ours).and_then(|u| u.split('_').next()).and_then(|t| t.parse::<usize>().ok()) else { continue };
         match method.as_str() {
             "" => *out.errors.entry(format!("{} {}", v["event"].as_str().unwrap_or("?"), v["message"].as_str().unwrap_or("")).chars().take(120).collect()).or_default() += 1,
             "START_GAME" => {
@@ -238,7 +241,7 @@ pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> std::io::Result<Fou
                     out.ended += 1;
                 }
             }
-            m if m.starts_with("GAME_") => {
+            m if asks(m) => {
                 if let Some(a) = at[t].asked.take() {
                     let ms = came.saturating_duration_since(a).as_secs_f64() * 1e3;
                     // What was asked in the rush of warming up belongs to it, whenever the reply comes.
@@ -252,6 +255,18 @@ pub fn run(addr: &str, tables: &[Vec<Seat>], plan: &Plan) -> std::io::Result<Fou
                 kept.insert(count, v);
             }
             _ => {}
+        }
+    }
+    // The server may be gone, which has been said.
+    let mut last = Ok(0);
+    for v in at.iter().filter(|t| !t.id.is_empty()).flat_map(|t| clear_requests(&t.id, &t.names)) {
+        last = last.and_then(|_| tell(v));
+    }
+    let until = Instant::now() + Duration::from_secs(5);
+    // It might not read what has been sent to it if this hung up with something unread.
+    while let (Ok(n @ 1..), Ok((_, line))) = (&last, rx.recv_timeout(until.saturating_duration_since(Instant::now()))) {
+        if serde_json::from_str::<Value>(&line).is_ok_and(|v| v["id"] == json!(n)) {
+            break;
         }
     }
     let seen: Vec<&Table> = at.iter().filter(|t| t.measured).collect();

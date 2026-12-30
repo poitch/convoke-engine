@@ -4,21 +4,23 @@
 #   scripts/follow            the newest release
 #   scripts/follow master     what is not released yet
 #
-# Fetches that version beside the one in use, lists the cards that came, went and changed, and runs
-# it: every card built, the Java behind native code compared, and XMage's own tests, with those that
-# fail there and not on the version in use (`failing.txt`). Writes a report and changes nothing else.
-# To move to a version, put its tag or its whole commit in `xmage.version`, the marks it prints in `natives.txt`, and
-# what still fails in `failing.txt`, once the report reads well.
+# Fetches that version beside the one in use, in a directory of the same name with -next after it, lists
+# the cards that came, went and changed, and runs it: every card built, the Java behind native code
+# compared, and XMage's own tests, with those that fail there and not on the version in use
+# (`failing.txt`). Writes a report and changes nothing else. To move to a version, put its tag or its
+# whole commit in `xmage.version`, the marks it prints in `natives.txt`, and what still fails in
+# `failing.txt`, once the report reads well.
 #
 # It runs where XMage's source and a built engine are, so call it through scripts/build-host.
 set -e
 cd "$(dirname "$0")/.."
 AT="${XMAGE_SRC:?set XMAGE_SRC to a checkout of XMage}"
+AT="${AT%/}"
 E="${ENGINE:-${CARGO_TARGET_DIR:-target}/release/convoke-engine}"
 USED="$(cat xmage.version)"
 WANT="${1:-$(git -C "$AT" ls-remote --tags --refs origin 'xmage_*' | sed 's,.*refs/tags/,,' | grep -E '^xmage_[0-9]+\.' | sort -V | tail -1)}"
 OUT="${OUT:-$(dirname "$AT")/follow}"
-NEXT="$(dirname "$AT")/xmage-next"
+NEXT="$AT-next"
 mkdir -p "$OUT"
 # What an earlier run found is not what this one did.
 rm -f "$OUT"/{cards,core,build,natives,marks,check,tests}.txt "$OUT/tests.tsv" "$OUT/report.md"
@@ -30,20 +32,35 @@ fi
 
 git -C "$AT" fetch -q --depth 1 --filter=blob:none origin "$([ "$WANT" = master ] && echo master || echo "refs/tags/$WANT:refs/tags/$WANT")"
 TO="$(git -C "$AT" rev-parse "$([ "$WANT" = master ] && echo FETCH_HEAD || echo "$WANT^{commit}")")"
+# The version in use is what is checked out. A clone of that alone need not know its tag.
+FROM="$(git -C "$AT" rev-parse HEAD)"
+if [[ "$USED" =~ ^[0-9a-f]{40}$ && "$USED" != "$FROM" ]]; then
+    echo "$AT is at $FROM, and xmage.version says $USED" >&2
+    exit 1
+fi
 dated() { git -C "$AT" log -1 --format=%ct "$1"; }
-if [ "$TO" = "$(git -C "$AT" rev-parse "$USED^{commit}")" ] || [ "$(dated "$TO")" -le "$(dated "$USED")" ]; then
+if [ "$TO" = "$FROM" ] || [ "$(dated "$TO")" -le "$(dated "$FROM")" ]; then
     echo "$WANT is not newer than the version in use, $USED"
     exit 0
 fi
+its() { git -C "$1" rev-parse --path-format=absolute --git-common-dir; }
 if [ ! -d "$NEXT" ]; then
-    git -C "$AT" worktree add -q --no-checkout --detach "$NEXT" "$TO"
-    git -C "$AT" sparse-checkout list | git -C "$NEXT" sparse-checkout set --stdin
+    git -C "$AT" worktree add -q -f --no-checkout --detach "$NEXT" "$TO"
+elif [ "$(its "$NEXT" 2>/dev/null)" != "$(its "$AT")" ]; then
+    echo "$NEXT belongs to another checkout than $AT. Remove it, and this makes it anew" >&2
+    exit 1
+fi
+# Only the directories that are there in the one in use, whatever they were the last time.
+if git -C "$AT" sparse-checkout list > "$OUT/sparse.txt" 2>/dev/null; then
+    git -C "$NEXT" sparse-checkout set --stdin < "$OUT/sparse.txt"
+else
+    git -C "$NEXT" sparse-checkout disable
 fi
 git -C "$NEXT" checkout -q --detach "$TO"
 
 # Cards by what happened to them. A file is a card; its name is the class.
-git -C "$AT" diff --name-status --no-renames "$USED" "$TO" -- Mage.Sets/src/mage/cards > "$OUT/cards.txt"
-git -C "$AT" diff --name-only "$USED" "$TO" -- Mage/src/main > "$OUT/core.txt"
+git -C "$AT" diff --name-status --no-renames "$FROM" "$TO" -- Mage.Sets/src/mage/cards > "$OUT/cards.txt"
+git -C "$AT" diff --name-only "$FROM" "$TO" -- Mage/src/main > "$OUT/core.txt"
 of() { awk -v k="$1" '$1 == k { n = split($2, p, "/"); sub(/\.java$/, "", p[n]); print p[n] }' "$OUT/cards.txt"; }
 some() { of "$1" | head -"${2:-40}" | paste -sd ' ' - ; }
 

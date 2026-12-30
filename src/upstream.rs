@@ -1,4 +1,5 @@
 //! Keeping up with XMage: which of its Java this engine stands in for, and whether that has changed.
+use crate::disk;
 use crate::java::ast::ClassDecl;
 use crate::java::{lex, parse};
 use crate::vm::program::Program;
@@ -22,7 +23,7 @@ pub fn marks(prog: &Program) -> BTreeMap<String, String> {
     }
     let mut out = BTreeMap::new();
     for (class, methods) in by {
-        let Some(src) = prog.source(class).and_then(|p| std::fs::read_to_string(p).ok()) else { continue };
+        let Some(src) = prog.source(class).and_then(|p| disk::text(p)) else { continue };
         let Ok(file) = parse::parse(&src) else { continue };
         let Some(decl) = find(&file.classes, class) else { continue };
         for name in methods {

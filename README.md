@@ -183,7 +183,7 @@ goes to the engine that is least busy, and stays there.
 | `route <host:port>...` | stand in front of several engines as if they were one; `ENGINES` can name them too, `--port n`, `--wait secs` |
 | `status` | how an engine or a router is doing, `--at host:port` |
 | `drain` | have an engine take no new tables, `--at host:port`; `--undo` |
-| `replay <diary>` | a game from its diary again, for finding out what went wrong in it; `--quiet` as a server does it, `--doubt` comparing what the two protocols show |
+| `replay <diary>` | a game from its diary again, for finding out what went wrong in it; `--quiet` as a server does it, `--doubt` comparing what the two protocols show. `LOG=1` prints what is said in it, `ASKED=1` each question, and `MARKS=1` what is needed to compare two runs |
 | `listen <host:port> <game> [key]` | follow a game and print what is said in it; `--raw` has every message, as text |
 | `play <deck>...` | one game with nobody thinking, printing its log |
 | `games <deck>...` | many of those at once, for crashes |
@@ -199,21 +199,27 @@ goes to the engine that is least busy, and stays there.
 
 `status` and `drain` ask the engine at `BRIDGE_HOST` and `BRIDGE_PORT` unless there is an `--at`. What
 `serve` or `route` cannot make sense of, on the command line or in the environment, keeps it from
-starting. `convoke-engine` alone lists every flag.
+starting. `convoke-engine` alone lists every flag. The other commands are as strict, and a setting that
+is empty counts as not set.
 
 Whatever looks for mistakes, all but `check`, ends with an exit code of 1 if it found one or had nothing to
 look at. `test` does so too if it did not get to all of the tests.
 
-`bots`, `crash` and `tour` speak the bridge's protocol, and with `--new` the engine's own.
+`bots`, `crash` and `tour` speak the bridge's protocol, and with `--new` the engine's own. The bridge's
+cannot say which sticker sheets are with a deck, so without `--new` they refuse one that has any, as `load`
+does. On a server that is named with `--at` they play only at tables of their own, and take those away in
+the end.
 
 `--random` in place of decks makes some up. A deck is a text file with lines like
 `1 Sol Ring`, its commanders under `Commander` and its sticker sheets under `Stickers`.
-Attractions can stand anywhere among the cards.
+Attractions can stand anywhere among the cards. What is under `Sideboard`, `Maybeboard`, `Companion` or
+`Tokens` is not played, and any other line without a number is refused.
 
 `CHECK=1` with any of these runs the Java behind each shortcut of `src/vm/fast.rs` as well, and
 stops where the two differ. `STRESS=20000` packs a game away and takes it out again each
 time it waits for somebody, and while it is set up after every 20,000 new objects. That
-must change nothing. `WEIGH=1` with `play` says what its memory goes on.
+must change nothing. `WEIGH=1` with `play` or `replay` says what its memory goes on, and `TRACE=1` with
+`play`, `cards` or `test` what it is at.
 
 `scripts/replays` plays the games in `tests/games` again. `scripts/record` makes them anew, all but one,
 which a newer XMage needs: a diary only fits the cards it was played with. See
@@ -235,8 +241,8 @@ cards that are new or changed, runs `cards`, `natives`, `check` and `test` on it
 report. It changes nothing: a person reads the report and then moves
 `xmage.version`, `natives.txt` and `failing.txt`, and records `tests/games` again.
 
-`tools/missing_cards.py` lists the cards that XMage lacks, most played first. It compares a checkout with
-Scryfall's "oracle cards" file, and its first lines say how.
+`tools/missing_cards.py` lists the cards that XMage lacks by group, and in each the most played first. It
+compares a checkout with Scryfall's "oracle cards" file, and its first lines say how.
 
 ## Licence
 

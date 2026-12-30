@@ -23,7 +23,7 @@ pub fn test_roots(checkout: &std::path::Path) -> Vec<PathBuf> {
     let more = ["Mage.Tests/src/test/java", "Mage.Server.Plugins/Mage.Player.AIMCTS/src", "Mage.Server.Plugins/Mage.Deck.Limited/src"];
     out.extend(more.iter().map(|d| checkout.join(d)));
     // The tests of our own cards.
-    out.push(std::env::var_os("ENGINE_TESTS").map_or_else(|| "tests/java".into(), PathBuf::from));
+    out.push(crate::flags::path("ENGINE_TESTS").unwrap_or_else(|| "tests/java".into()));
     out
 }
 
@@ -43,13 +43,15 @@ pub struct Deck {
 }
 impl Deck {
     /// Reads `1 Name (SET) 123` lines. Commanders are under a `Commander` heading, and sticker sheets
-    /// under `Stickers`, with or without a number before them.
-    pub fn parse(text: &str) -> Deck {
+    /// under `Stickers`, with or without a number before them. What is not played is left out, and a line
+    /// that is none of this is refused: it may be a card without its number.
+    pub fn parse(text: &str) -> Result<Deck, String> {
         #[derive(PartialEq)]
         enum Part {
             Cards,
             Commanders,
             Stickers,
+            Unplayed,
         }
         let re = regex::Regex::new(r"^(.*?)(?:\s+\((\w+)\)(?:\s+(\S+))?)?(?:\s+\*\w+\*)?$").unwrap();
         let mut out = Deck::default();
@@ -60,11 +62,13 @@ impl Deck {
                 // A sheet's name has three words, and no heading does.
                 _ if part == Part::Stickers && l.split(' ').count() > 2 => (1, l),
                 _ => {
-                    let l = l.to_lowercase();
-                    part = match () {
-                        _ if l.starts_with("commander") => Part::Commanders,
-                        _ if l.starts_with("sticker") => Part::Stickers,
-                        _ => Part::Cards,
+                    part = match l.trim_end_matches(':').to_lowercase().as_str() {
+                        "commander" | "commanders" => Part::Commanders,
+                        "stickers" => Part::Stickers,
+                        "deck" | "main" | "mainboard" | "cards" | "attractions" => Part::Cards,
+                        "sideboard" | "maybeboard" | "companion" | "tokens" => Part::Unplayed,
+                        _ if part == Part::Unplayed => continue,
+                        _ => return Err(format!("{l:?} is neither a heading nor a number of cards")),
                     };
                     continue;
                 }
@@ -76,9 +80,10 @@ impl Deck {
                 Part::Cards => out.cards.push(line),
                 Part::Commanders => out.commanders.push(line),
                 Part::Stickers => out.stickers.push(line.name),
+                Part::Unplayed => {}
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -314,11 +319,13 @@ pub const GAMES: &[(&str, &str, usize, usize)] = &[
     ("Oathbreaker Free For All", "mage.game.OathbreakerFreeForAllMatch", 3, 10),
     ("Oathbreaker Two Player Duel", "mage.game.OathbreakerDuelMatch", 2, 2),
 ];
+/// The kind of deck that may have any cards in it, for a game with commanders.
+pub const FREEFORM: &str = "Variant Magic - Freeform Unlimited Commander";
 pub const DECKS: &[(&str, &str)] = &[
     ("Variant Magic - Commander", "mage.deck.Commander"),
     ("Variant Magic - Duel Commander", "mage.deck.DuelCommander"),
     ("Variant Magic - Freeform Commander", "mage.deck.FreeformCommander"),
-    ("Variant Magic - Freeform Unlimited Commander", "mage.deck.FreeformUnlimitedCommander"),
+    (FREEFORM, "mage.deck.FreeformUnlimitedCommander"),
     ("Variant Magic - Brawl", "mage.deck.Brawl"),
     ("Variant Magic - Oathbreaker", "mage.deck.Oathbreaker"),
     ("Constructed - Standard", "mage.deck.Standard"),
@@ -503,10 +510,14 @@ mod tests {
 
     #[test]
     fn a_list_has_its_commanders_and_sticker_sheets_under_headings() {
-        let d = Deck::parse("Commander\n1 Krenko, Mob Boss (M13) 138\n\nDeck\n1 _____ Goblin (UNF) 107\n30x Mountain\n\nStickers\nTrendy Circus Pirate\n1 Ancestral Hot Dog Minotaur\n\nSideboard\n");
+        let d = Deck::parse("COMMANDER:\n1 Krenko, Mob Boss (M13) 138\n\nDeck\n1 _____ Goblin (UNF) 107\n30x Mountain\n\nStickers\nTrendy Circus Pirate\n1 Ancestral Hot Dog Minotaur\n\nSideboard\n1 Shock\nDuress\n").unwrap();
         assert_eq!(d.commanders.len(), 1);
         assert_eq!(d.cards.iter().map(|l| (l.count, l.name.as_str(), l.number.as_deref())).collect::<Vec<_>>(), [(1, "_____ Goblin", Some("107")), (30, "Mountain", None)]);
         assert_eq!(d.stickers, ["Trendy Circus Pirate", "Ancestral Hot Dog Minotaur"]);
+        // Nobody would miss it.
+        for no in ["1 Forest\nSol Ring", "Deck\nx1 Sol Ring", "Creatures (20)\n1 Shock"] {
+            assert!(Deck::parse(no).is_err(), "{no}");
+        }
     }
 
     #[test]
