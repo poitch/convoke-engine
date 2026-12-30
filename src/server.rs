@@ -96,6 +96,7 @@ pub const TABLE_REMOVED: &str = "TABLE_REMOVED";
 /// What it shows of a game that is not back yet.
 pub const NOTHING: &str = "{\"over\":false,\"view\":null,\"prompt\":null,\"log\":[]}";
 pub const STOPPED: &str = "The game was stopped";
+pub const ABANDONED: &str = "Nobody has played this game for a long time";
 pub const NAME: &str = "a player's name has up to 60 letters, and no <, > or &";
 const QUESTIONS: &[&str] = &[
     "GAME_ASK", "GAME_TARGET", "GAME_SELECT", "GAME_CHOOSE_ABILITY", "GAME_CHOOSE_PILE", "GAME_CHOOSE_CHOICE", "GAME_PLAY_MANA", "GAME_PLAY_XMANA",
@@ -677,7 +678,7 @@ impl Server {
             self.put_off(t);
         } else if (still > self.config.idle || still > AFTER && t.over.load(Ordering::Relaxed)) && !t.is_for_next() {
             if lock(&t.game).is_some() && !t.over.load(Ordering::Relaxed) {
-                self.stopped(t, "Nobody has played this game for a long time");
+                self.stopped(t, ABANDONED);
             }
             self.note(t, fate::DROPPED);
             self.close(t);

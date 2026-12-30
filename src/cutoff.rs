@@ -1,8 +1,8 @@
 //! What `crash` does, by the new protocol: kills engines with games on, and checks that whoever was
 //! playing dials again and finds every game as it was.
-use crate::caller::{Crowd, Place};
+use crate::caller::Crowd;
 use crate::client::Caller;
-use crate::crash::{address, behind_router, diaries, is_played, replay, serve, wants_key, Plays, Server, MOST_LATE, NAMES, RETURNS};
+use crate::crash::{address, behind_router, diaries, replay, serve, wants_key, Plays, Server, MOST_LATE, NAMES, RETURNS};
 use crate::game::Seat;
 use crate::ids;
 use crate::live::FAILED;
@@ -178,8 +178,7 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
     // What the players are told of the two moves above, and of nothing else.
     let others = c.report.errors.iter().map(|(e, n)| (e, n - if e == FAILED { tripped } else { 0 }));
     faults.extend(others.filter(|e| e.1 > 0).map(|(e, n)| format!("{n} times: {e}")));
-    let odd = |p: &Place| p.over.clone().filter(|o| p.gone || !is_played(o));
-    faults.extend(c.tables.iter().enumerate().filter_map(|(t, p)| Some(format!("game {t} was not played to its end: {}", odd(p)?))));
+    faults.extend(c.tables.iter().enumerate().filter_map(|(t, p)| Some(format!("game {t} was not played to its end: {}", p.lost()?))));
     println!("{} games ended, {} answers, connected {} more times", c.report.finished, c.report.answers, c.report.redialled);
 
     // What was written down is the game that was played, also after all that.
@@ -198,6 +197,10 @@ pub fn run(tables: &[Vec<Seat>], seed: u64, kills: usize, play: Duration, dir: P
     one.answer_and_go(n)?;
     one.settle()?;
     faults.extend(one.report.errors.keys().map(|e| format!("the last word of somebody who has gone: {e}")));
+    faults.extend(one.tables[0].lost().map(|e| format!("the last word of somebody who has gone: {e}")));
+    if one.report.answers != 1 {
+        faults.push("the last word of somebody who has gone was not taken".into());
+    }
 
     // Nobody gets into that game without its key.
     let mut w = Caller::with(&server.at, "")?;
@@ -365,10 +368,10 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
             println!("game {t} is over, after {} answers: {o}", p.answers);
         }
     }
-    check(c.tables.iter().all(|t| !t.gone), "no game has gone missing".into());
 
     // One comes back without its files.
     let (its, others) = some(&mut c, &engines, 0)?;
+    let mut meant = its.clone();
     engines[0].kill();
     for f in diaries(&dir, "east") {
         std::fs::remove_file(f).map_err(|e| e.to_string())?;
@@ -382,6 +385,7 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
 
     // And one goes for good. Its games are not said to be gone until it has been away for long.
     let its = some(&mut c, &engines, 1)?.0;
+    meant.extend(&its);
     engines[1].kill();
     let down = Instant::now();
     c.play_on(Duration::from_secs(WAIT - 5))?;
@@ -391,6 +395,8 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     }
     let gone = its.iter().filter(|t| c.tables[**t].over.is_some()).count();
     check(soon == 0 && gone == its.len(), format!("west does not come back: {soon} of its {} games are said to be gone at once, and {gone} after {:.0?}", its.len(), down.elapsed()));
+    let lost: Vec<_> = (0..c.tables.len()).filter(|t| !meant.contains(t)).filter_map(|t| Some(format!("game {t}: {}", c.tables[t].lost()?))).collect();
+    check(lost.is_empty(), format!("no other game was lost {lost:?}"));
     let errors: Vec<_> = c.report.errors.iter().map(|(e, n)| format!("{n} times: {e}")).collect();
     check(errors.is_empty(), format!("nothing else went wrong {errors:?}"));
     Ok(faults)

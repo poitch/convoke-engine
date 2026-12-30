@@ -276,7 +276,7 @@ mod tests {
                 writeln!(to, "{}\n{}", json!({"user": "tour_2", "n": 5}), json!({"user": "tour_1_guest", "n": 6})).unwrap();
                 let _ = from.read_line(&mut String::new());
             });
-            let mut w = Wire::open(&addr, "tour_1_").unwrap();
+            let mut w = Wire { whose: "tour_1_".into(), ..Wire::with(&addr, None, true).unwrap() };
             // It all lies there. If this machine has no room for that, the rest comes as it is read.
             let _ = all.recv_timeout(Duration::from_secs(2));
             w.keep_up().unwrap();

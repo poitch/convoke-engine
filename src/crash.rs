@@ -2,6 +2,7 @@
 //! were. The players here do what a game server does that uses this one: dial again, ask for each game, and go
 //! on with whatever question they are then shown.
 use crate::bots::{open_table, Bot};
+use crate::door;
 use crate::game::Seat;
 use crate::ids;
 use crate::live::{BROKEN, FAILED};
@@ -141,7 +142,7 @@ const TAKEN: &str = "its table was taken away";
 
 /// Whether a game that has ended like this was won by somebody or left by everybody, and neither lost nor stopped.
 pub fn is_played(end: &str) -> bool {
-    ![router::LOST, router::ENDED, server::LOST, server::STOPPED].contains(&end) && !end.starts_with(BROKEN)
+    ![router::LOST, router::ENDED, server::LOST, server::STOPPED, server::ABANDONED, door::GONE].contains(&end) && !end.starts_with(BROKEN)
 }
 
 /// Whether this was refused for want of the engines' key, and not for something else.
@@ -857,6 +858,7 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     }
     engines[0].again()?;
     let start = Instant::now();
+    let mut meant = its.clone();
     let n = lost(&mut hub, &its, start, 10)?;
     check(n == its.len(), format!("east comes back without its files, and {n} of {} games are said to be lost after {:.1?}", its.len(), start.elapsed()));
     let _ = stop.send(());
@@ -902,6 +904,7 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
     hub.play(Duration::from_millis(500))?;
     let s = hub.wire.ask(json!({"op": "snapshot", "user": hub.games[its[0]].names[0], "gameId": hub.games[its[0]].id}))?;
     check(s["view"].is_null() && start.elapsed().as_secs() < 9, format!("asked for a game of an engine that is down, the router says to wait, after {:.1?}", start.elapsed()));
+    meant.extend(&its);
     let n = lost(&mut hub, &its, start, WAIT + 6)?;
     check(n == its.len() && start.elapsed().as_secs() >= WAIT, format!("west stays away, and {n} of {} games are said to be lost after {:.1?}", its.len(), start.elapsed()));
 
@@ -916,8 +919,10 @@ pub fn routed(tables: &[Vec<Seat>], seed: u64, play: Duration, dir: PathBuf, thr
             break (s, left, after);
         }
     };
-    let fine = last.iter().map(|g| &hub.games[*g]).all(|g| g.end.is_none() || g.is_played());
-    check(fine && (left == 0 || after > before) && s["up"] == json!(2) && s["games"] == json!(left), format!("attic_2 never noticed: {} answers in its {} games, and the router counts {} games on {} engines", after - before, last.len(), s["games"], s["up"]));
+    check((left == 0 || after > before) && s["up"] == json!(2) && s["games"] == json!(left), format!("attic_2 never noticed: {} answers in its {} games, and the router counts {} games on {} engines", after - before, last.len(), s["games"], s["up"]));
+    let others = hub.games.iter().enumerate().filter(|(i, g)| !meant.contains(i) && !g.is_played());
+    let odd: Vec<String> = others.filter_map(|(i, g)| Some(format!("game {i}: {}", g.end.as_ref()?))).collect();
+    check(odd.is_empty(), format!("no game was lost but those that were meant to be {odd:?}"));
     let wrong: Vec<String> = hub.games.iter().flat_map(Game::faults).collect();
     check(wrong.is_empty(), format!("the engines could do whatever they were asked to {wrong:?}"));
     // Whoever answers when an engine has just gone down or come back is told so.

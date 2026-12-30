@@ -333,7 +333,7 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
         }
     };
     check(theirs > 0 && (turn >= 5 || c.is_over()), &format!("the computer plays a seat: turn {turn} after {:.0?}, {theirs} things done by it", began.elapsed()));
-    check(c.report.errors.is_empty(), &format!("nothing went wrong in that {:?}", c.report.errors));
+    check(c.report.errors.is_empty() && c.tables[0].lost().is_none(), &format!("nothing went wrong in that {:?} {}", c.report.errors, c.tables[0].lost().unwrap_or_default()));
     for t in &c.tables {
         code(&mut host, proto::Stop { game: t.id.clone(), ..Default::default() })?;
     }

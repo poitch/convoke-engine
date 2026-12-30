@@ -564,14 +564,13 @@ fn load(args: &[String]) {
     };
     let r = load::run(&at, &tables, &plan).unwrap_or_else(|e| stop(&e));
     let of = |w: &[f64], p: usize| w.get(w.len() * p / 100).copied().unwrap_or(0.0);
-    let list = |v: &[f64]| v.iter().map(|x| format!("{x:.1}")).collect::<Vec<_>>().join("+");
+    let there = if r.ready.is_zero() { "never all there".into() } else { format!("there after {:.0} s at turn {:.1}", r.ready.as_secs_f64(), r.turn) };
     print_errors(&r.errors);
-    let cpu: f64 = r.cpu.iter().sum();
     println!(
-        "{} tables, {} playing, {} over; there after {:.0} s at turn {:.1}; warming up {:.1} ms (half) {:.1} (95%) {:.1} (99%)\n{} answers in {:.1} s; wait {:.1} ms (half) {:.1} (95%) {:.1} (99%) {:.1} (most); cpu {} s = {:.2} cores, {:.1} ms an answer; memory {} MB; the players used {:.2} cores; {} MB sent",
-        r.tables, r.live, r.ended, r.ready.as_secs_f64(), r.turn, of(&r.warm, 50), of(&r.warm, 95), of(&r.warm, 99),
-        r.answers, r.secs, of(&r.waits, 50), of(&r.waits, 95), of(&r.waits, 99), r.waits.last().unwrap_or(&0.0),
-        list(&r.cpu), cpu / r.secs, cpu * 1e3 / r.answers.max(1) as f64, list(&r.mb), r.own / r.secs, r.bytes >> 20
+        "{} tables, {} playing, {} over; {}; warming up {:.1} ms (half) {:.1} (95%) {:.1} (99%)\n{} answers {}; wait {:.1} ms (half) {:.1} (95%) {:.1} (99%) {:.1} (most); {} MB sent",
+        r.tables, r.live, r.ended, there, of(&r.warm, 50), of(&r.warm, 95), of(&r.warm, 99),
+        r.answers, r.cost().unwrap_or("until it was cut off".into()), of(&r.waits, 50), of(&r.waits, 95), of(&r.waits, 99), r.waits.last().unwrap_or(&0.0),
+        r.bytes >> 20
     );
     judge(r.answers, &r.errors);
 }

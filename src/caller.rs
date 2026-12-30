@@ -316,6 +316,14 @@ impl Place {
     fn of(s: &proto::Started) -> Place {
         Place { id: s.game.clone(), keys: s.keys.iter().chain([&s.watch_key]).cloned().collect(), ..Default::default() }
     }
+    /// Whether its game was played to its end.
+    pub fn is_played(&self) -> bool {
+        !self.gone && self.over.as_deref().is_some_and(is_played)
+    }
+    /// How it has ended, if that is not how a game ends that is played.
+    pub fn lost(&self) -> Option<&str> {
+        self.over.as_deref().filter(|_| !self.is_played())
+    }
 }
 /// Bots at several tables, over one connection.
 pub struct Crowd {
@@ -347,7 +355,7 @@ impl Plays for Crowd {
     }
     fn has_gone_on(&self, table: usize, before: usize) -> bool {
         let t = &self.tables[table];
-        t.answers > before + 1 || !t.gone && t.over.as_deref().is_some_and(is_played)
+        t.answers > before + 1 || t.is_played()
     }
     fn play_for(&mut self, long: Duration) -> Res<()> {
         self.play_on(long)
@@ -720,7 +728,8 @@ impl Crowd {
             return Ok(());
         }
         let roll = self.rng.random() >> 8;
-        if self.restless && roll % 150 == 0 {
+        // One who comes back twice at once is told that the first time does not count any more.
+        if self.restless && roll % 150 == 0 && !self.asked.values().any(|n| *n == u.game) {
             if roll % 4 != 0 {
                 let p = &self.tables[t];
                 self.wire.tell(proto::Follow { r#as: u.game + AGAIN, game: p.id.clone(), key: p.keys[i].clone(), ..Default::default() })?;
@@ -774,7 +783,7 @@ pub fn play(addr: &str, tables: &[Vec<Seat>], seed: u64, until: Instant) -> Res<
         c.wrong(e);
     }
     // Whatever else goes wrong, no game may be lost here.
-    let lost: Vec<String> = c.tables.iter().filter_map(|t| t.over.clone().filter(|end| t.gone || !is_played(end))).collect();
+    let lost: Vec<String> = c.tables.iter().filter_map(|t| t.lost().map(String::from)).collect();
     lost.into_iter().for_each(|end| c.wrong(end));
     if let Err(e) = c.leave() {
         c.wrong(e);
@@ -1006,18 +1015,16 @@ mod tests {
 
     #[test]
     fn a_game_that_is_lost_or_stopped_is_an_error() {
+        use crate::{live, router, server};
+        const ENDS: [&str; 7] = [live::BROKEN, server::STOPPED, server::ABANDONED, server::LOST, router::LOST, router::ENDED, door::GONE];
         let (at, engine) = engine(1, |r| match r {
-            What::Follow(x) => Some(match x.game.as_str() {
-                "table 0" => Odd::End(crate::live::BROKEN),
-                "table 1" => Odd::End(crate::server::STOPPED),
-                _ => Odd::Refuse(Code::CODE_NO_GAME),
-            }),
+            What::Follow(x) => Some(ENDS.get(x.game["table ".len()..].parse::<usize>().unwrap()).map_or(Odd::Refuse(Code::CODE_NO_GAME), |e| Odd::End(e))),
             _ => None,
         });
-        let r = play(&at, &[two(), two(), two()], 1, soon()).unwrap();
-        assert_eq!((r.finished, r.errors), (0, [crate::live::BROKEN, crate::server::STOPPED, "CODE_NO_GAME"].map(|e| (e.to_string(), 1)).into()));
+        let r = play(&at, &vec![two(); ENDS.len() + 1], 1, soon()).unwrap();
+        assert_eq!((r.finished, r.errors), (0, ENDS.into_iter().chain(["CODE_NO_GAME"]).map(|e| (e.to_string(), 1)).collect()));
         // The last is not there to be stopped.
-        assert_eq!(engine.join().unwrap(), [["table 0", "table 1"]]);
+        assert_eq!(engine.join().unwrap(), [(0..ENDS.len()).map(|t| format!("table {t}")).collect::<Vec<_>>()]);
     }
 
     #[test]

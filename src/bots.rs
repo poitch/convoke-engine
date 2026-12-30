@@ -688,7 +688,7 @@ mod tests {
         let (at, engine) = engine(1, |r, out| r["op"] == "createTable" && hang_up(out));
         let r = play(&at, &[two()], 1, soon()).unwrap();
         let errors: Vec<&str> = r.errors.keys().map(String::as_str).collect();
-        assert!(r.finished == 0 && matches!(errors[..], [left, "the server closed the connection"] if left.starts_with("not everything could be taken away: ")), "{errors:?}");
+        assert!(r.finished == 0 && matches!(errors[..], [left, "the server closed the connection"] if left.starts_with("not everything could be taken away: cannot connect to ")), "{errors:?}");
         engine.join().unwrap();
     }
 }

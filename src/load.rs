@@ -34,6 +34,7 @@ pub struct Found {
     pub live: usize,
     pub ended: usize,
     pub ready: Duration,
+    /// How long it was measured for: 0 if the run was cut off before that was over.
     pub secs: f64,
     pub answers: u64,
     pub turn: f64,
@@ -47,6 +48,14 @@ pub struct Found {
     pub own: f64,
     pub bytes: u64,
     pub errors: BTreeMap<String, u32>,
+}
+impl Found {
+    /// What the processes used while it was measured, unless the run was cut off before that was over.
+    pub fn cost(&self) -> Option<String> {
+        let list = |v: &[f64]| v.iter().map(|x| format!("{x:.1}")).collect::<Vec<_>>().join("+");
+        let cpu: f64 = self.cpu.iter().sum();
+        (self.secs > 0.0).then(|| format!("in {:.1} s; cpu {} s = {:.2} cores, {:.1} ms an answer; memory {} MB; the players used {:.2} cores", self.secs, list(&self.cpu), cpu / self.secs, cpu * 1e3 / self.answers.max(1) as f64, list(&self.mb), self.own / self.secs))
+    }
 }
 
 /// Processor seconds and resident MB of each process, by `ps`.
@@ -274,6 +283,9 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
         let v = serde_json::from_str::<Value>(&line).unwrap_or_default();
         if let Some(t) = v["id"].as_u64().and_then(|n| waiting.remove(&n)) {
             at[t].opened(&v);
+            if let Some(e) = refusal(&v) {
+                *out.errors.entry(e.chars().take(200).collect()).or_default() += 1;
+            }
         }
     }
     Ok(())
@@ -282,7 +294,7 @@ fn play(wire: Wire, tables: &[Vec<Seat>], plan: &Plan, ours: &str, at: &mut [Tab
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bots::stand_in::{engine, hang_up, loses, takes_away, two};
+    use crate::bots::stand_in::{engine, hang_up, loses, say, takes_away, two};
 
     fn plan(steady: u64) -> Plan {
         Plan { pids: vec![], pace: Duration::ZERO, warm: 0, steady: Duration::from_millis(steady), most: Duration::ZERO, seed: 1 }
@@ -293,18 +305,23 @@ mod tests {
         // Its two tables are over at once, won or lost, the connection is lost, also while one opens, or the time is up
         // while one does.
         let both = &["1", "2"][..];
-        let ends: [(_, fn(&Value, &mut std::net::TcpStream) -> bool, _, _); 5] = [
+        let ends: [(_, fn(&Value, &mut std::net::TcpStream) -> bool, _, _); 6] = [
             (2000, |_, _| false, 0, both),
             (2000, loses, 1, both),
             (2000, |r, out| r["op"] == "startMatch" && r["tableId"] == "2" && hang_up(out), 1, both),
             // That one cannot be named, which is an error of its own.
             (2000, |r, out| r["op"] == "createTable" && hang_up(out), 2, &both[..0]),
             (1000, |r, _| r["op"] == "createTable" && { std::thread::sleep(Duration::from_millis(2000)); false }, 0, &both[..1]),
+            // The same, and it is refused then.
+            (1000, |r, out| r["op"] == "createTable" && { std::thread::sleep(Duration::from_millis(2000)); say(out, json!({"id": r["id"], "ok": false, "error": "no more tables"})).is_ok() }, 1, &both[..0]),
         ];
         for (steady, odd, errors, tables) in ends {
             let (at, engine) = engine(2, odd);
             let r = run(&at, &[two(), two()], &plan(steady)).unwrap();
             assert_eq!(r.errors.len(), errors, "{:?}", r.errors);
+            // Nothing is reckoned from a time that was never up.
+            let cut = r.errors.contains_key("the server closed the connection");
+            assert_eq!(r.cost().is_none(), cut, "{:?}", r.cost());
             let heard = engine.join().unwrap();
             assert!(takes_away(&heard[1], &heard[0], tables), "{heard:?}");
             if tables == both {

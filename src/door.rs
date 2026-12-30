@@ -23,7 +23,8 @@ pub const VERSION: u32 = 1;
 const LONGEST: [usize; 3] = [4 << 10, 256 << 10, 8 << 20];
 /// How many games a client that is not a host can follow at once.
 pub const FOLLOWS: usize = 32;
-const GONE: &str = "this game is gone";
+/// How a game has ended for whoever comes to it when nothing is left of it.
+pub const GONE: &str = "this game is gone";
 pub const HOSTS: &str = "only a host can do that";
 
 /// Why a request came to nothing.
