@@ -561,6 +561,7 @@ impl Crowd {
         let (start, most) = (Instant::now(), returns());
         loop {
             match self.wire.packet(Instant::now() + Duration::from_millis(1200))? {
+                Some(_) if start.elapsed() > most => return Err(format!("it does not come to rest within {most:.1?}")),
                 Some(packet::What::Reply(r)) => self.reply(*r)?,
                 Some(packet::What::Update(u)) => self.update(*u)?,
                 None => {
@@ -872,14 +873,17 @@ pub fn bench(prog: &std::sync::Arc<crate::vm::program::Program>, start: &crate::
         let picks = bot.picks(view, &a, &mut rng);
         view.ask = None;
         let at = Instant::now();
-        if live.pick(i, &proto::Answer { q: a.q, picks, ..Default::default() }, || {}).is_err() {
-            view.ask = Some(a);
-            if bot.same > 20 {
-                break;
-            }
-        }
+        let done = live.pick(i, &proto::Answer { q: a.q, picks, ..Default::default() }, || {});
         took += at.elapsed();
-        answers += 1;
+        let Err(no) = done else {
+            answers += 1;
+            continue;
+        };
+        // Not every word can be chosen, so one of those that can is said next.
+        (bot.words, view.ask) = (no.words, Some(a));
+        if bot.same > 20 {
+            return Err(format!("no answer is taken any more: {}", no.text));
+        }
     }
     Ok((answers, took, bytes, live))
 }

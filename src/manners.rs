@@ -1,5 +1,6 @@
 //! What a connection may do and what it may not, by the new protocol: tried over the wire with the
 //! server's key, with a seat's, with none, and by somebody who only sends noise.
+use crate::bots::own;
 use crate::caller::{table, Crowd, View};
 use crate::client::Caller;
 use crate::crash::{address, Faults, Server};
@@ -162,7 +163,9 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
         check(got == want, &format!("no game with {what}: {got:?}"));
     }
     // A host that never heard the answer asks again, perhaps on another connection.
-    let named = with(&|x| x.token = format!("manners {seed}"));
+    // Another tour of the same engine must not be given this game.
+    let token = own("manners");
+    let named = with(&|x| x.token = token.clone());
     let Some(reply::What::Started(game)) = host.ask(named.clone())? else { return Err("no game".into()) };
     let id = game.game.clone();
     let again = match Caller::with(at, key)?.ask(named)? {
@@ -561,11 +564,12 @@ impl<'a> Duel<'a> {
             self.usual(n, &a)?;
         }
     }
-    /// The same until a player can do this in their own main phase, with nothing on the stack and no
-    /// land left to play.
-    fn main(&mut self, who: u32, act: Act, more: usize) -> Res<Ask> {
-        self.main_with(who, act, BOA, more)
+    /// The same until the first player can do this with a Boa in their own main phase, with nothing on the
+    /// stack and no land left to play.
+    fn main(&mut self, act: Act, more: usize) -> Res<Ask> {
+        self.main_with(1, act, BOA, more)
     }
+    /// The same for any player and any card.
     fn main_with(&mut self, who: u32, act: Act, name: &str, more: usize) -> Res<Ask> {
         self.wait(|d, n, a| {
             d.is_main(who, n, a) && !d.find(n, a, act, name).is_empty() && d.lands(n) >= more
@@ -587,10 +591,10 @@ impl<'a> Duel<'a> {
         let me = v.state.players[n as usize - 1].id;
         lying(&v.state, Zone::ZONE_BATTLEFIELD).filter(|o| o.controller == Some(me) && o.tapped != Some(true) && LANDS.contains(&v.name(o.id).as_str())).count()
     }
-    /// How many cards of this name they have in hand.
-    fn held(&self, n: u32, name: &str) -> usize {
-        let v = &self.views[&n];
-        let me = Some(v.state.players[n as usize - 1].id);
+    /// How many cards of this name the first player has in hand.
+    fn held(&self, name: &str) -> usize {
+        let v = &self.views[&1];
+        let me = Some(v.state.players[0].id);
         lying(&v.state, Zone::ZONE_HAND).filter(|o| o.owner == me && v.name(o.id) == name).count()
     }
     fn wish(&mut self, n: u32, mine: Option<&[Step]>, theirs: Option<&[Step]>, ask_all: bool) -> Res<()> {
@@ -619,7 +623,7 @@ fn wishes(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
             d.cast(a.0, &a.1, BOA)?;
         }
     }
-    let a = d.main(1, Act::ACT_CAST, 3)?;
+    let a = d.main(Act::ACT_CAST, 3)?;
     let paid = d.seen.iter().filter(|s| s.1 == Kind::KIND_PAY).count();
     check(idle.is_empty() && paid == 0, &format!("nobody is asked who can only pass, or pay with one kind of land: {idle:?}, {paid} payments"));
 
@@ -642,7 +646,7 @@ fn wishes(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
     let (n, a) = d.wait(|_, n, a| n == 1 && a.kind == Kind::KIND_PRIORITY)?;
     let kept = d.stack(n);
     d.usual(n, &a)?;
-    let a = d.main(1, Act::ACT_CAST, 2)?;
+    let a = d.main(Act::ACT_CAST, 2)?;
     let (turn, cast) = (d.views[&1].state.turn.number, d.find(1, &a, Act::ACT_CAST, BOA));
     d.say(1, &a, &cast[..1], Until::UNTIL_RESOLVED, never)?;
     let (n, a) = d.wait(|_, n, a| n == 1 && a.kind == Kind::KIND_PRIORITY)?;
@@ -704,7 +708,7 @@ fn wishes(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
 
     // An ability they always let through.
     let mut asked = vec![];
-    let mut a = d.main(1, Act::ACT_ACTIVATE, 2)?;
+    let mut a = d.main(Act::ACT_ACTIVATE, 2)?;
     for i in 0..2 {
         let act = d.find(1, &a, Act::ACT_ACTIVATE, BOA);
         d.seen.clear();
@@ -932,7 +936,7 @@ fn returns(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
         let v = &d.views[&n];
         lying(&v.state, zone).any(|o| o.owner == Some(v.state.players[0].id) && v.name(o.id) == who)
     };
-    let a = d.wait(|d, n, a| d.is_main(1, n, a) && d.lands(1) >= 4 && [who, back, away].iter().all(|c| d.held(1, c) > 0))?.1;
+    let a = d.wait(|d, n, a| d.is_main(1, n, a) && d.lands(1) >= 4 && [who, back, away].iter().all(|c| d.held(c) > 0))?.1;
     d.cast(1, &a, who)?;
     d.wish(1, None, None, true)?;
     let (_, a) = d.wait(|d, n, a| n == 1 && a.kind == Kind::KIND_PRIORITY && d.stack(1) == 0 && there(d, 1, Zone::ZONE_BATTLEFIELD))?;
@@ -960,7 +964,7 @@ fn leaves(host: &mut Caller, check: &mut dyn FnMut(bool, &str), spell: &str, to:
     let (once, never) = (Until::UNTIL_UNSPECIFIED, Always::ALWAYS_UNSPECIFIED);
     let who = "Rosie Cotton of South Lane";
     let mut d = Duel::led(host, "leaves", who, &[(60, "Mana Confluence"), (39, spell)], &["One", "Two"])?;
-    let a = d.wait(|d, n, a| d.is_main(1, n, a) && !d.find(1, a, Act::ACT_CAST, who).is_empty() && d.lands(1) >= 4 && d.held(1, spell) > 0)?.1;
+    let a = d.wait(|d, n, a| d.is_main(1, n, a) && !d.find(1, a, Act::ACT_CAST, who).is_empty() && d.lands(1) >= 4 && d.held(spell) > 0)?.1;
     d.cast(1, &a, who)?;
     d.wish(1, None, None, true)?;
     // The first player's things of this name in this zone, as one of the two is told.
@@ -1003,7 +1007,7 @@ fn hides(host: &mut Caller, check: &mut dyn FnMut(bool, &str), who: &str) -> Res
     let mut d = Duel::begin(host, "hidden", &[(50, "Mana Confluence"), (15, "Elvish Visionary"), (34, hide)])?;
     // With all that it takes in hand, and the lands for it.
     let (lands, hides) = if who == DOG { (9, 2) } else { (6, 1) };
-    let a = d.wait(|d, n, a| d.is_main(1, n, a) && !d.find(1, a, Act::ACT_CAST, who).is_empty() && d.lands(1) >= lands && d.held(1, hide) >= hides)?.1;
+    let a = d.wait(|d, n, a| d.is_main(1, n, a) && !d.find(1, a, Act::ACT_CAST, who).is_empty() && d.lands(1) >= lands && d.held(hide) >= hides)?.1;
     d.cast(1, &a, who)?;
     // What the things on the stack are about, as each of the two is told.
     let about = |d: &Duel| [1, 2].map(|n| {

@@ -73,11 +73,11 @@ fn heard(c: &Crowd) -> Vec<String> {
     errors.chain(c.tables.iter().enumerate().filter_map(|(t, p)| Some(format!("game {t} was not played to its end: {}", p.lost()?)))).collect()
 }
 
-/// Has every file in this directory be written to so much longer ago.
-fn older(dir: &std::path::Path, by: Duration) -> std::io::Result<()> {
+/// Has every file in this directory be written to two days earlier.
+fn older(dir: &Path) -> std::io::Result<()> {
     for f in std::fs::read_dir(dir)?.flatten().filter(|f| f.path().is_file()) {
         let f = std::fs::OpenOptions::new().append(true).open(f.path())?;
-        f.set_modified(f.metadata()?.modified()? - by)?;
+        f.set_modified(f.metadata()?.modified()? - Duration::from_secs(48 * 3600))?;
     }
     Ok(())
 }
@@ -101,7 +101,7 @@ fn bring_down(faults: &mut Faults, server: &mut Server, c: &mut Crowd, tables: &
         let mut down = Instant::now();
         if rest {
             // Nobody starts it for two days, and then it is stopped twice before the games are back.
-            older(&dir.join("engine-east"), Duration::from_secs(48 * 3600)).map_err(|e| e.to_string())?;
+            older(&dir.join("engine-east")).map_err(|e| e.to_string())?;
             for _ in 0..2 {
                 server.again()?;
                 // It answers once it has found them.
@@ -276,7 +276,7 @@ pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, p
     c.play(Duration::from_secs(10), false)?;
     let heard = on.iter().filter(|t| c.tables[**t].over.is_some()).count();
     println!("{heard} of {} tables have heard that their game was stopped after {:.1?}", on.len(), stopped.elapsed());
-    let (s, left) = (status(&mut w)?, diaries(dir, "east").len());
+    let (s, left) = (status(&mut w)?, diaries(dir).len());
     if s.games != 0 || left > 0 || !c.is_over() {
         faults.push(format!("with every game stopped there are {} games and {left} diaries, and {heard} of {} tables were told", s.games, on.len()));
     }
@@ -422,11 +422,9 @@ fn take_down(faults: &mut Faults, (engines, router, key): &mut Behind, c: &mut C
         }
     }
 
-    // Plays until each of these games has ended, or for so long at most. Gives how many are said to be gone.
+    // Plays them out, and gives how many are said to be gone.
     let gone = |c: &mut Crowd, of: &[usize], start: Instant, long: u64| -> Res<usize> {
-        while of.iter().any(|t| c.tables[*t].over.is_none()) && start.elapsed() < Duration::from_secs(long) {
-            c.play_on(Duration::from_millis(100))?;
-        }
+        c.play_out(of, start, long)?;
         Ok(of.iter().filter(|t| c.tables[**t].lost().is_some()).count())
     };
 
@@ -434,7 +432,7 @@ fn take_down(faults: &mut Faults, (engines, router, key): &mut Behind, c: &mut C
     let (its, others) = at_rest(c, &engines, 0)?;
     meant.extend(&its);
     engines[0].kill();
-    for f in diaries(dir, "east") {
+    for f in diaries(dir) {
         std::fs::remove_file(f).map_err(|e| e.to_string())?;
     }
     engines[0].again()?;

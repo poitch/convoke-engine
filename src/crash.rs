@@ -225,6 +225,13 @@ pub trait Plays {
             self.play_for(Duration::from_millis(50))?;
         }
     }
+    /// Plays until each of these games has ended, or so many seconds have passed since then.
+    fn play_out(&mut self, of: &[usize], start: Instant, long: u64) -> Res<()> {
+        while of.iter().any(|t| !self.has_ended(*t)) && start.elapsed() < Duration::from_secs(long) {
+            self.play_for(Duration::from_millis(100))?;
+        }
+        Ok(())
+    }
     /// Plays for a second, or until one of these has gone on, where somebody may have to wait for a computer
     /// first, but no longer than this, or than one is on. Gives how many have gone on.
     fn play_meanwhile(&mut self, of: &[usize], most: Duration) -> Res<usize> {
@@ -385,13 +392,14 @@ impl Hub {
         Ok(())
     }
     /// Waits until nothing more comes, with the open questions left open. A reply is waited for, and a move
-    /// that takes long, and it is an error if a reply does not come.
+    /// that takes long. It is an error if a reply does not come, or if there is never a pause.
     fn settle(&mut self) -> Res<()> {
         self.settle_by(Instant::now() + returns())
     }
     fn settle_by(&mut self, until: Instant) -> Res<()> {
         loop {
             match self.wire.next(Instant::now() + Duration::from_millis(1500))? {
+                Some(_) if Instant::now() > until => return Err("it does not come to rest".into()),
                 Some(e) => self.hear(e),
                 None if Instant::now() < until && (!self.sent.is_empty() || self.games.iter().any(|g| g.end.is_none() && g.asked.is_none())) => {}
                 None if self.sent.is_empty() => return Ok(()),
@@ -431,8 +439,9 @@ impl Hub {
         Ok(out)
     }
 }
-pub fn diaries(dir: &Path, engine: &str) -> Vec<PathBuf> {
-    let all = std::fs::read_dir(dir.join(format!("engine-{engine}")));
+/// The diaries of the games that east has.
+pub fn diaries(dir: &Path) -> Vec<PathBuf> {
+    let all = std::fs::read_dir(dir.join("engine-east"));
     all.into_iter().flatten().flatten().map(|f| f.path()).filter(|f| f.extension().is_some_and(|x| x == "jsonl")).collect()
 }
 /// What there is to say if east gave a diary up.
@@ -645,7 +654,10 @@ fn bring_down(faults: &mut Faults, server: &mut Server, hub: &mut Hub, kills: us
         }
     }
     // What was just answered may end a game.
-    hub.settle()
+    hub.settle()?;
+    let stuck = hub.games.iter().enumerate().filter(|(_, g)| g.end.is_none() && g.asked.is_none());
+    faults.extend(stuck.map(|(i, _)| format!("in the end nobody is asked anything in game {i}")));
+    Ok(())
 }
 /// Plays these tables on one engine that is brought down again and again, and then takes them away. Gives an
 /// error if it cannot go on.
@@ -695,7 +707,7 @@ pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, p
     if shown > 0 {
         faults.push(format!("{shown} messages came of games whose tables were removed"));
     }
-    let (s, left) = (hub.wire.ask(json!({"op": "status"}))?, diaries(dir, "east").len());
+    let (s, left) = (hub.wire.ask(json!({"op": "status"}))?, diaries(dir).len());
     if s["tables"] != json!(0) || left > 0 {
         faults.push(format!("with every table removed there are {} tables and {left} diaries", s["tables"]));
     }
@@ -915,11 +927,9 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
     let d = changed(&before, &hub.look()?);
     check(d.is_empty(), format!("the router is killed, and the next one knows every game {}", d.first().map_or("", |d| d)));
 
-    // Plays until each of these games has ended, or for so long at most. Gives how many are said to be lost.
+    // Plays them out, and gives how many are said to be lost.
     let lost = |hub: &mut Hub, of: &[usize], start: Instant, long: u64| -> Res<usize> {
-        while of.iter().any(|g| hub.games[*g].end.is_none()) && start.elapsed() < Duration::from_secs(long) {
-            hub.play(Duration::from_millis(100))?;
-        }
+        hub.play_out(of, start, long)?;
         Ok(of.iter().filter(|g| hub.games[**g].end.as_deref() == Some(router::LOST)).count())
     };
 
@@ -965,7 +975,7 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
     // Its files are lost, also the one that says what became of that table. The router has to know it.
     meant.extend(&its);
     engines[0].kill();
-    for f in diaries(dir, "east").into_iter().chain([dir.join("engine-east/fates")]) {
+    for f in diaries(dir).into_iter().chain([dir.join("engine-east/fates")]) {
         std::fs::remove_file(f).map_err(|e| e.to_string())?;
     }
     engines[0].again()?;
@@ -1067,6 +1077,9 @@ mod tests {
         let wire = Wire::with(&at.local_addr().unwrap().to_string(), None, true).unwrap();
         let mut server = at.accept().unwrap().0;
         let mut hub = Hub { wire, games: vec![], bots: HashMap::new(), rng: Heap::default(), refused: vec![], sent: HashMap::from([(7, 0)]) };
+        std::io::Write::write_all(&mut server, b"{\"method\": \"more\"}\n").unwrap();
+        let busy = hub.settle_by(Instant::now()).unwrap_err();
+        assert!(busy.contains("come to rest"), "{busy}");
         let missing = hub.settle_by(Instant::now()).unwrap_err();
         assert!(missing.contains("no reply to 1 answers"), "{missing}");
         // It comes after the first pause.
@@ -1114,6 +1127,12 @@ mod tests {
         let (went, took) = s.go_on(&[2, 4], &[4, 4], Duration::from_secs(20)).unwrap();
         assert!(went == 1 && took < Duration::from_secs(10), "{went} {took:?}");
         assert!((s.play_meanwhile(&[4], Duration::from_secs(20)).unwrap(), start.elapsed() < Duration::from_secs(10)) == (0, true));
+        // Those that have ended are not waited for, and one that is on no longer than that.
+        s.play_out(&[3, 4], Instant::now(), 20).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let since = Instant::now();
+        s.play_out(&[0, 3], since, 1).unwrap();
+        assert!((1..10).contains(&since.elapsed().as_secs()), "{:?}", since.elapsed());
         // An answer that was on its way does not count.
         for (more, counted) in [(1, 0), (2, 1)] {
             s.1 = more;
