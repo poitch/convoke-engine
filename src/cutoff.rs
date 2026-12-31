@@ -120,11 +120,6 @@ fn bring_down(faults: &mut Faults, server: &mut Server, c: &mut Crowd, tables: &
         if let Some(b) = before {
             c.settle()?;
             faults.extend(changed(&b, &look(c)));
-            for t in (0..tables.len()).filter(|t| c.tables[*t].over.is_none()) {
-                if !(0..tables[t].len()).any(|i| c.views.get(&Crowd::number(t, i)).is_some_and(|v| v.ask.is_some())) {
-                    faults.push(format!("kill {}: game {t} is on, and nobody at it has a question", k + 1));
-                }
-            }
         }
     }
     c.play_on(play)?;
@@ -138,10 +133,7 @@ fn bring_down(faults: &mut Faults, server: &mut Server, c: &mut Crowd, tables: &
             faults.push(none_on(&format!("a move that brings down the {what}")));
             continue;
         };
-        let Some(n) = (0..tables[t].len()).map(|i| Crowd::number(t, i)).find(|n| c.views.get(n).is_some_and(|v| v.ask.is_some())) else {
-            faults.push(format!("game {t} is not over, and nobody at it has a question"));
-            continue;
-        };
+        let n = c.asked_at(t).ok_or("nobody has a question")?;
         // At this table, and at all the others.
         let errors = |c: &Crowd| (c.tables[t].errors, c.tables.iter().map(|x| x.errors).sum::<usize>() - c.tables[t].errors);
         let (before, was) = (look(c), errors(c));
@@ -230,10 +222,11 @@ pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, p
     println!("{} games ended, {} answers, connected {} more times", c.report.finished, c.report.answers, c.report.redialled);
 
     // What was written down is the game that was played, also after such a move.
+    let there = diaries(dir);
     for t in done? {
         let d = dir.join(format!("engine-east/{}.jsonl", c.tables[t].id));
         // A server that goes down while it makes a game again that has ended goes on without that.
-        if c.tables[t].over.is_some() && !d.exists() {
+        if c.tables[t].over.is_some() && !there.contains(&d) {
             println!("game {t} is over, and its diary is gone");
             continue;
         }

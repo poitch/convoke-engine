@@ -2,6 +2,7 @@
 //! were. The players here do what a game server does that uses this one: dial again, ask for each game, and go
 //! on with whatever question they are then shown.
 use crate::bots::{open_table, Bot};
+use crate::disk;
 use crate::door;
 use crate::game::Seat;
 use crate::ids;
@@ -12,7 +13,7 @@ use crate::tour::{of, question};
 use crate::vm::value::Heap;
 use crate::wire::Wire;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc::channel, LazyLock};
@@ -392,7 +393,8 @@ impl Hub {
         Ok(())
     }
     /// Waits until nothing more comes, with the open questions left open. A reply is waited for, and a move
-    /// that takes long. It is an error if a reply does not come, or if there is never a pause.
+    /// that takes long. It is an error if a reply does not come, if nobody is asked anything in a game that is
+    /// on, or if there is never a pause.
     fn settle(&mut self) -> Res<()> {
         self.settle_by(Instant::now() + returns())
     }
@@ -401,9 +403,19 @@ impl Hub {
             match self.wire.next(Instant::now() + Duration::from_millis(1500))? {
                 Some(_) if Instant::now() > until => return Err("it does not come to rest".into()),
                 Some(e) => self.hear(e),
-                None if Instant::now() < until && (!self.sent.is_empty() || self.games.iter().any(|g| g.end.is_none() && g.asked.is_none())) => {}
-                None if self.sent.is_empty() => return Ok(()),
-                None => return Err(format!("there is no reply to {} answers", self.sent.len())),
+                None => {
+                    let stuck: Vec<usize> = (0..self.games.len()).filter(|i| self.games[*i].end.is_none() && self.games[*i].asked.is_none()).collect();
+                    if self.sent.is_empty() && stuck.is_empty() {
+                        return Ok(());
+                    }
+                    if Instant::now() > until {
+                        for i in &stuck {
+                            let Game { id, trail, .. } = &self.games[*i];
+                            trail[trail.len().saturating_sub(60)..].iter().for_each(|l| println!("    game {i}, {id}: {l}"));
+                        }
+                        return Err(format!("there is no reply to {} answers, and nobody is asked anything in these games: {stuck:?}", self.sent.len()));
+                    }
+                }
             }
         }
     }
@@ -441,13 +453,14 @@ impl Hub {
 }
 /// The diaries of the games that east has.
 pub fn diaries(dir: &Path) -> Vec<PathBuf> {
-    let all = std::fs::read_dir(dir.join("engine-east"));
-    all.into_iter().flatten().flatten().map(|f| f.path()).filter(|f| f.extension().is_some_and(|x| x == "jsonl")).collect()
+    let mut all = disk::list(&dir.join("engine-east"));
+    all.retain(|f| f.extension().is_some_and(|x| x == "jsonl"));
+    all
 }
 /// What there is to say if east gave a diary up.
 pub fn given_up(dir: &Path) -> Option<String> {
     let lost = dir.join("engine-east/lost");
-    lost.exists().then(|| format!("a diary was given up, in {}", lost.display()))
+    disk::is_dir(&lost).then(|| format!("a diary was given up, in {}", lost.display()))
 }
 fn line(l: &Value) -> String {
     format!("{} {} {}", l["time"], l["turnInfo"], l["message"])
@@ -654,10 +667,7 @@ fn bring_down(faults: &mut Faults, server: &mut Server, hub: &mut Hub, kills: us
         }
     }
     // What was just answered may end a game.
-    hub.settle()?;
-    let stuck = hub.games.iter().enumerate().filter(|(_, g)| g.end.is_none() && g.asked.is_none());
-    faults.extend(stuck.map(|(i, _)| format!("in the end nobody is asked anything in game {i}")));
-    Ok(())
+    hub.settle()
 }
 /// Plays these tables on one engine that is brought down again and again, and then takes them away. Gives an
 /// error if it cannot go on.
@@ -884,37 +894,29 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
     }
     check(told.len() == 2, format!("whoever comes to watch a game as it ends, or after that, is told how it did: {told:?}"));
 
-    // At rest, so that what is shown can be compared, and with a game on every engine. While one begins
-    // the last on another may end.
-    loop {
+    // The games that are on when all are at rest, with at least so many on each engine. What was just answered
+    // may end one, and so may the wait for another to begin.
+    let mut at_rest = |hub: &mut Hub, engines: &mut [Server], least: [usize; 3]| loop {
         hub.settle()?;
-        let Some(i) = NAMES.iter().position(|n| on(hub, n).is_empty()) else { break };
-        some(hub, engines, i, 1)?;
-    }
+        let its = NAMES.map(|n| on(hub, n));
+        let Some(i) = (0..its.len()).find(|i| its[*i].len() < least[*i]) else { return Res::Ok(its) };
+        some(hub, engines, i, least[i])?;
+    };
+    // What is shown can be compared then.
+    let all = at_rest(hub, engines, [1, 1, 1])?;
     let before = hub.look()?;
-    let asked: HashSet<usize> = (0..hub.games.len()).filter(|i| hub.games[*i].asked.is_some()).collect();
-    let ended: Vec<String> = hub.games.iter().filter_map(|g| g.end.clone()).collect();
-    let stuck: Vec<String> = (0..hub.games.len()).filter(|i| hub.games[*i].end.is_none() && !asked.contains(i)).map(|i| {
-        let shown: Vec<&str> = before[i].iter().map(|s| of(&s["prompt"], "method")).collect();
-        let trail = &hub.games[i].trail;
-        trail[trail.len().saturating_sub(60)..].iter().for_each(|l| println!("    game {i}: {l}"));
-        let open: Vec<String> = before[i].iter().map(|s| s["prompt"]["messageId"].to_string()).collect();
-        format!("; in game {i} on {} nobody knows of the question, and its players are shown {shown:?} {open:?}", hub.games[i].id)
-    }).collect();
-    check(stuck.is_empty(), format!("every game that is on waits for somebody, and {} are over {ended:?}{}", ended.len(), stuck.concat()));
-    for (i, n) in NAMES.iter().enumerate() {
-        let its = on(hub, n);
+    for (i, (n, its)) in NAMES.iter().zip(&all).enumerate() {
         its.iter().for_each(|g| hub.games[*g].asked = None);
         engines[i].kill();
         engines[i].again()?;
         let until = Instant::now() + returns();
-        while its.iter().any(|g| asked.contains(g) && hub.games[*g].asked.is_none() && hub.games[*g].end.is_none()) && Instant::now() < until {
+        while its.iter().any(|g| hub.games[*g].asked.is_none() && hub.games[*g].end.is_none()) && Instant::now() < until {
             if let Some(e) = hub.wire.next(Instant::now() + Duration::from_millis(100))? {
                 hub.hear(e);
             }
         }
         let shown = its.iter().filter(|g| hub.games[**g].asked.is_some()).count();
-        check(shown > 0 && shown == its.iter().filter(|g| asked.contains(g)).count(), format!("{n} is killed at rest, and {shown} open questions are shown again without being asked for"));
+        check(shown == its.len(), format!("{n} is killed at rest, and {shown} of its {} open questions are shown again without being asked for", its.len()));
     }
     hub.settle()?;
     let d = changed(&before, &hub.look()?);
@@ -934,15 +936,7 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
     };
 
     // The owner of a table takes it away. This router has only been asked for its game.
-    let mut its = loop {
-        some(hub, engines, 0, 2)?;
-        // What was just answered may end one.
-        hub.settle()?;
-        let its = on(hub, "east");
-        if its.len() > 1 {
-            break its;
-        }
-    };
+    let [mut its, ..] = at_rest(hub, engines, [2, 0, 0])?;
     let gone = its.remove(0);
     // Another player of it has a connection of their own, and does not see what the owner does. There is
     // none if the others are computers.
@@ -988,7 +982,7 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
     check(ends.iter().flatten().all(|e| is_played(e)), format!("and nobody hears that of one that was taken away before: {ends:?}"));
 
     // One is taken away while the router hears nothing, from an engine that has just started again.
-    let mut its = some(hub, engines, 1, 2)?;
+    let [_, mut its, _] = at_rest(hub, engines, [0, 2, 0])?;
     let gone = its.remove(0);
     let before = hub.answered(&its);
     let stopped = router.signal("-STOP");
@@ -1004,7 +998,7 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
     check(stopped && went == its.len() && end.is_some_and(is_played), format!("a table is taken away while the router hears nothing: {went} of the other {} games go on, and nobody is told that this one is lost: {end:?}", its.len()));
 
     // One is to be upgraded.
-    some(hub, engines, 1, 2)?;
+    at_rest(hub, engines, [0, 2, 0])?;
     // East has none of its games any more, and the next ones would go there.
     let mut direct = engines[0].dial()?;
     direct.ask(json!({"op": "drain"}))?;
@@ -1019,15 +1013,7 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
     drop(direct);
 
     // West goes down and never comes back.
-    let (its, last) = loop {
-        some(hub, engines, 2, 2)?;
-        some(hub, engines, 1, 1)?;
-        hub.settle()?;
-        let (its, last) = (on(hub, "west"), on(hub, "attic_2"));
-        if !its.is_empty() && !last.is_empty() {
-            break (its, last);
-        }
-    };
+    let [_, its, last] = at_rest(hub, engines, [0, 1, 2])?;
     let before = hub.answered(&last);
     meant.extend(&its);
     engines[1].kill();
@@ -1082,6 +1068,13 @@ mod tests {
         assert!(busy.contains("come to rest"), "{busy}");
         let missing = hub.settle_by(Instant::now()).unwrap_err();
         assert!(missing.contains("no reply to 1 answers"), "{missing}");
+        // One of these games is on, and nobody is asked anything there.
+        let its = [Some("it is over"), None].map(|end| Game { end: end.map(|e| e.into()), ..Default::default() });
+        let mut stuck = Hub { wire: Wire::with(&at.local_addr().unwrap().to_string(), None, true).unwrap(), games: its.into(), bots: HashMap::new(), rng: Heap::default(), refused: vec![], sent: HashMap::new() };
+        let hangs = stuck.settle_by(Instant::now()).unwrap_err();
+        assert!(hangs.contains("these games: [1]"), "{hangs}");
+        stuck.games[1].asked = Some(json!({}));
+        stuck.settle_by(Instant::now()).unwrap();
         // It comes after the first pause.
         let late = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(2000));

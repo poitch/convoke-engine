@@ -112,6 +112,10 @@ impl Run<'_> {
     fn names(&self, part: &str, n: usize) -> Vec<String> {
         (0..n).map(|i| format!("{}_{i}", self.name(part))).collect()
     }
+    /// Seats for people, and for computers of this skill.
+    fn three(&self, skills: [Option<i32>; 3]) -> Vec<Seat> {
+        skills.into_iter().zip(self.seats.iter().cycle()).map(|(skill, s)| Seat { skill, ..s.clone() }).collect()
+    }
     /// A connection that hears what those in this part are told, or everybody in the run if there is none.
     fn dial(&self, part: &str) -> Res<Wire> {
         Wire::open(self.addr, &self.name(part))
@@ -341,7 +345,7 @@ fn everything(run: &Run, faults: &mut Faults) {
 fn ranks(run: &Run, report: &mut dyn FnMut(&str, Res<String>)) {
     let names = ["owner", "player", "computer"].map(|n| run.name(n));
     let (owner, player, stranger) = (&names[0], &names[1], run.name(STRANGER));
-    let three: Vec<Seat> = [None, None, Some(1)].into_iter().zip(run.seats.iter().cycle()).map(|(skill, s)| Seat { skill, ..s.clone() }).collect();
+    let three = run.three([None, None, Some(1)]);
     let opened = run.dial("").and_then(|mut w| {
         w.ask(json!({"op": "login", "user": stranger}))?;
         let (table, joins) = run.open(&mut w, &three, &names, "a closed table", false)?;
@@ -399,7 +403,7 @@ fn ranks(run: &Run, report: &mut dyn FnMut(&str, Res<String>)) {
 /// The only person at a table gives up, and the computers do not play on by themselves.
 fn alone(run: &Run) -> Res<String> {
     let names = run.names("alone", 3);
-    let three: Vec<Seat> = [None, Some(6), Some(6)].into_iter().zip(run.seats.iter().cycle()).map(|(skill, s)| Seat { skill, ..s.clone() }).collect();
+    let three = run.three([None, Some(6), Some(6)]);
     let mut t = sit(run, &three, &names, "alone")?;
     t.wire.event("a first question", 40, question)?;
     t.send(&names[0], "action", json!("CONCEDE"))?;
@@ -437,7 +441,7 @@ fn late(run: &Run) -> Res<String> {
     let mut w = run.dial("late")?;
     let table = run.seated(&mut w, run.seats, &names, "a late evening")?;
     w.ask(json!({"op": "startMatch", "user": names[0], "tableId": table}))?;
-    let mut t = begun(w, run.seats, run.seed)?;
+    let mut t = begun(run, w, run.seats)?;
     let asks = json!({"op": "fate", "user": names[0], "gameId": table});
     let there = t.wire.ask(asks.clone())?;
     let mut new = run.dial("late")?;
@@ -473,7 +477,7 @@ fn hasty(run: &Run) -> Res<String> {
         // That was before the deal, when a seat is only free again.
         w.ask(json!({"op": "removeTable", "user": names[0], "tableId": table}))?;
     }
-    let mut t = begun(w, &all, run.seed)?;
+    let mut t = begun(run, w, &all)?;
     t.ids.remove(&names[1]);
     let e = t.until("the game to go on without them", 20, |e| left(&e["data"]["gameView"], &names[1]))?;
     if left(&e["data"]["gameView"], &names[2]) { Err("somebody else has left".into()) } else { Ok(String::new()) }
@@ -483,10 +487,10 @@ fn sit(run: &Run, seats: &[Seat], names: &[String], part: &str) -> Res<Tour> {
     let mut wire = run.dial(part)?;
     let table = run.seated(&mut wire, seats, names, "a tour")?;
     wire.ask(json!({"op": "startMatch", "user": names[0], "tableId": table}))?;
-    begun(wire, seats, run.seed)
+    begun(run, wire, seats)
 }
 /// Hears for each person at a table that their game has begun.
-fn begun(mut wire: Wire, seats: &[Seat], seed: u64) -> Res<Tour> {
+fn begun(run: &Run, mut wire: Wire, seats: &[Seat]) -> Res<Tour> {
     let people = seats.iter().filter(|s| s.skill.is_none()).count();
     let mut ids = HashMap::new();
     let mut game = String::new();
@@ -496,7 +500,7 @@ fn begun(mut wire: Wire, seats: &[Seat], seed: u64) -> Res<Tour> {
         game = of(&e["data"], "gameId").into();
     }
     let mut rng = Heap::default();
-    rng.seed(seed);
+    rng.seed(run.seed);
     Ok(Tour { wire, fan: None, game, ids, bots: HashMap::new(), rng, trail: vec![] })
 }
 

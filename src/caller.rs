@@ -177,6 +177,12 @@ struct Bot {
 }
 const WORDS: &[&str] = &["Goblin", "Human", "Lightning Bolt", "Sol Ring", "Island", "Elf", "Flying"];
 impl Bot {
+    /// Whether all that is wrong with an answer is the word in it, as not every word can be chosen, and some that
+    /// can are offered. One of those is said next, but not over and over, as it has to be taken.
+    fn is_offered(&mut self, ask: &Ask, code: Code, words: &[String]) -> bool {
+        self.words = words.to_vec();
+        ask.kind == Kind::KIND_WORD && code == Code::CODE_BAD_ANSWER && !words.is_empty() && self.same <= 20
+    }
     fn picks(&mut self, v: &View, a: &Ask, rng: &mut Heap) -> Vec<Pick> {
         let mut below = |n: usize| (rng.random() >> 8) as usize % n.max(1);
         if v.state.turn.number != self.turn {
@@ -516,6 +522,10 @@ impl Crowd {
     pub fn is_over(&self) -> bool {
         self.tables.iter().all(|t| t.over.is_some())
     }
+    /// The seat at this table that has a question.
+    pub fn asked_at(&self, t: usize) -> Option<u32> {
+        (0..self.tables[t].keys.len()).map(|i| Crowd::number(t, i)).find(|n| self.views.get(n).is_some_and(|v| v.ask.is_some()))
+    }
     /// Whether every seat has been told that it follows its game.
     pub fn is_following(&self) -> bool {
         self.asked.is_empty() && self.away.is_empty()
@@ -556,22 +566,26 @@ impl Crowd {
         Ok(())
     }
     /// Listens until nothing more comes, with every question left open. A reply is waited for, and a move that
-    /// takes long, and it is an error if one does not come.
+    /// takes long. It is an error if a reply does not come, if nobody is asked anything in a game that is on, or
+    /// if there is never a pause.
     pub fn settle(&mut self) -> Res<()> {
-        let (start, most) = (Instant::now(), returns());
+        self.settle_by(Instant::now() + returns())
+    }
+    fn settle_by(&mut self, until: Instant) -> Res<()> {
         loop {
             match self.wire.packet(Instant::now() + Duration::from_millis(1200))? {
-                Some(_) if start.elapsed() > most => return Err(format!("it does not come to rest within {most:.1?}")),
+                Some(_) if Instant::now() > until => return Err("it does not come to rest".into()),
                 Some(packet::What::Reply(r)) => self.reply(*r)?,
                 Some(packet::What::Update(u)) => self.update(*u)?,
                 None => {
                     let replies = self.asked.len() + self.said.len() + self.away.len();
-                    let moves = self.tables.iter().filter(|t| t.answered.is_some() && t.over.is_none()).count();
-                    if replies + moves == 0 {
+                    let waits = |t: &usize| self.tables[*t].over.is_none() && (self.tables[*t].answered.is_some() || self.asked_at(*t).is_none());
+                    let stuck: Vec<usize> = (0..self.tables.len()).filter(waits).collect();
+                    if replies == 0 && stuck.is_empty() {
                         return Ok(());
                     }
-                    if start.elapsed() > most {
-                        return Err(format!("after {most:.1?} there is no reply to {replies} requests, and nobody is asked next in {moves} games"));
+                    if Instant::now() > until {
+                        return Err(format!("there is no reply to {replies} requests, and nobody is asked anything in these games: {stuck:?}"));
                     }
                     let late = std::mem::take(&mut self.away);
                     late.into_iter().try_for_each(|a| self.follow_one(a.1))?;
@@ -663,15 +677,9 @@ impl Crowd {
             // The question stands, so no other is on its way.
             self.tables[Crowd::place(x.n).0].answered = None;
         }
+        let offered = was.as_ref().is_some_and(|x| self.bots.entry(x.n).or_default().is_offered(&x.ask, code, &r.error.words));
         match was {
-            // Not every word can be chosen, so one of those that can is said next.
-            Some(Said { n, ask, .. }) if ask.kind == Kind::KIND_WORD && code == Code::CODE_BAD_ANSWER => {
-                if r.error.words.is_empty() {
-                    self.wrong(format!("no word can be chosen: {}", ask.text));
-                }
-                self.bots.entry(n).or_default().words = r.error.words.clone();
-                self.open.insert(n);
-            }
+            Some(x) if offered => drop(self.open.insert(x.n)),
             // It was answered before the connection was gone.
             Some(_) if code == Code::CODE_TOO_LATE && self.report.redialled + self.report.resumed as u32 > 0 => {}
             // The router could not hand it on to an engine that has just gone down. It cuts the connection
@@ -679,7 +687,7 @@ impl Crowd {
             Some(_) if code == Code::CODE_AWAY => {}
             // It was on its way when the game was made again.
             Some(x) if code == Code::CODE_TOO_LATE && x.stream != self.stream(x.n) => {}
-            Some(Said { ask, picks, .. }) => self.wrong(format!("{code:?} for {:?} {} with {picks:?}: {}", ask.kind, ask.text, r.error.text)),
+            Some(Said { ask, picks, .. }) => self.wrong(refused(&ask, &picks, code, &r.error.text)),
             None => self.wrong(format!("{code:?}: {}", r.error.text)),
         }
         Ok(())
@@ -841,6 +849,11 @@ pub fn listen(addr: &str, game: &str, key: &str, raw: bool) -> Res<()> {
     Ok(())
 }
 
+/// What there is to say of an answer that is refused.
+fn refused(ask: &Ask, picks: &[Pick], code: Code, why: &str) -> String {
+    format!("{code:?} for {:?} {} with {picks:?}: {why}", ask.kind, ask.text)
+}
+
 /// One game played as fast as it goes, on this thread and without a wire: how many answers, how long
 /// that took and how many bytes were sent. Everyone at the table follows it, and nobody else.
 pub fn bench(prog: &std::sync::Arc<crate::vm::program::Program>, start: &crate::diary::Start, seed: u64, most: u64, until: Instant, profile: bool) -> Res<(u64, Duration, u64, crate::live::Live)> {
@@ -862,27 +875,28 @@ pub fn bench(prog: &std::sync::Arc<crate::vm::program::Program>, start: &crate::
     let at = Instant::now();
     live.start();
     took += at.elapsed();
-    while !live.is_over() && answers < most && Instant::now() < until {
+    loop {
+        // Also what the last answer led to.
         for b in std::mem::take(&mut *sent.lock().unwrap()) {
             bytes += b.len() as u64;
             let Some(packet::What::Update(u)) = Packet::decode_from_slice(&b[4..]).unwrap().what else { continue };
             seats[u.game as usize - 1].1.take(&u);
         }
+        if live.is_over() || answers >= most || Instant::now() >= until {
+            break;
+        }
         let Some((i, a)) = seats.iter().enumerate().find_map(|(i, s)| Some((i, s.1.ask.clone()?))) else { break };
         let (bot, view) = &mut seats[i];
         let picks = bot.picks(view, &a, &mut rng);
         view.ask = None;
+        let x = proto::Answer { q: a.q, picks, ..Default::default() };
         let at = Instant::now();
-        let done = live.pick(i, &proto::Answer { q: a.q, picks, ..Default::default() }, || {});
+        let done = live.pick(i, &x, || {});
         took += at.elapsed();
-        let Err(no) = done else {
-            answers += 1;
-            continue;
-        };
-        // Not every word can be chosen, so one of those that can is said next.
-        (bot.words, view.ask) = (no.words, Some(a));
-        if bot.same > 20 {
-            return Err(format!("no answer is taken any more: {}", no.text));
+        match done {
+            Ok(()) => answers += 1,
+            Err(no) if bot.is_offered(&a, no.code, &no.words) => view.ask = Some(a),
+            Err(no) => return Err(refused(&a, &x.picks, no.code, &no.text)),
         }
     }
     Ok((answers, took, bytes, live))
@@ -905,6 +919,8 @@ mod tests {
         /// The usual, but it takes this long.
         Late(Duration),
         Refuse(Code),
+        /// The answer, for the word in it, and this one would do.
+        Offer(&'static str),
         /// Of a game that somebody follows or answers in, that it is over.
         End(&'static str),
         /// One question in that game.
@@ -949,6 +965,7 @@ mod tests {
                         }
                         (Some(Odd::Late(long)), _) => std::thread::sleep(long),
                         (Some(Odd::Refuse(code)), _) => to.error = proto::Error { code: code.into(), text: format!("{code:?}"), ..Default::default() }.into(),
+                        (Some(Odd::Offer(word)), _) => to.error = proto::Error { code: Code::CODE_BAD_ANSWER.into(), words: vec![word.into()], ..Default::default() }.into(),
                         (_, What::Hello(_)) => to.what = Some(proto::Welcome::default().into()),
                         (_, What::Start(x)) => to.what = Some(proto::Started { game: x.name.clone(), keys: vec!["one".into(), "two".into()], ..Default::default() }.into()),
                         (_, What::Stop(x)) => stopped.push(x.game.clone()),
@@ -1132,6 +1149,26 @@ mod tests {
     }
 
     #[test]
+    fn a_game_where_nobody_is_asked_anything_is_not_at_rest() {
+        // The first ends at once. It is the same for whoever has just dialed again.
+        let (at, engine) = engine(2, |_| None);
+        let mut c = Crowd::sit(&at, "", &[two(), two()], 1).unwrap();
+        for again in [false, true] {
+            if again {
+                c.again().unwrap();
+            }
+            // Until every reply is there.
+            while c.tables[0].over.is_none() || !c.is_following() {
+                c.play(Duration::from_millis(20), false).unwrap();
+            }
+            let hangs = c.settle_by(Instant::now()).unwrap_err();
+            assert!(hangs.contains("no reply to 0 requests") && hangs.contains("these games: [1]"), "{hangs}");
+        }
+        drop(c);
+        engine.join().unwrap();
+    }
+
+    #[test]
     fn nobody_waits_for_the_next_question_while_the_last_one_stands() {
         for kind in [Kind::KIND_WORD, Kind::KIND_PRIORITY] {
             let (at, engine) = engine(1, move |r| match r {
@@ -1144,6 +1181,29 @@ mod tests {
             let start = Instant::now();
             c.settle().unwrap();
             assert!(start.elapsed() < Duration::from_secs(60) && c.report.answers == 0 && !c.last.is_empty(), "{kind:?} {:?} {:?}", start.elapsed(), c.report);
+            drop(c);
+            engine.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_word_that_is_offered_is_said_next_and_any_other_refusal_is_an_error() {
+        // And so is it if that word is refused as well.
+        for (kind, taken) in [(Kind::KIND_WORD, true), (Kind::KIND_WORD, false), (Kind::KIND_PRIORITY, false)] {
+            let (at, engine) = engine(1, move |r| match r {
+                What::Follow(_) => Some(Odd::Ask(kind)),
+                What::Answer(x) if taken && x.picks.first().is_some_and(|p| p.text == "Karn") => Some(Odd::End("one has won")),
+                What::Answer(_) => Some(Odd::Offer("Karn")),
+                _ => None,
+            });
+            let mut c = Crowd::sit(&at, "", &[two()], 1).unwrap();
+            let start = Instant::now();
+            while c.tables[0].over.is_none() && c.report.errors.is_empty() && start.elapsed() < Duration::from_secs(60) {
+                c.play(Duration::from_millis(50), true).unwrap();
+            }
+            assert!(c.tables[0].over.is_some() == taken && c.report.errors.is_empty() == taken, "{kind:?} {:?}", c.report);
+            // Only a question for a word is answered again.
+            assert_eq!(c.bots.values().any(|b| b.same > 0), kind == Kind::KIND_WORD);
             drop(c);
             engine.join().unwrap();
         }
