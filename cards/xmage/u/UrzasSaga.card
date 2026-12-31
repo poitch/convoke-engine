@@ -1,0 +1,14 @@
+card([enchantment, land])
+  subtype(urzas)
+  subtype(saga)
+  ability(saga)
+    chapter(chapter_i, gain_ability(tap_for_colorless, custom) with [says("{this} gains \"{T}: Add {C}.\"")])
+    chapter(chapter_ii, gain_ability(activated(create(karn_construct), generic(2)) with [cost(tap)], custom) with [says("{this} gains \"{2}, {T}: Create a 0/0 colorless Construct artifact creature token with 'This creature gets +1/+1 for each artifact you control.'\"")])
+    chapter(chapter_iii, search_onto_battlefield(card_in_library(what: artifact_cards_called("artifact card with mana cost {0} or {1}") with [has(part1)])))
+
+part1 = test
+  single
+  on test
+    give shared1.includes(joined("", it.cost_symbols()))
+
+shared1 = list(["{0}", "{1}"])

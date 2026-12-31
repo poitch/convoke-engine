@@ -1,0 +1,27 @@
+card([enchantment], {1}{B})
+  watching_ability(static(part1()), watch_first_draws)
+
+part1 = instead(while_on_battlefield, benefit, yes)
+  reads("If a player would draw a card except the first one they draw in each of their draw steps, that player discards a card instead. If the player discards a card this way, they draw a card. If the player doesn't discard a card this way, they mill a card")
+  on looks_at
+    give event.kind() == event_type.draw_card
+  on applies
+    if game.is_active(event.player_id()) and game.phase().step().kind() == step.draw
+      a: first_draws = game.state().watcher(type first_draws)
+      if a != nothing and a.drawn(event.player_id()) > 0
+        give yes
+    else
+      give yes
+    give no
+  on replace
+    a: player = game.player(event.player_id())
+    if a != nothing
+      if a.hand().is_empty()
+        b: effect = mill(1)
+        b.points_to(just(event.player_id()))
+        b.do(game, source)
+        give yes
+      else
+        a.discard(1, no, no, source, game)
+        give no
+    give no

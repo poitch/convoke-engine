@@ -1,0 +1,2 @@
+card([enchantment], {2}{R})
+  ability(static(nonbasic_lands_are_mountains))

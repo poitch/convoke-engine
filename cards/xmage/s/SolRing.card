@@ -1,0 +1,2 @@
+card([artifact], {1})
+  ability(mana_ability(colorless(2), tap))

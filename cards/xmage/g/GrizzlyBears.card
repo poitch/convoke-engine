@@ -1,0 +1,4 @@
+card([creature], {1}{G})
+  subtype(bear)
+  power(2)
+  toughness(2)

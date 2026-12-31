@@ -1,0 +1,286 @@
+//! From Java's syntax to the tree, with the names of locals and fields taken away.
+use super::lib::Names;
+use super::tree::*;
+use crate::java::ast::*;
+use crate::java::sym::{intern, Sym};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+/// What names mean in some place of a file.
+#[derive(Clone)]
+pub struct Scope {
+    names: Arc<Names>,
+    locals: Vec<(Sym, String)>,
+    /// How many locals have had a name so far.
+    given: usize,
+    /// The class's own fields, and its constants with the class they are in.
+    pub fields: HashMap<Sym, String>,
+    pub consts: HashMap<Sym, String>,
+    /// Classes inside those that this one is built on, which it can name by themselves.
+    pub near: HashMap<String, String>,
+    /// The locals around a class that is made in the middle of an expression.
+    pub around: HashSet<Sym>,
+    /// Those classes, with what was around them. They have no names of their own, so they get one here.
+    pub made: Arc<Mutex<Vec<Made>>>,
+}
+pub struct Made {
+    pub decl: Arc<ClassDecl>,
+    pub around: HashSet<Sym>,
+}
+impl Scope {
+    pub fn new(names: Arc<Names>) -> Scope {
+        Scope { names, locals: vec![], given: 0, fields: Default::default(), consts: Default::default(), near: Default::default(), around: Default::default(), made: Default::default() }
+    }
+    pub fn bind(&mut self, n: Sym, to: &str) {
+        self.locals.push((n, to.into()));
+    }
+    /// A new local. They are a, b, c and so on in the order they come up, whatever they are called there.
+    pub fn local(&mut self, n: Sym) -> String {
+        let to = letter(self.given);
+        self.given += 1;
+        self.bind(n, &to);
+        to
+    }
+    pub fn class(&self, n: Sym) -> String {
+        let n = self.names.class(n.str());
+        self.near.get(&n).cloned().unwrap_or(n)
+    }
+    pub fn ty(&self, t: &Ty) -> String {
+        self.class(t.name) + &"[]".repeat(t.dims as usize)
+    }
+    fn look(&self, n: Sym) -> X {
+        if let Some((_, to)) = self.locals.iter().rev().find(|l| l.0 == n) {
+            return X::Var(to.clone());
+        }
+        if let Some(to) = self.fields.get(&n) {
+            return X::Var(to.clone());
+        }
+        if let Some(c) = self.consts.get(&n).or_else(|| self.names.statics.get(&n)) {
+            return X::Get(Box::new(X::Class(c.clone())), n.to_string());
+        }
+        match self.names.own.contains(&n) || n.str().starts_with(|c: char| c.is_ascii_uppercase()) {
+            true => X::Class(self.class(n)),
+            false => X::Get(Box::new(X::var("this")), n.to_string()),
+        }
+    }
+}
+pub fn letter(n: usize) -> String {
+    let l = (b'a' + (n % 26) as u8) as char;
+    if n < 26 { l.to_string() } else { format!("{l}{}", n / 26) }
+}
+
+pub fn expr(e: &Expr, sc: &mut Scope) -> R<X> {
+    let bx = |x: X| Box::new(x);
+    Ok(match &e.k {
+        E::Null => X::Null,
+        E::Bool(b) => X::Bool(*b),
+        E::Int(i) => X::Int(*i as i64),
+        E::Long(i) => X::Long(*i),
+        E::Dbl(d) => X::Dbl(format!("{d:?}")),
+        E::Char(c) => X::Char(*c),
+        E::Str(s) => X::Str(s.to_string()),
+        E::This => X::var("this"),
+        E::Super => X::var("super"),
+        E::Name(n) if sc.around.contains(n) && !sc.fields.contains_key(n) && !sc.locals.iter().any(|l| l.0 == *n) => {
+            return Err(format!("a class made in the middle of an expression that uses the {n} around it"))
+        }
+        E::Name(n) => sc.look(*n),
+        E::Field(o, n) => match expr(o, sc)? {
+            X::Var(v) if v == "this" => match sc.fields.get(n) {
+                Some(to) => X::Var(to.clone()),
+                None if sc.consts.contains_key(n) => X::Get(bx(X::Class(sc.consts[n].clone())), n.to_string()),
+                None => X::Get(bx(X::var("this")), n.to_string()),
+            },
+            // A class by its whole name.
+            o if n.str().starts_with(|c: char| c.is_ascii_uppercase()) && package(&o) => X::Class(n.to_string()),
+            o => X::Get(bx(o), n.to_string()),
+        },
+        E::Call(on, n, v) => {
+            let on = match on {
+                Some(o) => expr(o, sc)?,
+                None => match sc.names.statics.get(n) {
+                    Some(c) => X::Class(c.clone()),
+                    None => X::var("this"),
+                },
+            };
+            X::Call(bx(on), n.to_string(), exprs(v, sc)?)
+        }
+        E::New(None, t, v, None) => X::New(sc.class(t.name), exprs(v, sc)?),
+        E::New(None, _, v, Some(c)) if v.is_empty() => {
+            let mut decl = (**c).clone();
+            let mut made = sc.made.lock().unwrap();
+            decl.name = intern(&format!("Made{}", made.len() + 1));
+            let n = decl.name.to_string();
+            made.push(Made { decl: Arc::new(decl), around: sc.around.iter().copied().chain(sc.locals.iter().map(|l| l.0)).collect() });
+            X::New(n, vec![])
+        }
+        E::New(..) => return Err("a class made in the middle of an expression, from something".into()),
+        E::NewArray(..) => return Err("an array of a certain size".into()),
+        E::ArrayLit(t, v) => X::Array(sc.ty(t), exprs(v, sc)?),
+        E::Index(a, i) => X::At(bx(expr(a, sc)?), bx(expr(i, sc)?)),
+        E::Un(o, a) => match (*o, expr(a, sc)?) {
+            ("-", X::Int(i)) => X::Int(-i),
+            ("+", a) => a,
+            (o, a) => X::Un(o.into(), bx(a)),
+        },
+        E::IncDec(o, new, a) => X::Step(o.to_string(), *new, bx(expr(a, sc)?)),
+        E::Bin(o, l, r) => match (*o, expr(l, sc)?, expr(r, sc)?) {
+            ("+", X::Str(l), X::Str(r)) => X::Str(l + &r),
+            ("+", X::Bin(o, l, m), X::Str(r)) if o == "+" && matches!(*m, X::Str(_)) => {
+                let X::Str(m) = *m else { unreachable!() };
+                X::Bin(o, l, bx(X::Str(m + &r)))
+            }
+            (o, l, r) => X::Bin(o.into(), bx(l), bx(r)),
+        },
+        E::Assign(o, l, r) => X::Set(o.to_string(), bx(expr(l, sc)?), bx(expr(r, sc)?)),
+        E::Cond(c, y, n) => X::If(bx(expr(c, sc)?), bx(expr(y, sc)?), bx(expr(n, sc)?)),
+        E::Cast(t, a) => X::As(sc.ty(t), bx(expr(a, sc)?)),
+        E::InstanceOf(a, t) => X::Is(bx(expr(a, sc)?), sc.ty(t)),
+        E::Lambda(p, body) => {
+            let depth = sc.locals.len();
+            let p = p.iter().map(|(n, _)| sc.local(*n)).collect();
+            let body = match &**body {
+                LambdaBody::Expr(e) => vec![St::Give(Some(expr(e, sc)?))],
+                LambdaBody::Block(b) => stmts(b, sc)?,
+            };
+            sc.locals.truncate(depth);
+            X::Fn(p, body)
+        }
+        E::MethodRef(a, n) => X::Ref(bx(expr(a, sc)?), n.to_string()),
+        E::TypeRef(t) => X::Class(sc.ty(t)),
+        E::ClassLit(t) => X::Of(sc.ty(t)),
+    })
+}
+/// Whether this is `mage.abilities` or the like.
+fn package(x: &X) -> bool {
+    match x {
+        X::Get(on, n) if **on == X::var("this") => ["mage", "java", "convoke"].contains(&n.as_str()),
+        X::Get(on, _) => package(on),
+        _ => false,
+    }
+}
+fn exprs(v: &[Expr], sc: &mut Scope) -> R<Vec<X>> {
+    v.iter().map(|e| expr(e, sc)).collect()
+}
+
+/// A block, whose locals end with it.
+pub fn stmts(v: &[Stmt], sc: &mut Scope) -> R<Vec<St>> {
+    let depth = sc.locals.len();
+    let mut out = vec![];
+    for s in v {
+        stmt(s, sc, &mut out)?;
+    }
+    sc.locals.truncate(depth);
+    Ok(out)
+}
+fn one(s: &Stmt, sc: &mut Scope) -> R<Vec<St>> {
+    match s {
+        Stmt::Block(b) => stmts(b, sc),
+        s => stmts(std::slice::from_ref(s), sc),
+    }
+}
+/// Whether there is a way out of the switch that these statements are in.
+fn breaks(b: &[St]) -> bool {
+    b.iter().any(|s| matches!(s, St::Break) || matches!(s, St::If(_, y, n) if breaks(y) || breaks(n)))
+}
+/// Whether nothing after these statements is ever reached.
+fn ends(b: &[St]) -> bool {
+    match b.last() {
+        Some(St::Give(_) | St::Next | St::Throw(_)) => true,
+        Some(St::If(_, y, n)) => ends(y) && ends(n),
+        Some(St::Switch(_, arms)) => arms.last().is_some_and(|a| a.0.is_empty()) && arms.iter().all(|a| ends(&a.1) && !breaks(&a.1)),
+        _ => false,
+    }
+}
+fn stmt(s: &Stmt, sc: &mut Scope, out: &mut Vec<St>) -> R<()> {
+    out.push(match s {
+        Stmt::Empty => return Ok(()),
+        Stmt::Block(b) => {
+            let mut inside = stmts(b, sc)?;
+            out.append(&mut inside);
+            return Ok(());
+        }
+        Stmt::Local(t, vars) => {
+            for (n, x) in vars {
+                let x = x.as_ref().map(|x| expr(x, sc)).transpose()?;
+                let ty = sc.ty(t);
+                out.push(St::Let(sc.local(*n), ty, x));
+            }
+            return Ok(());
+        }
+        Stmt::Expr(e) => St::Do(expr(e, sc)?),
+        Stmt::If(c, y, n) => St::If(expr(c, sc)?, one(y, sc)?, n.as_ref().map_or(Ok(vec![]), |n| one(n, sc))?),
+        Stmt::Each(t, n, x, b) => {
+            let x = expr(x, sc)?;
+            let (ty, depth) = (sc.ty(t), sc.locals.len());
+            let n = sc.local(*n);
+            let b = one(b, sc)?;
+            sc.locals.truncate(depth);
+            St::Each(n, ty, x, b)
+        }
+        Stmt::While(c, b) => St::While(expr(c, sc)?, one(b, sc)?),
+        Stmt::Do(b, c) => St::Until(one(b, sc)?, expr(c, sc)?),
+        Stmt::For(i, c, u, b) => {
+            let depth = sc.locals.len();
+            let mut init = vec![];
+            i.iter().try_for_each(|s| stmt(s, sc, &mut init))?;
+            let f = St::For(init, c.as_ref().map(|c| expr(c, sc)).transpose()?, exprs(u, sc)?, one(b, sc)?);
+            sc.locals.truncate(depth);
+            f
+        }
+        Stmt::Return(x) => St::Give(x.as_ref().map(|x| expr(x, sc)).transpose()?),
+        Stmt::Break(None) => St::Break,
+        Stmt::Continue(None) => St::Next,
+        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Label(..) => return Err("a jump to a label".into()),
+        Stmt::Throw(x) => St::Throw(expr(x, sc)?),
+        Stmt::Switch(x, arms) => {
+            let x = expr(x, sc)?;
+            let (mut out, mut others, mut labels, mut open): (Vec<(Vec<X>, Vec<St>)>, _, _, _) = (vec![], None, vec![], false);
+            // Which ones go on into the next.
+            let (mut on, mut others_on) = (HashSet::new(), None);
+            // Before which one of the rest the one without a value stands.
+            let mut others_at = None;
+            for (i, (l, b)) in arms.iter().enumerate() {
+                open |= l.is_empty() || l.iter().any(|l| l.is_none());
+                let label = |l: &Expr| match &l.k {
+                    E::Name(n) if sc.consts.contains_key(n) => Ok(sc.look(*n)),
+                    // A value goes by its name alone, since what is asked about says of which enum it is.
+                    E::Name(n) => Ok(X::Var(n.to_string())),
+                    _ => expr(l, sc),
+                };
+                labels.extend(l.iter().flatten().map(label).collect::<R<Vec<_>>>()?);
+                if b.is_empty() && i + 1 < arms.len() {
+                    continue;
+                }
+                let mut b = stmts(b, sc)?;
+                match b.last() {
+                    Some(St::Break) => drop(b.pop()),
+                    _ if i + 1 == arms.len() || ends(&b) => {}
+                    _ if open => others_on = Some(out.len()),
+                    _ => drop(on.insert(out.len())),
+                }
+                match std::mem::take(&mut open) {
+                    true => (others, labels, others_at) = (Some(b), vec![], Some(out.len())),
+                    false => out.push((std::mem::take(&mut labels), b)),
+                }
+            }
+            // What goes on into the next does what that does too.
+            for i in (0..=out.len()).rev() {
+                if on.contains(&i) {
+                    let last = out.len() == i + 1 || others_at == Some(i + 1);
+                    let more = if last { others.clone().unwrap_or_default() } else { out[i + 1].1.clone() };
+                    out[i].1.extend(more);
+                }
+                if others_on == Some(i) {
+                    let more = out.get(i).map_or(vec![], |a| a.1.clone());
+                    others.iter_mut().for_each(|b: &mut Vec<St>| b.extend(more.clone()));
+                }
+            }
+            out.extend(others.map(|b| (vec![], b)));
+            St::Switch(x, out)
+        }
+        Stmt::Try { .. } => return Err("a try".into()),
+        Stmt::Class(_) => return Err("a class inside a method".into()),
+    });
+    Ok(())
+}

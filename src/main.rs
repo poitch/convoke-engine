@@ -101,6 +101,7 @@ usage: convoke-engine <command>. `<deck>...` is the files of decks, or --random 
   bench <deck>... [--new] [--answers n] [--secs n] [--seed n] [--ai n] [--skill n] [--think n] [--profile]
   test [name part]... [--part i/n] [--known file] [--out file] [--again file] [--threads n] [--secs n] [--each secs] [--groups n] [--lines n] [--notes n]
   cards [name part]...
+  convert [name]... [--add] [--check] [--out dir] [--words dir] [--java] [--quiet]
   check [package]...
   natives [--against file]
   parse <dir>...
@@ -117,6 +118,7 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("parse") => parse_all(&args[1..]),
         Some("cards") => cards(&args[1..]),
+        Some("convert") => done(deep(|| convert(&args[1..]))),
         Some("play") => play(&args[1..]),
         Some("games") => games(&args[1..]),
         Some("test") => test(&args[1..]),
@@ -688,6 +690,141 @@ fn parse_all(dirs: &[String]) {
     std::process::exit((bad > 0 || files.is_empty()) as i32);
 }
 
+/// Writes our definitions of XMage's cards, or says what they still need a word for.
+fn convert(args: &[String]) -> Result<(), String> {
+    use convoke_engine::own::{definitions, lib::Lib, tool, words, Definitions};
+    let f = Flags::new(args, &["--words", "--out"], &["--add", "--java", "--check", "--quiet"]);
+    let prog = Program::with(&roots(), Default::default());
+    let lib = Lib::new(&prog);
+    let mut files: Vec<(String, PathBuf)> = prog.source_files().map(|(c, p)| (c.to_string(), p.clone())).filter(|(c, _)| c.starts_with("mage.cards.") && c.matches('.').count() == 3 && c.split('.').nth(2).is_some_and(|l| l.len() == 1)).collect();
+    let is = |c: &str, name: &String| c.rsplit('.').next() == Some(name);
+    if let Some(n) = f.names.iter().find(|n| !files.iter().any(|(c, _)| is(c, n))) {
+        return Err(format!("XMage has no class {n} for a card"));
+    }
+    files.retain(|(c, _)| f.names.is_empty() || f.names.iter().any(|n| is(c, n)));
+    files.sort();
+    let dir = PathBuf::from(f.text("--words").unwrap_or("cards".into()));
+    let file = |n: &str| disk::read(&dir.join(n)).map_err(|e| format!("{}: {e}", dir.join(n).display())).map(Option::unwrap_or_default);
+    let (first, mut more) = (file("words.txt")?, file("more-words.txt")?);
+    let unmended = std::sync::Mutex::new(BTreeMap::new());
+    // Every card is looked at by itself.
+    let each = |to: &(dyn Fn(&str, &str) + Sync)| {
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let work = || while let Some((c, p)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if talk().trace {
+                        eprintln!("{c}");
+                    }
+                    match tool::mended(c, disk::text(p).unwrap_or_default()) {
+                        Ok(src) => to(c, &src),
+                        Err(e) => drop(unmended.lock().unwrap().insert(c.clone(), e)),
+                    }
+                };
+                std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, work).unwrap();
+            }
+        });
+    };
+    if f.has("--add") {
+        let was = tool::rows_of(&more).count();
+        let not;
+        (more, not) = tool::add(&lib, &first, &more, &each)?;
+        not.iter().for_each(|x| println!("! no way to name {x}"));
+        std::fs::write(dir.join("more-words.txt"), &more).map_err(|e| format!("{}: {e}", dir.display()))?;
+        println!("{} new words", tool::rows_of(&more).count() - was);
+    }
+    let table = words::keep(tool::words(&lib, &first, &more)?);
+    let done = std::sync::Mutex::new(BTreeMap::new());
+    each(&|c, src| {
+        let one = tool::one(&lib, table, c, src);
+        done.lock().unwrap().insert(c.to_string(), one);
+    });
+    let mut good = Definitions::default();
+    let mut done = done.into_inner().unwrap();
+    done.extend(std::mem::take(&mut *unmended.lock().unwrap()).into_iter().map(|(c, why)| (c, Err(why))));
+    for (c, r) in done {
+        if let Err(e) = &r {
+            println!("! {c}: {e}");
+        }
+        if let Some(dir) = f.text("--out") {
+            if tool::keep(Path::new(&dir), &c, r.as_ref().ok().map(|r| r.0.as_str()))? {
+                println!("the definition of {c} is gone from {dir}");
+            }
+        }
+        let Ok((out, java)) = r else { continue };
+        if !f.has("--quiet") {
+            println!("== {c}\n{out}");
+        }
+        if f.has("--java") {
+            println!("{java}");
+        }
+        good.insert(intern(&c), out.into());
+    }
+    println!("{} of {} cards", good.len(), files.len());
+    if good.is_empty() {
+        return Err("there is nothing to show for it".into());
+    }
+    if !f.has("--check") {
+        return Ok(());
+    }
+    let mut played = definitions();
+    played.retain(|c, _| f.names.is_empty() || f.names.iter().any(|n| is(c.str(), n)));
+    let behind = tool::behind(&played, &good);
+    behind.iter().for_each(|b| println!("! {b}"));
+    let same = compare(&prog, good);
+    if behind.is_empty() {
+        return same;
+    }
+    same.err().iter().for_each(|e| println!("{e}"));
+    Err(format!("{} of the definitions that are played have to be written again", behind.len()))
+}
+/// Builds cards from XMage's Java and from our definitions, and looks whether anything about them differs.
+fn compare(theirs: &Arc<Program>, own: convoke_engine::own::Definitions) -> Result<(), String> {
+    use convoke_engine::own::same::look;
+    let mut names: Vec<_> = own.keys().map(|k| k.str()).collect();
+    names.sort();
+    let ours = Program::with(&roots(), own);
+    let (next, bad) = (AtomicUsize::new(0), std::sync::Mutex::new(vec![]));
+    let work = || {
+        let (mut a, mut b) = (Vm::new(theirs.clone()), Vm::new(ours.clone()));
+        while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
+            let one = |vm: &mut Vm| {
+                // Each begins with nothing there, or a long run would fill the memory.
+                *vm = Vm::new(vm.prog.clone());
+                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let card = made(vm, name).map_err(|e| vm.describe(&e))?;
+                    look(vm, name, &card)
+                }));
+                made.unwrap_or_else(|e| Err(panicked(e)))
+            };
+            let how = match (one(&mut a), one(&mut b)) {
+                (Ok(a), Ok(b)) => a.differs(&b).map(|how| {
+                    if talk().trace {
+                        eprintln!("== {name}, XMage's\n{}\n== {name}, ours\n{}", a.text, b.text);
+                    }
+                    format!("is another card. XMage's and ours: {how}")
+                }),
+                (Err(e), _) => Some(format!("cannot be built from XMage's Java: {}", e.lines().next().unwrap_or_default())),
+                (_, Err(e)) => Some(format!("cannot be built from our definition: {}", e.lines().next().unwrap_or_default())),
+            };
+            bad.lock().unwrap().extend(how.map(|how| format!("! {name} {how}")));
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, work).unwrap();
+        }
+    });
+    let mut bad = bad.into_inner().unwrap();
+    bad.sort();
+    bad.iter().for_each(|b| println!("{b}"));
+    let same = format!("{} of {} cards are the same as XMage's", names.len() - bad.len(), names.len());
+    if !bad.is_empty() {
+        return Err(same);
+    }
+    println!("{same}");
+    Ok(())
+}
 /// Builds every card, and copies it, by running its own constructor.
 fn cards(args: &[String]) {
     let wanted = Flags::new(args, &[], &[]).names;
@@ -763,6 +900,12 @@ fn cards(args: &[String]) {
 }
 
 fn build(vm: &mut Vm, class: &str) -> Result<(), Exc> {
+    let card = made(vm, class)?;
+    vm.call(&card, intern("copy"), &[])?;
+    Ok(())
+}
+/// A card of this class, as it was first printed.
+fn made(vm: &mut Vm, class: &str) -> Result<V, Exc> {
     let p = vm.prog.clone();
     let Some(cls) = p.find(intern(class)) else { return Err(vm.fatal("no such class")) };
     let all = p.data.cards();
@@ -770,9 +913,7 @@ fn build(vm: &mut Vm, class: &str) -> Result<(), Exc> {
     let rarity = host::constant(vm, "mage.constants.Rarity", c.rarity.str())?;
     let info = host::make(vm, "mage.cards.CardSetInfo", &[V::str(&c.name), V::str(&all.sets[c.set as usize].code), V::str(&c.number), rarity])?;
     let owner = vm.uuid();
-    let card = vm.construct(cls, &[owner, info])?;
-    vm.call(&card, intern("copy"), &[])?;
-    Ok(())
+    vm.construct(cls, &[owner, info])
 }
 
 /// What a command was told: names first, such as those of files, and then flags. Whatever makes no sense

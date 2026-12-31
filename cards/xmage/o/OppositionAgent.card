@@ -1,0 +1,36 @@
+card([creature], {2}{B})
+  subtype(human)
+  subtype(rogue)
+  power(3)
+  toughness(2)
+  ability(flash)
+  ability(static(control_searching_opponents))
+  ability(static(part1(), all))
+
+part1 = instead(end_of_game, benefit, yes)
+  reads("While an opponent is searching their library, they exile each card they find. You may play those cards for as long as they remain exiled, and you may spend mana as though it were mana of any color to cast them")
+  on looks_at
+    give event.kind() == event_type.library_searched
+  on applies
+    a: permanent = game.permanent(source.source_id())
+    b: player = game.player(source.controller())
+    give a != nothing and b != nothing and game.opponent_of(b, event.player_id())
+  on replace
+    a: search_event = (event as search_event)
+    if not event.target_id().same_as(event.player_id())
+      give no
+    b: player = game.player(source.controller())
+    c: player = game.player(event.target_id())
+    if c == nothing or b == nothing
+      give no
+    e: set = a.searched().targets().stream().map((d) => c.library().card_in(d, game)).filter(is_there).collect(into_set)
+    if e.is_empty()
+      give no
+    c.move(e, exiled, source, game)
+    e.remove_if((f) => game.state().zone(f.id()) != zone.exiled)
+    if e.is_empty()
+      give no
+    e.each((g) => a.searched().remove(g.id()))
+    for h: card in e
+      let_play(game, source, h, no, end_of_game, yes, b.id(), nothing)
+    give no

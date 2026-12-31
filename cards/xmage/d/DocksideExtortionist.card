@@ -1,0 +1,16 @@
+card([creature], {1}{R})
+  subtype(goblin)
+  subtype(pirate)
+  power(1)
+  toughness(2)
+  ability(when_enters(create(treasure, part1)))
+    hint(shown("Artifacts and enchantments your opponents control", part1))
+
+part1 = number
+  single
+  on count
+    give game.opponents(source.controller()).stream().map_to_numbers((a) => game.battlefield().all_active(artifact_or_enchantment, a, game).how_many()).sum()
+  on message
+    give "the number of artifacts and enchantments your opponents control"
+  on text
+    give "X"

@@ -1,0 +1,6 @@
+card([artifact], {6})
+  supertype(legendary)
+  ability(activated(control_next_turn, generic(4)))
+    cost(tap)
+    cost(sacrifice)
+    target(target_player)

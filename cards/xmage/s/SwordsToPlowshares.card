@@ -1,0 +1,4 @@
+card([instant], {W})
+  spell
+    effect(exile_and_gain_power_as_life)
+    target(target_creature)

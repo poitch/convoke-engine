@@ -1,0 +1,7 @@
+card([creature], {4}{U})
+  subtype(elemental)
+  power(2)
+  toughness(2)
+  ability(flying)
+  ability(when_enters(draw(2)))
+  ability(evoke(pay({2}{U})))

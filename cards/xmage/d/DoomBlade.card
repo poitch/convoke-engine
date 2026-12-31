@@ -1,0 +1,4 @@
+card([instant], {1}{B})
+  spell
+    effect(destroy)
+    target(target_permanent(what: nonblack_creature))

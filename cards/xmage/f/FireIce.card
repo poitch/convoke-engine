@@ -1,0 +1,11 @@
+split_card([instant], {1}{R}, {1}{U})
+  left
+    spell
+      effect(divided_damage)
+      target(any_targets_dividing(2))
+  right
+    spell
+      effect(tap_target)
+      effect(draw(1))
+        joined_by("<br>")
+      target(target_permanent)

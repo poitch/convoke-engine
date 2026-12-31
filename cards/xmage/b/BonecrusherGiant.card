@@ -1,0 +1,12 @@
+adventure_card([creature], {2}{R}, "Stomp", [instant], {1}{R})
+  subtype(giant)
+  power(4)
+  toughness(3)
+  ability(when_targeted(damage(2) with [target_called("that spell's controller")], a_spell, player))
+    says_it(no)
+  adventure
+    spell
+      effect(unpreventable(end_of_turn))
+      effect(damage(2))
+      target(any_target)
+  adventure_done

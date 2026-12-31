@@ -1,0 +1,369 @@
+//! Words for what has none yet. The tool writes these itself, named after XMage's own, so that a new class or
+//! method does not keep a card from being converted. A better word that somebody writes takes their place.
+use super::java::text as java;
+use super::lib::Lib;
+use super::text;
+use super::tree::*;
+use super::words::Words;
+use crate::java::ast::Kind;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// `drawCard`, `DrawCard` and `DRAW_CARD` as `draw_card`.
+pub fn snake(n: &str) -> String {
+    let c: Vec<char> = n.chars().collect();
+    let mut out = String::new();
+    for (i, x) in c.iter().enumerate() {
+        let starts = x.is_ascii_uppercase() && i > 0 && (c[i - 1].is_ascii_lowercase() || c[i - 1].is_ascii_digit() || c[i - 1].is_ascii_uppercase() && c.get(i + 1).is_some_and(|c| c.is_ascii_lowercase()));
+        if starts && !out.ends_with('_') {
+            out.push('_');
+        }
+        out.push(if x.is_ascii_alphanumeric() { x.to_ascii_lowercase() } else { '_' });
+    }
+    out
+}
+
+/// What was seen in one place of something: it decides what belongs there.
+#[derive(Default)]
+struct Seen {
+    enums: BTreeSet<String>,
+    /// A number made into a value, and a bare one.
+    value: bool,
+    int: bool,
+    other: bool,
+}
+impl Seen {
+    fn see(&mut self, x: &X) {
+        match x {
+            X::Get(c, _) if matches!(**c, X::Class(_)) => {
+                let X::Class(c) = &**c else { unreachable!() };
+                self.enums.insert(c.clone());
+            }
+            X::Call(c, n, v) if **c == X::Class("StaticValue".into()) && n == "get" && matches!(v.as_slice(), [X::Int(_)]) => self.value = true,
+            X::Int(_) => (self.int, self.other) = (true, true),
+            X::New(..) | X::Str(_) => self.other = true,
+            _ => {}
+        }
+    }
+}
+struct Need {
+    /// `word`, `dot` and so on, and its Java with a hole for everything that can differ.
+    sort: &'static str,
+    java: X,
+    /// What it could be called, the best first.
+    names: Vec<String>,
+    params: Vec<String>,
+    /// What is usual for each, if XMage has a shorter way to say it.
+    usual: Vec<Option<X>>,
+    seen: Vec<Seen>,
+}
+#[derive(Default)]
+pub struct Needs {
+    rows: BTreeMap<(usize, String), Need>,
+    enums: BTreeSet<String>,
+    types: BTreeSet<String>,
+    ons: BTreeSet<String>,
+    /// What there is no way to name.
+    pub not: BTreeSet<String>,
+}
+const HOLES: &str = "$$";
+
+impl Needs {
+    /// Takes in something that had no word.
+    pub fn add(&mut self, lib: &Lib, x: &X) {
+        let (sort, x) = match x {
+            X::With(x, _) => ("make", &**x),
+            X::Of(t) => {
+                self.types.insert(t.clone());
+                return;
+            }
+            X::Is(_, m) => {
+                self.ons.insert(m.clone());
+                return;
+            }
+            x => ("word", x),
+        };
+        let mut args: Vec<X> = vec![];
+        let hole = |args: &mut Vec<X>, v: &[X]| -> Vec<X> {
+            v.iter()
+                .map(|x| {
+                    args.push(x.clone());
+                    X::Hole(format!("{}", args.len() - 1))
+                })
+                .collect()
+        };
+        let list = |n: usize| (0..n).map(|i| if n == 1 { "x".into() } else { format!("x{}", i + 1) }).collect::<Vec<String>>();
+        let (sort, java, names, params) = match x {
+            X::New(c, v) => {
+                let params = lib.params(c, "<init>", v.len()).unwrap_or_else(|| list(v.len()));
+                (sort, X::New(c.clone(), hole(&mut args, v)), vec![snake(c)], params)
+            }
+            X::Array(c, v) => {
+                args = v.clone();
+                ("word", X::Array(c.clone(), vec![X::Rest("0".into())]), vec![snake(c) + "_array"], vec!["of".into()])
+            }
+            X::Get(c, n) if matches!(**c, X::Class(_)) => {
+                let X::Class(c) = &**c else { unreachable!() };
+                let of = lib.class(c);
+                if of.as_ref().is_some_and(|k| k.0.kind == Kind::Enum && k.0.consts.iter().any(|e| e.name.str() == n) && k.0.consts.len() > 1) {
+                    self.enums.insert(c.clone());
+                    return;
+                }
+                let names = match n.as_str() {
+                    "instance" => vec![snake(c)],
+                    n if c == "StaticFilters" => vec![snake(n)],
+                    n => vec![format!("{}_{}", snake(c), snake(n))],
+                };
+                ("word", x.clone(), names, vec![])
+            }
+            X::Call(c, n, v) if matches!(**c, X::Class(_)) && !v.contains(&X::var("$")) => {
+                let X::Class(k) = &**c else { unreachable!() };
+                let name = if n == "getInstance" { snake(k) } else { format!("{}_{}", snake(k), snake(n)) };
+                let params = lib.params(k, n, v.len()).unwrap_or_else(|| list(v.len()));
+                ("word", X::Call(c.clone(), n.clone(), hole(&mut args, v)), vec![name], params)
+            }
+            X::Ref(c, n) if matches!(**c, X::Class(_)) => {
+                let X::Class(k) = &**c else { unreachable!() };
+                ("word", x.clone(), vec![format!("its_{}", bare(n)), format!("its_{}_{}", snake(k), bare(n))], vec![])
+            }
+            X::Ref(_, n) => ("dot", X::Ref(Box::new(X::var("$")), n.clone()), vec![format!("to_{}", snake(n))], vec![]),
+            X::Call(..) | X::Get(..) | X::Set(..) if super::words::said_of(x) == Some(&X::var("$")) => {
+                // Something done to what is being made, by the whole way there.
+                let (mut way, mut params) = (vec![], vec![]);
+                let java = along(lib, x, &mut args, &mut way, &mut params);
+                for i in 0..params.len() {
+                    while params[..i].contains(&params[i]) {
+                        params[i] = format!("{}_{}", params[i], i + 1);
+                    }
+                }
+                ("mod -", java, vec![way.join("_")], params)
+            }
+            X::Call(_, n, v) => {
+                let params = lib.params_anywhere(n, v.len()).unwrap_or_else(|| list(v.len()));
+                ("dot", X::Call(Box::new(X::var("$")), n.clone(), hole(&mut args, v)), vec![bare(n), snake(n)], params)
+            }
+            X::Get(_, n) => ("dot", X::Get(Box::new(X::var("$")), n.clone()), vec![snake(n), format!("its_{}", snake(n))], vec![]),
+            x => {
+                self.not.insert(super::java::brief(x));
+                return;
+            }
+        };
+        let key = (args.len(), format!("{sort} {}", self::java(&java)));
+        let need = self.rows.entry(key).or_insert_with(|| {
+            let usual = match x {
+                X::New(c, v) => lib.usual(c, v.len()),
+                _ => vec![],
+            };
+            Need { sort, java, names, seen: params.iter().map(|_| Seen::default()).collect(), params: params.iter().map(|p| snake(p)).collect(), usual }
+        });
+        let one = need.seen.len() == 1;
+        args.iter().enumerate().for_each(|(i, a)| need.seen[if one { 0 } else { i }].see(a));
+    }
+
+    /// The rows, each with a name that nothing else has.
+    pub fn rows(self, lib: &Lib, w: &Words) -> Vec<String> {
+        let mut names = Taken { w, new: Default::default() };
+        let mut out = vec![];
+        let mut kinds: BTreeMap<String, String> = w.enums.iter().map(|e| (e.java.clone(), e.word.clone())).collect();
+        for c in self.enums {
+            let Some(k) = lib.class(&c) else { continue };
+            // One that has a row gets another one, with what has come since.
+            let old = w.enums.iter().find(|e| e.java == c);
+            let word = old.map_or_else(|| names.take(2, &[snake(c.rsplit('.').next().unwrap()), snake(&c)]), |e| e.word.clone());
+            let there = |v: &str| old.is_some_and(|e| e.values.iter().any(|(word, java)| java == v || *word == snake(v)));
+            let all: Vec<&str> = k.0.consts.iter().map(|e| e.name.str()).filter(|v| !old.is_some_and(|e| e.values.iter().any(|o| o.1 == *v))).collect();
+            let shapes: BTreeSet<String> = all.iter().map(|v| snake(v)).collect();
+            let value = |v: &str| match (shapes.len() == all.len() && !there(v) && !NOT.contains(&snake(v).as_str()), snake(v)) {
+                (false, _) => format!("{v}={v}"),
+                (_, s) if s.to_uppercase() == *v => s,
+                (_, s) => format!("{s}={v}"),
+            };
+            out.push(format!("enum {word} = {c}: {}", all.iter().map(|v| value(v)).collect::<Vec<_>>().join(" ")));
+            kinds.insert(c, word);
+        }
+        for t in self.types {
+            // An enum's word is good for its type too.
+            if !kinds.contains_key(&t) {
+                out.push(format!("type {} = {t}", names.take(2, &[snake(&t)])));
+            }
+        }
+        for m in self.ons {
+            let (_, call) = m.split_once(' ').unwrap_or(("", &m));
+            let (name, types) = call.trim_end_matches(')').split_once('(').unwrap_or((call, ""));
+            let types: Vec<&str> = types.split(", ").filter(|t| !t.is_empty()).collect();
+            let mut params: Vec<String> = vec![];
+            for t in &types {
+                let t = &t.trim_end_matches("...");
+                let mut n = match *t {
+                    "Ability" => "source".into(),
+                    "GameEvent" => "event".into(),
+                    "UUID" => "id".into(),
+                    "int" | "boolean" | "String" => format!("the_{}", snake(t)),
+                    t => snake(t),
+                };
+                if names.has(0, &n) || kinds.values().any(|k| *k == n) {
+                    n = format!("the_{n}");
+                }
+                let same = params.iter().filter(|p| p.trim_end_matches(|c: char| c.is_ascii_digit()) == n).count();
+                params.push(if same == 0 { n } else { format!("{n}{}", same + 1) });
+            }
+            let long = types.iter().map(|t| snake(t.trim_end_matches("..."))).collect::<Vec<_>>().join("_");
+            let word = names.take(3, &[bare(name), snake(name), format!("{}_{long}", snake(name))]);
+            names.new[0].extend(params.iter().cloned());
+            out.push(format!("on {word}({}) = {m}", params.join(", ")));
+        }
+        let mut rows: Vec<(usize, Need)> = self.rows.into_iter().map(|((n, _), r)| (n, r)).collect();
+        rows.sort_by(|a, b| (&a.1.names, a.0).cmp(&(&b.1.names, b.0)));
+        let mut done: Vec<(String, Need, Vec<String>)> = vec![];
+        for (n, r) in rows {
+            let space = (r.sort == "dot" || r.sort.starts_with("mod")) as usize;
+            let first = r.names[0].clone();
+            let word = names.take(space, &[r.names.clone(), vec![format!("{first}_{n}")]].concat());
+            let types = r.seen.iter().map(|s| match s.enums.iter().next().and_then(|e| kinds.get(e)) {
+                Some(e) if s.enums.len() == 1 && !s.other && !s.value => e.clone(),
+                _ if s.value && !s.int => "value".into(),
+                _ => String::new(),
+            });
+            let types = types.collect();
+            done.push((word, r, types));
+        }
+        // What is usual is said in words too, and those may be among the new ones.
+        let row = |(word, r, kinds): &(String, Need, Vec<String>), all: Option<&Words>| {
+            let list = matches!(r.java, X::Array(..));
+            let params: Vec<String> = (0..r.params.len())
+                .map(|i| {
+                    let kind = if list && !kinds[i].is_empty() { format!("[{}]", kinds[i]) } else { kinds[i].clone() };
+                    let usual = all.zip(r.usual.get(i).cloned().flatten()).and_then(|(w, x)| match x {
+                        X::Call(_, n, v) if kind == "value" && n == "get" => Some(text::say(w, &v[0], "", 0)),
+                        X::Int(_) if kind == "value" => None,
+                        x => Some(text::say(w, &w.say(x).ok()?, &kind, 0)),
+                    });
+                    let kind = if kind.is_empty() { kind } else { format!(": {kind}") };
+                    format!("{}{kind}{}", r.params[i], usual.map_or(String::new(), |u| format!(" = {u}")))
+                })
+                .collect();
+            let left = if params.is_empty() { word.clone() } else { format!("{word}({})", params.join(", ")) };
+            let named = named(r.java.clone(), &r.params);
+            format!("{} {left} = {}", r.sort, java(&named))
+        };
+        let plain: Vec<String> = out.iter().cloned().chain(done.iter().map(|d| row(d, None))).collect();
+        let whole = w.with(&plain.join("\n"));
+        if let Err(e) = &whole {
+            eprintln!("the new words do not go together: {e}");
+        }
+        out.extend(done.iter().map(|d| row(d, whole.as_ref().ok())));
+        out
+    }
+}
+/// `getName` as `name`.
+fn bare(n: &str) -> String {
+    match n.strip_prefix("get").filter(|r| r.starts_with(|c: char| c.is_ascii_uppercase())) {
+        Some(rest) => snake(rest),
+        None => snake(n),
+    }
+}
+/// The way from what is being made to what is done to it, with holes for all that is given on the way.
+fn along(lib: &Lib, x: &X, args: &mut Vec<X>, way: &mut Vec<String>, params: &mut Vec<String>) -> X {
+    match x {
+        X::Get(on, n) => {
+            let on = along(lib, on, args, way, params);
+            way.push(snake(n));
+            X::Get(Box::new(on), n.clone())
+        }
+        X::Call(c, n, v) if matches!(**c, X::Class(_)) => {
+            let X::Class(k) = &**c else { unreachable!() };
+            way.extend([snake(k), snake(n)]);
+            let names = lib.params(k, n, v.len()).unwrap_or_else(|| (1..=v.len()).map(|i| format!("x{i}")).collect());
+            let v = v.iter().zip(names).map(|(x, name)| {
+                if *x == X::var("$") {
+                    return x.clone();
+                }
+                params.push(snake(&name));
+                args.push(x.clone());
+                X::Hole(format!("{}", args.len() - 1))
+            });
+            let v = v.collect();
+            X::Call(c.clone(), n.clone(), v)
+        }
+        X::Call(on, n, v) => {
+            let on = along(lib, on, args, way, params);
+            way.push(bare(n));
+            let names = lib.params_anywhere(n, v.len()).unwrap_or_else(|| (1..=v.len()).map(|i| format!("x{i}")).collect());
+            params.extend(names.iter().map(|n| snake(n)));
+            let v = v.iter().map(|x| {
+                args.push(x.clone());
+                X::Hole(format!("{}", args.len() - 1))
+            });
+            let v = v.collect();
+            X::Call(Box::new(on), n.clone(), v)
+        }
+        X::As(t, on) => X::As(t.clone(), Box::new(along(lib, on, args, way, params))),
+        X::Set(o, l, r) => {
+            let l = along(lib, l, args, way, params);
+            params.push("to".into());
+            args.push((**r).clone());
+            X::Set(o.clone(), Box::new(l), Box::new(X::Hole(format!("{}", args.len() - 1))))
+        }
+        x => x.clone(),
+    }
+}
+/// The numbered holes under their names.
+fn named(x: X, params: &[String]) -> X {
+    let at = |i: &str| params[i.parse::<usize>().unwrap()].clone();
+    match x {
+        X::Hole(i) => X::Var(format!("${}", at(&i))),
+        X::Rest(i) => X::Var(format!("{HOLES}{}", at(&i))),
+        x => x.each(&mut |x| Ok(named(x, params))).unwrap(),
+    }
+}
+
+/// Words that mean something by themselves in a definition.
+pub const NOT: &[&str] = &["a", "again", "also", "and", "as", "break", "card", "case", "copied", "copying", "else", "for", "from", "give", "if", "in", "is", "itself", "let", "making", "next", "no", "no_copy", "not", "nothing", "old", "on", "or", "otherwise", "own_copy", "single", "super", "switch", "then", "this", "throw", "type", "while", "with", "yes"];
+/// Whether a word could be taken for something else.
+pub fn unfit(n: &str) -> bool {
+    let letter = n.len() == 1 || n[1..].bytes().all(|b| b.is_ascii_digit());
+    letter || super::words::mine(n) || super::words::own(n) || super::words::shared(n) || NOT.contains(&n) || n.starts_with(|c: char| c.is_ascii_digit())
+}
+struct Taken<'a> {
+    w: &'a Words,
+    /// Free words, those said of something, enums and types, and what the rules call.
+    new: [BTreeSet<String>; 4],
+}
+impl Taken<'_> {
+    fn has(&self, space: usize, n: &str) -> bool {
+        let w = self.w;
+        let there = match space {
+            // A free word must not be called like something a method is given, nor like an enum.
+            0 => w.free(n).is_some() || w.kind(n).is_some() || w.ons.iter().any(|o| o.params.iter().any(|p| p == n)) || self.new[2].contains(n),
+            1 => w.said(n).is_some(),
+            2 => w.kind(n).is_some() || w.types.iter().any(|t| t.0 == n) || w.free(n).is_some() || w.ons.iter().any(|o| o.params.iter().any(|p| p == n)),
+            _ => w.ons.iter().any(|o| o.word == n),
+        };
+        there || self.new[space].contains(n)
+    }
+    fn take(&mut self, space: usize, names: &[String]) -> String {
+        // Whatever is wrong with a name by itself, it is good with something before it.
+        let last = names.last().unwrap();
+        let more = (2..).map(|i| format!("the_{last}_{i}"));
+        let n = names.iter().cloned().chain([format!("the_{last}")]).chain(more).find(|n| !unfit(n) && !self.has(space, n)).unwrap();
+        self.new[space].insert(n.clone());
+        n
+    }
+}
+
+/// The rows of a file in the order they are kept in: enums first, since the others speak of them, and then by name.
+pub fn sorted(mut rows: Vec<String>) -> String {
+    const ORDER: &[(&str, &str)] = &[("enum", "Values"), ("type", "Types"), ("on", "What the rules ask of a card's own parts"), ("make", "What a card's own parts are built on"), ("mod", "What is done to something while it is made"), ("word", "Things"), ("dot", "What can be asked and done in a game")];
+    let at = |r: &str| ORDER.iter().position(|o| r.starts_with(o.0)).unwrap_or(ORDER.len());
+    rows.sort_by(|a, b| (at(a), a).cmp(&(at(b), b)));
+    let mut out = String::from("# Words that the tool made up, after what XMage calls these things. `convert --add` puts in what is missing,\n# and never changes what is here. Write a better one in words.txt and take the one here out.\n");
+    let mut last = usize::MAX;
+    for r in rows {
+        if at(&r) != last {
+            last = at(&r);
+            out += &format!("\n= {}\n\n", ORDER[last].1);
+        }
+        out += &r;
+        out.push('\n');
+    }
+    out
+}

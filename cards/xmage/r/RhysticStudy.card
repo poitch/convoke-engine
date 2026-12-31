@@ -1,0 +1,17 @@
+card([enchantment], {2}{U})
+  ability(when_opponent_casts(part1(), a_spell, points_to: player))
+
+part1 = once(draw_card)
+  reads("you may draw a card unless that player pays {1}")
+  on apply
+    a: player = game.player(source.controller())
+    b: player = game.player(this.pointer().first(game, source))
+    c: object = source.source_object(game)
+    if a != nothing and b != nothing and c != nothing
+      if a.may(draw_card, "Draw a card (" + c.log_name() + ')', source, game)
+        d: cost = mana_to_pay(1, no)
+        if b.may(benefit, "Pay {1}?", source, game) and d.pay_now(source, game, source, b.id(), no, nothing)
+          give yes
+        a.draw_cards(1, source, game)
+      give yes
+    give no

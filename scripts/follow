@@ -6,10 +6,11 @@
 #
 # Fetches that version beside the one in use, in a directory of the same name with -next after it, lists
 # the cards that came, went and changed, and runs it: every card built, the Java behind native code
-# compared, and XMage's own tests, with those that fail there and not on the version in use
-# (`failing.txt`). Writes a report and changes nothing else. To move to a version, put its tag or its
-# whole commit in `xmage.version`, the marks it prints in `natives.txt`, and what still fails in
-# `failing.txt`, once the report reads well.
+# compared, our definitions of its cards compared with what `convert` writes now, and XMage's own tests,
+# with those that fail there and not on the version in use (`failing.txt`). Writes a report and changes
+# nothing else. To move to a version, put its tag or its whole commit in `xmage.version`, the marks it
+# prints in `natives.txt`, and what still fails in `failing.txt`, once the report reads well. Then run
+# `scripts/convert`.
 #
 # It runs where XMage's source and a built engine are, so call it through scripts/build-host.
 set -e
@@ -27,7 +28,7 @@ OUT="${OUT:-$(dirname "$AT")/follow}"
 NEXT="$AT-next"
 mkdir -p "$OUT"
 # What an earlier run found is not what this one did.
-rm -f "$OUT"/{cards,core,build,natives,marks,check,tests}.txt "$OUT/tests.tsv" "$OUT/report.md"
+rm -f "$OUT"/{cards,core,build,natives,marks,check,convert,tests}.txt "$OUT/tests.tsv" "$OUT/report.md"
 
 if [ "$WANT" = "$USED" ]; then
     echo "$USED is the newest release, and the one in use"
@@ -75,6 +76,7 @@ export XMAGE_SRC="$NEXT"
 { "$E" natives --against natives.txt; } > "$OUT/natives.txt" 2>&1 &
 "$E" natives > "$OUT/marks.txt" 2>&1 &
 "$E" check > "$OUT/check.txt" 2>&1 &
+"$E" convert --check --quiet > "$OUT/convert.txt" 2>&1 &
 wait || true
 : > "$OUT/tests.tsv" # written once the tests are through, which they may never be
 "$E" test --threads "${THREADS:-6}" --secs "${SECS:-500}" --each 25 --out "$OUT/tests.tsv" > "$OUT/tests.txt" 2>&1 || true
@@ -95,6 +97,7 @@ wait || true
     fi
     echo "## Java behind native code"; echo; echo '```'; cat "$OUT/natives.txt"; echo '```'; echo
     echo "## Not understood"; echo; echo '```'; head -20 "$OUT/check.txt"; tail -1 "$OUT/check.txt"; echo '```'; echo
+    echo "## Our definitions of its cards"; echo; echo '```'; grep '^! the definition of' "$OUT/convert.txt" || true; tail -1 "$OUT/convert.txt"; echo '```'; echo
     echo "## XMage's tests"; echo; echo '```'; tail -4 "$OUT/tests.txt" | cut -c1-600; echo '```'; echo
     [ -s "$OUT/tests.tsv" ] || { echo "**They did not get to the end, so nothing is known of them.**"; echo; }
     echo "Failing here and not on $USED:"; echo; echo '```'

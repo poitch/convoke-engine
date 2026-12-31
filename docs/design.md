@@ -17,6 +17,24 @@ abilities, effects, filters and targets. The parts every game leans on are
 replaced one method at a time by native Rust. XMage's 8,000 tests are Java too, so
 the same machine runs them, and each replacement has to keep them passing.
 
+## Cards in words of our own
+
+XMage's cards are getting definitions that do not need Java to be read. `cards/xmage` has the first, and
+[its README](../cards/xmage/README.md) shows one. A tool makes them from XMage's Java, so that what XMage adds
+or mends can be taken over by running it again.
+
+- One table, `cards/words.txt` and `cards/more-words.txt`, has every word with the Java it stands for. The tool
+  goes from the Java to the word, and the engine from the word to the Java, so the two cannot disagree. When
+  something is written in Rust, its word can stand for that, and the cards stay as they are.
+- The same card has to give the same text, however XMage writes it. So names, comments and helpers are gone,
+  constructors are written out to the one that says the most, and what can be in any order has one order.
+- A word stays once it is there. When XMage gives a constructor more to say, and the old one calls the new
+  one, the old word goes on standing for the same.
+- A card is converted only if there is a word for all of it, and if its definition, read back, is the same card.
+  Otherwise it is played from XMage's Java, and the tool says why.
+- `convert --check` builds a card both ways and compares what it consists of, down to the last field. It does
+  not play them. XMage's tests do that, with the definitions that are built in.
+
 ## A game is data
 
 - Everything in a game lives in one heap of plain values, split into pages.

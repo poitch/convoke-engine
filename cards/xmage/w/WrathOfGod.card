@@ -1,0 +1,3 @@
+card([sorcery], {2}{W}{W})
+  spell
+    effect(destroy_all(creatures, yes))

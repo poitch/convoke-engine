@@ -1,6 +1,9 @@
 # Cards of our own
 
-These are cards that XMage does not have, written the way XMage writes its own, in Java 8 and
+`xmage` has our definitions of cards that XMage has too, and [a file about them](xmage/README.md).
+`words.txt` and `more-words.txt` are the words they are written in.
+
+The rest are cards that XMage does not have, written the way XMage writes its own, in Java 8 and
 against the same classes. So they could be offered to XMage, and are read by the same machine.
 They are built into the engine. Each says at the top what it was printed as:
 

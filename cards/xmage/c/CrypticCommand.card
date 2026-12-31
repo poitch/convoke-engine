@@ -1,0 +1,11 @@
+card([instant], {1}{U}{U}{U})
+  spell
+    modes
+      at_least(2)
+      at_most(2)
+    effect(counter_spell)
+    target(target_spell)
+    mode(choice(return_to_hand))
+      target(target_permanent)
+    mode(choice(tap_all(opponents_creatures)))
+    mode(choice(draw(1)))

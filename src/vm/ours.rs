@@ -21,6 +21,11 @@ pub fn java(class: &str) -> Option<&'static str> {
     JAVA.iter().find(|j| j.0 == class).map(|j| j.1).or_else(card)
 }
 
+/// Our definitions of XMage's cards, by the name of XMage's class.
+pub fn definitions() -> &'static [(&'static str, &'static str)] {
+    cards::OWN
+}
+
 pub struct Printing {
     pub class: &'static str,
     pub set: &'static str,

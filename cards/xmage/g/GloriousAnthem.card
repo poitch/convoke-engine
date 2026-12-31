@@ -1,0 +1,2 @@
+card([enchantment], {1}{W}{W})
+  ability(static(boost_yours(1, 1, while_on_battlefield, creatures)))

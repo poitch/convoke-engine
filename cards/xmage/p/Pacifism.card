@@ -1,0 +1,8 @@
+card([enchantment], {1}{W})
+  let a = target_creature
+  subtype(aura)
+  spell
+    effect(attach(removal))
+    target(a)
+  ability(enchant(a))
+  ability(static(cannot_attack_or_block(aura)))

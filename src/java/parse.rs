@@ -20,6 +20,16 @@ pub fn body(text: &Arc<Text>, (from, to): (u32, u32)) -> R<Vec<Stmt>> {
     p.placed(b)
 }
 
+/// One expression by itself.
+pub fn single(src: &str) -> R<Expr> {
+    let mut p = P { t: lex(src)?, i: 0, text: Arc::new(Text { src: src.into(), lines: vec![0] }), marks: vec![] };
+    let e = p.expr();
+    match p.at(0) {
+        T::Eof => p.placed(e),
+        _ => p.placed(e.and(Err("more than one expression".into()))),
+    }
+}
+
 struct P {
     t: Vec<Tok>,
     i: usize,
