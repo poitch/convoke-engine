@@ -1,6 +1,7 @@
 #!/bin/sh
 # Get the cards that the engine plays with: the parts of XMage that it reads, at the version in
-# `xmage.version`, into xmage/<version> here, where the engine looks for them.
+# `xmage.version`, into xmage/<version> here, where the engine looks for them. XMAGE_DIR is the
+# whole path of another directory for them than xmage, as scripts/build-host has it.
 #
 # Run it once, and again whenever xmage.version has changed. Each version has a directory of its own, so an
 # engine that is running keeps what it reads. What is no longer used can be deleted. A directory that is not
@@ -10,7 +11,7 @@ set -e
 unset $(git rev-parse --local-env-vars)
 cd "$(dirname "$0")/.."
 WHICH="$(cat xmage.version)"
-AT="xmage/$WHICH"
+AT="${XMAGE_DIR:-xmage}/$WHICH"
 # Whether all of it is there. Without a network, git still knows which files there should be. It is told
 # where to look, or it would answer for the repository around this one if .git is damaged.
 whole() {
@@ -21,7 +22,7 @@ if whole; then
     echo "the cards are in $AT already"
 else
     echo "getting the cards into $AT"
-    mkdir -p xmage
+    mkdir -p "$(dirname "$AT")"
     # It gets its name once all of it is there. What was cut off before that is thrown away: whatever git
     # was in the middle of could be left in it.
     rm -rf "$AT.part" "$AT.old"
@@ -31,4 +32,5 @@ else
     echo "done: $(find "$AT/Mage.Sets/src/mage/cards" -name '*.java' | wc -l | tr -d ' ') cards"
 fi
 rm -rf "$AT.old"
-[ -z "$XMAGE_SRC" ] || echo "but XMAGE_SRC is set, so the engine reads $XMAGE_SRC instead"
+LOOKS="${XMAGE_SRC:-xmage/$WHICH}"
+[ "$LOOKS" -ef "$AT" ] || echo "but the engine looks in $LOOKS. XMAGE_SRC=$(cd "$AT" && pwd) tells it where these are"
