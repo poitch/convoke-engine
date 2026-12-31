@@ -1,0 +1,23 @@
+#!/bin/sh
+# Get the cards that the engine plays with: the parts of XMage that it reads, at the version in
+# `xmage.version`, into xmage/<version> here, where the engine looks for them.
+#
+# Run it once, and again whenever xmage.version has changed. Each version has a directory of its own, so an
+# engine that is running keeps what it reads. What is no longer used can be deleted.
+set -e
+cd "$(dirname "$0")/.."
+WHICH="$(cat xmage.version)"
+AT="xmage/$WHICH"
+if [ -d "$AT" ]; then
+    echo "the cards are in $AT already"
+else
+    echo "getting the cards into $AT"
+    mkdir -p xmage
+    # It gets its name once all of it is there. What was cut off before that is thrown away: whatever git
+    # was in the middle of could be left in it.
+    rm -rf "$AT.part"
+    scripts/sources "$AT.part" "$WHICH"
+    mv "$AT.part" "$AT"
+    echo "done: $(find "$AT/Mage.Sets/src/mage/cards" -name '*.java' | wc -l | tr -d ' ') cards"
+fi
+[ -z "$XMAGE_SRC" ] || echo "but XMAGE_SRC is set, so the engine reads $XMAGE_SRC instead"

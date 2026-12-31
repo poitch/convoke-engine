@@ -6,11 +6,20 @@ use crate::vm::host::{self, constant, make};
 use crate::vm::program::Program;
 use crate::vm::run::{Answer, Event, Exc, Out, Vm, R};
 use crate::vm::value::V;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// The version of XMage that this engine goes with.
+pub const XMAGE: &str = include_str!("../xmage.version").trim_ascii();
+/// Where its cards are under a checkout.
+pub const ITS_CARDS: &str = "Mage.Sets/src/mage/cards";
+
+/// The checkout that `scripts/setup` makes, from the top of this tree. Another version has another one.
+pub fn checkout() -> PathBuf {
+    Path::new("xmage").join(XMAGE)
+}
 /// Where XMage's sources are under a checkout.
-pub fn roots(checkout: &std::path::Path) -> Vec<PathBuf> {
+pub fn roots(checkout: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = ["Mage/src/main/java", "Mage.Sets/src", "Mage.Common/src/main/java", "Mage.Server/src/main/java", "Mage.Server.Plugins/Mage.Player.Human/src", "Mage.Server.Plugins/Mage.Player.AI/src", "Mage.Server.Plugins/Mage.Player.AI.MAD/src", "Mage.Server.Plugins/Mage.Deck.Constructed/src"].iter().map(|d| checkout.join(d)).collect();
     let plugins = disk::list(&checkout.join("Mage.Server.Plugins"));
     out.extend(plugins.iter().filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("Mage.Game.")).map(|p| p.join("src")));
@@ -18,7 +27,7 @@ pub fn roots(checkout: &std::path::Path) -> Vec<PathBuf> {
 }
 
 /// The same, with XMage's tests and what they are written against.
-pub fn test_roots(checkout: &std::path::Path) -> Vec<PathBuf> {
+pub fn test_roots(checkout: &Path) -> Vec<PathBuf> {
     let mut out = roots(checkout);
     let more = ["Mage.Tests/src/test/java", "Mage.Server.Plugins/Mage.Player.AIMCTS/src", "Mage.Server.Plugins/Mage.Deck.Limited/src"];
     out.extend(more.iter().map(|d| checkout.join(d)));

@@ -17,16 +17,17 @@ first and replaces the second. See `docs/design.md`.
 
 ## Run it
 
-It reads XMage's Java source, so it needs a checkout, and no Java:
+It needs Rust and git:
 
 ```sh
-export XMAGE_SRC="../xmage-$(cut -c 1-12 xmage.version)"
-scripts/sources "$XMAGE_SRC" "$(cat xmage.version)"
+scripts/setup                           # gets the cards, once
 cargo run --release -- serve            # 127.0.0.1:17200
 ```
 
-An engine reads a card when a game first needs it. So leave those sources as they are while it runs,
-and give a newer version a directory of its own.
+The cards are XMage's, at the version in `xmage.version`. `scripts/setup` gets them from its repository
+into `xmage/` (about 35 MB to download, 230 MB on disk), and is to be run again when that version has
+changed. The engine reads them as they are and needs no Java. It looks for them where it is started,
+so start it at the top of this tree, or set `XMAGE_SRC` to the directory they are in, `xmage/<version>`.
 
 There is no password, unless you set `ENGINE_KEY`. Convoke and a router (see below) send it if
 they have the same one set. Set `BRIDGE_HOST` to listen elsewhere only where nothing but your own
@@ -131,8 +132,8 @@ its last game is over takes no new ones after that either. The same goes for one
 away, see to that first: it is tried again every minute, and would bring a game back that somebody has
 stopped.
 
-If the new version is for other sources of XMage's, fetch those into a directory of their own first, as
-above.
+If the new version is for other sources of XMage's, run its `scripts/setup` first. The old ones stay
+where they are for the engine that still reads them.
 
 ## Several engines
 

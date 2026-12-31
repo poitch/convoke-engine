@@ -3,21 +3,24 @@
 #
 #   scripts/build-host cargo test
 #
-# It runs here, with XMAGE_SRC as in the README, unless CONVOKE_BUILD_HOST or the file .local/host names
-# a machine that ssh reaches without a password. Then the tree is copied to ~/convoke-engine/src there, and
-# XMage's source is expected in ~/convoke-engine/xmage-<the first 12 letters of its version>. There it runs
-# at low priority and builds on CONVOKE_BUILD_JOBS cores (8), so that the machine can do something else as
-# well.
+# It runs here, with the cards that scripts/setup got or those at XMAGE_SRC, unless CONVOKE_BUILD_HOST or
+# the file .local/host names a machine that ssh reaches without a password. Then the tree is copied to
+# ~/convoke-engine/src there, and XMage's source is expected in ~/convoke-engine/xmage-<what xmage.version
+# says>, where scripts/sources can put it. There it runs at low priority and builds on CONVOKE_BUILD_JOBS
+# cores (8), so that the machine can do something else as well.
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HOST="${CONVOKE_BUILD_HOST:-$(cat "$ROOT/.local/host" 2>/dev/null || true)}"
 CMD="$*"
 if [ -z "$HOST" ]; then
-    XMAGE_SRC="$(cd "${XMAGE_SRC:?set XMAGE_SRC to a checkout of XMage}" && pwd)"
-    export XMAGE_SRC CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
+    if [ -n "$XMAGE_SRC" ]; then
+        XMAGE_SRC="$(cd "$XMAGE_SRC" && pwd)"
+        export XMAGE_SRC
+    fi
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
     export ENGINE="$CARGO_TARGET_DIR/release/convoke-engine"
     cd "$ROOT"
     exec bash -c "$CMD"
 fi
-rsync -a --delete --exclude /target --exclude /.git --exclude /.local/run --exclude /.local/host -e 'ssh -o BatchMode=yes' "$ROOT/" "$HOST:convoke-engine/src/" 2> >(grep -v Pseudo-terminal >&2)
-ssh -o BatchMode=yes "$HOST" "cd ~/convoke-engine/src && export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TARGET_DIR=\$HOME/convoke-engine/target CARGO_BUILD_JOBS=${CONVOKE_BUILD_JOBS:-8} CARGO_TERM_COLOR=never XMAGE_SRC=\$HOME/convoke-engine/xmage-$(cut -c 1-12 "$ROOT/xmage.version") ENGINE=\$HOME/convoke-engine/target/release/convoke-engine && nice -n 10 bash -c $(printf %q "$CMD")" 2> >(grep -v Pseudo-terminal >&2)
+rsync -a --delete --exclude /target --exclude /xmage --exclude /.git --exclude /.local/run --exclude /.local/host -e 'ssh -o BatchMode=yes' "$ROOT/" "$HOST:convoke-engine/src/" 2> >(grep -v Pseudo-terminal >&2)
+ssh -o BatchMode=yes "$HOST" "cd ~/convoke-engine/src && export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TARGET_DIR=\$HOME/convoke-engine/target CARGO_BUILD_JOBS=${CONVOKE_BUILD_JOBS:-8} CARGO_TERM_COLOR=never XMAGE_SRC=\$HOME/convoke-engine/xmage-$(cat "$ROOT/xmage.version") ENGINE=\$HOME/convoke-engine/target/release/convoke-engine && nice -n 10 bash -c $(printf %q "$CMD")" 2> >(grep -v Pseudo-terminal >&2)
