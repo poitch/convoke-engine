@@ -1,0 +1,6 @@
+#!/bin/bash
+# Build, then run XMage's own tests, and ours. It fails if one does that is not in `failing.txt`, if there are
+# none, and if some were not reached: it stops after 55 seconds unless it is given more, and all of them take
+# several minutes.
+#   scripts/tests [name part]... [--part 1/8] [--secs 600]
+exec "$(dirname "$0")/run" test "$@" --known failing.txt

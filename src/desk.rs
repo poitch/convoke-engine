@@ -17,6 +17,7 @@ use crate::vm::value::V;
 use buffa::Message;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// How much of the log somebody who comes later is sent.
@@ -145,6 +146,8 @@ pub struct Desk {
     /// What the game's ids are hidden with.
     secret: u64,
     pub replay: Replay,
+    /// Whether an error was told in this game.
+    pub wrong: bool,
     known: Known,
     /// The turns before the move that is being made.
     before: Rounds,
@@ -162,6 +165,20 @@ pub struct Desk {
     /// Most of this as bytes, while the game sleeps.
     small: Option<Box<[u8]>>,
     checking: bool,
+}
+
+/// Time spent on reading questions, on reading the game, and on what to send, and how often. For the
+/// benchmark, in nanoseconds.
+static SPENT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// The same in milliseconds.
+pub fn spent() -> [u64; 4] {
+    let n = |i: usize| SPENT[i].load(Ordering::Relaxed);
+    [n(0) / 1_000_000, n(1) / 1_000_000, n(2) / 1_000_000, n(3)]
+}
+fn spend(on: usize, since: &mut std::time::Instant) {
+    let now = std::time::Instant::now();
+    SPENT[on].fetch_add((now - *since).as_nanos() as u64, Ordering::Relaxed);
+    *since = now;
 }
 
 /// A panic while something was held does not spoil it for good. What one game did would otherwise
@@ -221,13 +238,13 @@ fn words(t: &str, id: impl Fn(&str) -> Option<u32>, player: impl Fn(&str) -> u32
 
 impl Desk {
     pub fn new(open: bool) -> Desk {
-        Desk { open, checking: flags::trials().unwrap_or_default().0, ..Default::default() }
+        Desk { open, checking: flags::trials().unwrap_or_default().check, ..Default::default() }
     }
     /// Begins the game, or begins it again. Whoever follows it goes on following.
     pub fn begin(&mut self, seats: &[u32], names: &[String], secret: u64) {
         let mut eyes: Vec<Eye> = std::mem::take(&mut self.eyes).into_iter().map(|e| Eye { followers: e.followers, ..Default::default() }).collect();
         eyes.resize_with(seats.len() + 1, Eye::default);
-        *self = Desk { seats: seats.into(), names: names.into(), passing: vec![Until::default(); seats.len()], eyes, open: self.open, secret, checking: self.checking, ..Default::default() };
+        *self = Desk { seats: seats.into(), names: names.into(), passing: vec![Until::default(); seats.len()], eyes, open: self.open, secret, checking: self.checking, wrong: self.wrong, ..Default::default() };
     }
     /// Whether there is anything to be followed here: a game, or why there is none.
     pub fn has_begun(&self) -> bool {
@@ -304,6 +321,7 @@ impl Desk {
     /// Something to be told with the next update: to everyone, or to one seat.
     pub fn tell(&mut self, kind: Kind, text: &str, to: Option<u32>) {
         self.wake();
+        self.wrong |= kind == Kind::KIND_ERROR;
         let e = Event { kind: kind.into(), words: words(text, |s| self.id(s), |n| self.player(n)), at: self.replay.time() as u32, turn: self.known.rounds.now().number, ..Default::default() };
         if e.words.is_empty() {
             return;
@@ -436,7 +454,6 @@ impl Desk {
         }
     }
     /// What somebody has who looks from here, with all the cards, and what things are called there.
-    #[cfg(test)]
     pub fn seen(&self, eye: usize) -> (State, FxHashMap<u32, u32>) {
         let e = &self.eyes[eye];
         (State { cards: e.all_cards(&self.known), ..e.now.clone() }, e.numbers.clone())
@@ -452,6 +469,14 @@ impl Desk {
         self.eyes.get(seat).map_or(0, |e| e.stream)
     }
 
+    /// What was asked last is answered, and nobody is shown yet what is open now.
+    pub fn close(&mut self) {
+        self.wake();
+        for (i, e) in self.eyes.iter_mut().enumerate().filter(|x| x.1.stream != 0 && x.1.asked.is_some()) {
+            (e.asked, e.open) = (None, None);
+            e.give(Update { no_ask: true, ..Default::default() }, self.over.as_ref(), self.passing.get(i).copied().unwrap_or_default());
+        }
+    }
     /// Has the open question sent again, although it is the same.
     pub fn ask_again(&mut self, seat: usize) {
         if let Some(e) = self.eyes.get_mut(seat) {
@@ -484,6 +509,7 @@ impl Desk {
             self.forget(need);
             return Ok(None);
         }
+        let mut at = std::time::Instant::now();
         let asked = to.map_or(0, |i| 1 << i);
         let (moment, mut open, shown) = {
             let mut r = Reader::new(vm, game, &mut self.known, &self.seats, self.open, need)?;
@@ -496,6 +522,7 @@ impl Desk {
                 o.ask.player = if whose == at { 0 } else { whose };
                 (open, extra) = (Some(o), x);
             }
+            spend(0, &mut at);
             let moment = r.read(&extra, asked, q.map_or(0, |q| q.1))?;
             if let Some(o) = &mut open {
                 ask::name_unseen(&mut r, o, |id| moment.sees(asked, id))?;
@@ -507,7 +534,10 @@ impl Desk {
                 return Ok(Some(said));
             }
         }
+        spend(1, &mut at);
         self.show_these(need, moment, open.as_ref().zip(q.map(|q| q.2)), to);
+        spend(2, &mut at);
+        SPENT[3].fetch_add(1, Ordering::Relaxed);
         Ok(None)
     }
     /// Sends these eyes what is new to them now that the game has been read. Not before that is there
@@ -867,6 +897,11 @@ pub mod tests {
         });
         d.follow(eye, Follower { peer: Arc::as_ptr(&heard) as u64, game: 1, out }, 0, 0);
         heard
+    }
+    /// Shows whoever sits here nothing but a question with this number.
+    pub fn ask(d: &mut Desk, eye: usize, n: u32) {
+        let q = Question { kind: crate::java::sym::intern("ask"), text: "Yes?".into(), player: 1, args: vec![], by: None };
+        d.look(eye, 1 << eye, &Moment::of(Default::default(), vec![]), Some((&ask::odd(&q), n)));
     }
     /// What things a line of the log names here, by the text.
     fn named(u: &Update) -> Vec<(&str, u32)> {

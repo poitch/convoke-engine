@@ -96,15 +96,19 @@ pub const TABLE_REMOVED: &str = "TABLE_REMOVED";
 /// What it shows of a game that is not back yet.
 pub const NOTHING: &str = "{\"over\":false,\"view\":null,\"prompt\":null,\"log\":[]}";
 pub const STOPPED: &str = "The game was stopped";
+pub const ABANDONED: &str = "Nobody has played this game for a long time";
 pub const NAME: &str = "a player's name has up to 60 letters, and no <, > or &";
-/// The questions, and the two messages that say there is none.
-const PROMPTS: &[&str] = &[
+const QUESTIONS: &[&str] = &[
     "GAME_ASK", "GAME_TARGET", "GAME_SELECT", "GAME_CHOOSE_ABILITY", "GAME_CHOOSE_PILE", "GAME_CHOOSE_CHOICE", "GAME_PLAY_MANA", "GAME_PLAY_XMANA",
-    "GAME_GET_AMOUNT", "GAME_GET_MULTI_AMOUNT", "GAME_UPDATE_AND_INFORM", "GAME_OVER",
+    "GAME_GET_AMOUNT", "GAME_GET_MULTI_AMOUNT",
 ];
+/// Whether an event asks somebody for an answer.
+pub fn asks(method: &str) -> bool {
+    QUESTIONS.contains(&method)
+}
 /// Whether an event shows somebody a game that is on. One that is over is shown by `GAME_OVER`.
 pub fn shows(method: &str) -> bool {
-    matches!(method, "GAME_INIT" | "GAME_UPDATE") || method != "GAME_OVER" && PROMPTS.contains(&method)
+    matches!(method, "GAME_INIT" | "GAME_UPDATE" | "GAME_UPDATE_AND_INFORM") || asks(method)
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +124,8 @@ pub struct Config {
     /// Tables nobody has touched for this long are dropped, but for those whose game the next server may
     /// still have.
     pub idle: Duration,
+    /// Deals the same games every time. For tests.
+    pub seed: Option<u64>,
     /// What this engine is called among others that work together, or nothing. The ids it gives
     /// out start with it.
     pub name: String,
@@ -137,7 +143,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Config {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-        Config { threads: cores.max(2), room: 2_000_000, think: 60_000_000, sleep: Duration::from_secs(10), idle: Duration::from_secs(24 * 3600), name: String::new(), key: None, players: false, diary: None, keep: false }
+        Config { threads: cores.max(2), room: 2_000_000, think: 60_000_000, sleep: Duration::from_secs(10), idle: Duration::from_secs(24 * 3600), seed: None, name: String::new(), key: None, players: false, diary: None, keep: false }
     }
 }
 
@@ -279,6 +285,8 @@ pub struct Table {
     size: usize,
     watchable: bool,
     password: String,
+    /// What its game is dealt by. One that is taken up again has that in its diary.
+    seed: u64,
     seats: Mutex<Vec<(String, Deck, Option<i32>)>>,
     /// How many of them are for computers.
     computers: usize,
@@ -329,6 +337,7 @@ impl Table {
             size,
             watchable: place.watchable,
             password,
+            seed: 0,
             seats: Default::default(),
             computers,
             started: Default::default(),
@@ -559,6 +568,8 @@ pub struct Server {
     tables: Mutex<HashMap<String, Arc<Table>>>,
     /// Which table a game is at.
     games: Mutex<HashMap<String, Arc<Table>>>,
+    /// How many seeds were given out, if the configuration has a first one.
+    seeded: AtomicU64,
     /// What became of the last games that are gone, by the old protocol.
     fates: Mutex<VecDeque<(String, String)>>,
     messages: AtomicU64,
@@ -619,7 +630,7 @@ impl Server {
         }
         let s = Server {
             prog, config, work, line: Mutex::new(tx), returning: Default::default(), peers: Default::default(), peer: Default::default(), clients: Default::default(), users: Default::default(),
-            tables: Default::default(), games: Default::default(), fates: Default::default(), room: ids::new(""),
+            tables: Default::default(), games: Default::default(), seeded: Default::default(), fates: Default::default(), room: ids::new(""),
             closing: AtomicBool::new(diaries.as_ref().map_or(Ok(false), Diaries::is_closing)?),
             // Still going up after a restart, as clients tell questions apart by it.
             messages: AtomicU64::new(live::now() * 1_000_000),
@@ -667,7 +678,7 @@ impl Server {
             self.put_off(t);
         } else if (still > self.config.idle || still > AFTER && t.over.load(Ordering::Relaxed)) && !t.is_for_next() {
             if lock(&t.game).is_some() && !t.over.load(Ordering::Relaxed) {
-                self.stopped(t, "Nobody has played this game for a long time");
+                self.stopped(t, ABANDONED);
             }
             self.note(t, fate::DROPPED);
             self.close(t);
@@ -1217,7 +1228,8 @@ impl Server {
         let mine = kept.open().shown.entry(user.to_string()).or_default();
         if matches!(method, "GAME_INIT" | "GAME_UPDATE") {
             mine.view = Some(data.into());
-        } else if PROMPTS.contains(&method) {
+        } else if asks(method) || matches!(method, "GAME_UPDATE_AND_INFORM" | "GAME_OVER") {
+            // A question, or that there is none.
             // The view came with the question, so the question is where it is read from. If it has none,
             // the last one still is what there is to see.
             let view = if data.contains("\"gameView\":{") { None } else { mine.seen() };
@@ -1586,7 +1598,8 @@ impl Server {
         let new = || ids::new(&self.config.name);
         let place = Place { table: new(), game: String::new(), chat: new(), owner, watchable: r.get("spectators").and_then(Value::as_bool).unwrap_or(true), keys: None };
         let rules = Rules { name: text(r, "name")?.into(), game: kind.into(), deck: deck.into(), free_mulligans: number(r, "freeMulligans").unwrap_or((seats.len() > 2) as i64) as i32, plain: false };
-        let t = Table::new(place, rules, seats.len(), computers, r.get("password").and_then(Value::as_str).unwrap_or("").into());
+        let mut t = Table::new(place, rules, seats.len(), computers, r.get("password").and_then(Value::as_str).unwrap_or("").into());
+        t.seed = self.deals();
         let id = t.id.clone();
         lock(&self.tables).insert(id.clone(), Arc::new(t));
         Ok(json!({"tableId": id}))
@@ -1643,6 +1656,12 @@ impl Server {
         Ok(json!({"joined": true}))
     }
 
+    /// What the next table is dealt by. With a seed for the server that is one after another, so it is asked
+    /// for in the order in which a connection asks for tables.
+    pub fn deals(&self) -> u64 {
+        self.config.seed.map_or_else(random, |first| first.wrapping_add(self.seeded.fetch_add(1, Ordering::Relaxed)))
+    }
+
     /// Deals the game and tells everyone it is on. It starts with the first question.
     pub fn start(self: &Arc<Server>, t: &Arc<Table>, live: &mut Option<Live>) -> Result<(), String> {
         let seats = {
@@ -1657,15 +1676,7 @@ impl Server {
             seats.clone()
         };
         let users: Vec<String> = seats.iter().filter(|s| s.2.is_none()).map(|s| s.0.clone()).collect();
-        let start = Start {
-            rules: t.rules.clone(),
-            seats: seats.into_iter().map(|(name, deck, skill)| Seat { name, deck, skill }).collect(),
-            seed: random(),
-            secret: random() | 1,
-            room: self.config.room,
-            think: self.config.think,
-            at: live::now(),
-        };
+        let start = self.start_of(t, seats.into_iter().map(|(name, deck, skill)| Seat { name, deck, skill }).collect());
         let mut l = self.deal(t, &start).inspect_err(|_| t.started.store(false, Ordering::Relaxed))?;
         let id = ids::new(&self.config.name);
         l.call(id.clone());
@@ -1687,6 +1698,10 @@ impl Server {
         Ok(())
     }
 
+    /// What the game at a table begins with, now that these sit there.
+    fn start_of(&self, t: &Table, seats: Vec<Seat>) -> Start {
+        Start { rules: t.rules.clone(), seats, seed: t.seed, secret: random() | 1, room: self.config.room, think: self.config.think, at: live::now() }
+    }
     fn deal(self: &Arc<Server>, t: &Arc<Table>, start: &Start) -> Result<Live, String> {
         if t.keys.is_none() {
             return start.deal(&self.prog, self.sender(t));
@@ -1735,12 +1750,13 @@ impl Server {
         asked_for(&lock(&self.tables), token)
     }
     /// A table where everyone sits already. If there is one for the same request, it is that one, and
-    /// not new.
-    pub fn table_for(&self, rules: Rules, seats: Vec<Seat>, keys: Keys) -> (Arc<Table>, bool) {
+    /// not new. Else it is dealt by this seed.
+    pub fn table_for(&self, rules: Rules, seats: Vec<Seat>, keys: Keys, seed: u64) -> (Arc<Table>, bool) {
         let new = || ids::new(&self.config.name);
         let place = Place { table: new(), game: String::new(), chat: String::new(), owner: String::new(), watchable: false, keys: Some(keys) };
         let computers = seats.iter().filter(|s| s.skill.is_some()).count();
-        let t = Table::new(place, rules, seats.len(), computers, String::new());
+        let mut t = Table::new(place, rules, seats.len(), computers, String::new());
+        t.seed = seed;
         *lock(&t.seats) = seats.into_iter().map(|s| (s.name, s.deck, s.skill)).collect();
         let mut all = lock(&self.tables);
         if let Some(t) = t.keys.as_ref().and_then(|k| asked_for(&all, &k.token)) {
@@ -2127,6 +2143,40 @@ mod tests {
     }
 
     #[test]
+    fn with_a_seed_each_table_is_dealt_by_the_next() {
+        let seeds = |seed| {
+            let s = Server::new(Program::new(&[]), Config { threads: 1, seed, ..Default::default() }).unwrap();
+            let dealt = |t: &Table| s.start_of(t, vec![]).seed;
+            let new = [(); 2].map(|_| dealt(&s.table_for(Rules::commander(2), vec![], Keys { open: false, seats: vec![], watch: String::new(), token: String::new() }, s.deals()).0));
+            lock(&s.users).insert("ann".into());
+            let old = s.create(&json!({"user": "ann", "name": "x", "gameType": Rules::commander(2).game, "deckType": game::FREEFORM, "seats": ["human", "human"]})).unwrap();
+            let old = dealt(&lock(&s.tables)[old["tableId"].as_str().unwrap()]);
+            [new[0], new[1], old]
+        };
+        assert_eq!(seeds(Some(5)), [5, 6, 7]);
+        let any = seeds(None);
+        assert!(any[0] != any[1] && any[1] != any[2]);
+    }
+
+    #[test]
+    fn a_connection_gets_its_seeds_in_the_order_in_which_it_asks() {
+        let s = Server::new(Program::new(&[]), Config { threads: 1, seed: Some(5), ..Default::default() }).unwrap();
+        let on = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (at, it) = (on.local_addr().unwrap().to_string(), s.clone());
+        std::thread::spawn(move || it.listen(on));
+        // Nothing is dealt meanwhile, so whatever is counted by then was counted as the requests were read.
+        let (go, wait) = channel::<()>();
+        s.later(Box::new(move || assert!(wait.recv().is_err())));
+        let mut c = crate::client::Caller::with(&at, "").unwrap();
+        for _ in 0..2 {
+            c.tell(proto::Start::default()).unwrap();
+        }
+        assert!(c.ask(proto::Stop { game: "none".into(), ..Default::default() }).is_err());
+        assert_eq!(s.deals(), 7);
+        drop(go);
+    }
+
+    #[test]
     fn whoever_follows_a_game_that_was_given_up_hears_of_it() {
         let s = Server::new(Program::new(&[]), Config { threads: 1, ..Default::default() }).unwrap();
         let on = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2492,9 +2542,9 @@ mod tests {
 
             // By the old protocol.
             for key in [None, Some("no")] {
-                assert!(Wire::with(&at, key).is_err());
+                assert!(Wire::with(&at, key, false).is_err());
             }
-            let mut ann = Wire::with(&at, Some("the key")).unwrap();
+            let mut ann = Wire::with(&at, Some("the key"), false).unwrap();
             let status = ann.ask(json!({"op": "status"})).unwrap();
             assert_eq!((&status["router"], &status["up"], &status["games"]), (&json!(true), &json!(2), &json!(0)));
             ann.ask(json!({"op": "login", "user": "ann"})).unwrap();

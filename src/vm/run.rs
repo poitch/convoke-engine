@@ -4,8 +4,10 @@ use super::jdk::{self, c as jc};
 use super::program::{BaseKind, Class, Ct, Method, Program};
 use super::value::*;
 use crate::java::sym::{intern, s, Sym};
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 
@@ -77,6 +79,8 @@ pub struct Vm {
     pub ops: u64,
     /// Methods to print the calls and results of, for finding mistakes: WATCH=canPlay,pay.
     watch: Vec<Sym>,
+    /// Stops a runaway script. Counts operations since the last answer.
+    pub budget: u64,
     /// The most objects one game may hold. A game is some 100,000.
     pub room: usize,
     /// What is being done came to an end before. What it leaves behind on the way depends on what was there
@@ -86,6 +90,9 @@ pub struct Vm {
     pub deadline: Option<std::time::Instant>,
     /// How much longer may be spent `besides` the move that is being made.
     pub besides_left: std::time::Duration,
+    /// Set every millisecond while profiling, so that the next call is counted.
+    tick: Arc<AtomicBool>,
+    profile: FxHashMap<&'static str, (u32, u32)>,
     /// How much a computer player may work out for one decision, in steps of the machine; nothing for
     /// no end. Steps and not seconds, so that a game run again goes the same way.
     pub think: u64,
@@ -94,10 +101,13 @@ pub struct Vm {
     pub hour: i32,
     /// What there is to know of the one thinking now: when they have to stop, and what to put back then.
     thought: Option<Thought>,
+    profiling: bool,
     found: Found,
     /// Runs the Java of whatever is done natively as well, and compares.
     checking: bool,
     stress: usize,
+    #[cfg(feature = "count")]
+    pub counts: FxHashMap<String, u64>,
     /// The operation at which to see again whether to stop.
     look_up: u64,
 }
@@ -166,10 +176,10 @@ const REST: usize = 25_000;
 
 impl Vm {
     pub fn new(prog: Arc<Program>) -> Vm {
-        let (checking, stress) = crate::flags::trials().unwrap_or_default();
+        let trials = crate::flags::trials().unwrap_or_default();
         Vm {
             prog, heap: Heap::default(), stack: vec![], frames: vec![], nest: 0, safe: 0, trying: false, inside: false, clean: None, answers: vec![], used: 0, was_clean: true,
-            events: vec![], delivered: 0, tap: None, asker: None, hurry: false, secret: 0, looking: false, looks: 0, moment: None, roots: vec![], ops: 0, watch: vec![], room: 6_000_000, sure: false, deadline: None, besides_left: Default::default(), think: 0, hour: 0, thought: None, found: Default::default(), checking, stress, look_up: 0,
+            events: vec![], delivered: 0, tap: None, asker: None, hurry: false, secret: 0, looking: false, looks: 0, moment: None, roots: vec![], ops: 0, watch: vec![], budget: u64::MAX, room: 6_000_000, sure: false, deadline: None, besides_left: Default::default(), tick: Default::default(), profile: Default::default(), think: 0, hour: 0, thought: None, profiling: false, found: Default::default(), checking: trials.check, stress: trials.stress, #[cfg(feature = "count")] counts: Default::default(), look_up: 0,
         }
     }
 
@@ -363,6 +373,67 @@ impl Vm {
         let v = self.events.get(self.delivered..).unwrap_or_default().to_vec();
         self.delivered = self.delivered.max(self.events.len());
         v
+    }
+
+    /// Counts which Java methods time is spent in.
+    pub fn start_profile(&mut self) {
+        self.profiling = true;
+        self.look_up = 0;
+        let tick = Arc::downgrade(&self.tick);
+        std::thread::spawn(move || {
+            while let Some(t) = tick.upgrade() {
+                t.store(true, Relaxed);
+                drop(t);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+    }
+    #[cold]
+    fn sample(&mut self) {
+        self.tick.store(false, Relaxed);
+        let mut seen: Vec<&'static str> = vec![];
+        for (i, f) in self.frames.iter().rev().enumerate() {
+            let n = f.code.name.as_str();
+            let e = self.profile.entry(n).or_default();
+            e.0 += (i == 0) as u32;
+            if !seen.contains(&n) {
+                seen.push(n);
+                e.1 += 1;
+            }
+        }
+    }
+    pub fn profile_text(&self) -> String {
+        let total: u32 = self.profile.values().map(|x| x.0).sum();
+        if total == 0 {
+            return String::new();
+        }
+        let mut v: Vec<_> = self.profile.iter().collect();
+        let mut out = String::new();
+        for (title, by_self) in [("alone", true), ("with what it calls", false)] {
+            v.sort_by_key(|x| std::cmp::Reverse(if by_self { x.1 .0 } else { x.1 .1 }));
+            out += &format!("time by method, {title}:\n");
+            for (n, (a, b)) in v.iter().take(if by_self { 25 } else { 70 }) {
+                out += &format!("  {:5.1}%  {n}\n", if by_self { *a } else { *b } as f64 * 100.0 / total as f64);
+            }
+        }
+        out
+    }
+
+    /// What the heap holds, by class.
+    pub fn live_text(&self) -> String {
+        let mut by: FxHashMap<Cls, (usize, usize)> = Default::default();
+        for o in self.heap.objects() {
+            let e = by.entry(o.cls).or_default();
+            e.0 += 1;
+            e.1 += o.size();
+        }
+        let mut v: Vec<_> = by.into_iter().collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.1 .1));
+        let mut out = format!("{} objects alive, {} KB:\n", self.heap.len(), v.iter().map(|x| x.1 .1).sum::<usize>() / 1024);
+        for (c, (n, b)) in v.iter().take(40) {
+            out += &format!("{n:9} {:7} KB  {}\n", b / 1024, self.prog.name(*c));
+        }
+        out
     }
 
     pub fn emit(&mut self, kind: Sym, args: Vec<V>) -> R<()> {
@@ -1276,7 +1347,14 @@ impl Vm {
     }
     #[cold]
     fn check(&mut self) -> R<()> {
-        self.look_up = self.ops + 1024;
+        if self.tick.load(Relaxed) {
+            self.sample();
+        }
+        if self.ops > self.budget {
+            return Err(self.fatal("this is taking too long"));
+        }
+        // Every call is looked at while they are being counted.
+        self.look_up = self.ops + if self.profiling { 1 } else { 1024 };
         if self.thought.as_ref().is_some_and(|t| self.ops > t.ops + self.think / 2 || t.base.is_some_and(|b| self.heap.len() > b + self.room / 4 * 3)) {
             return Err(self.cut(jc::InterruptedException));
         }
@@ -1396,6 +1474,19 @@ impl Vm {
         loop {
             let op = ops[pc];
             pc += 1;
+            #[cfg(feature = "count")]
+            {
+                let name = format!("{op:?}");
+                *self.counts.entry(name.split('(').next().unwrap().to_string()).or_default() += 1;
+                if let Op::Call(i) | Op::CallStatic(i) | Op::Ctor(i) | Op::CallSuper(i) = op {
+                    let st = &f.code.sites[i as usize];
+                    let to = match self.stack.get(self.stack.len().wrapping_sub(st.argc as usize + 1)) {
+                        Some(V::Obj(h)) if matches!(op, Op::Call(_)) => self.prog.name(self.heap.get(*h).cls).to_string(),
+                        _ => self.prog.name(st.cls).to_string(),
+                    };
+                    *self.counts.entry(format!("> {}.{}", to.rsplit('.').next().unwrap(), st.name)).or_default() += 1;
+                }
+            }
             match op {
                 Op::Null => self.push(V::Null),
                 Op::True => self.push(V::Bool(true)),

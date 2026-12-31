@@ -155,6 +155,9 @@ pub struct Program {
 
     lock: Mutex<()>,
     player: OnceLock<Cls>,
+    /// Problems found while linking or compiling, for whoever makes a list of them. Without one they
+    /// are said as they are found.
+    notes: OnceLock<Mutex<Vec<String>>>,
     /// The next `Class::place`.
     pub places: AtomicU32,
 }
@@ -219,6 +222,7 @@ impl Program {
 
             lock: Mutex::new(()),
             player: OnceLock::new(),
+            notes: Default::default(),
         };
         jdk::register(&mut p);
         Arc::new(p)
@@ -241,9 +245,47 @@ impl Program {
         f()
     }
 
-    /// Says a problem found while linking or compiling.
+    /// Compiles everything under a package that has not been yet, and what it declares on the way.
+    /// Returns how many methods there were.
+    pub fn compile_all(self: &Arc<Program>, wanted: impl Fn(&str) -> bool) -> usize {
+        let files: Vec<Sym> = self.files.keys().copied().filter(|f| wanted(f.str())).collect();
+        for f in files {
+            self.find(f);
+        }
+        let mut n = 0;
+        let mut i = 0;
+        while i < self.names.read().unwrap().1.len() {
+            let full = self.name(i as Cls);
+            if wanted(full.str()) && self.known(full).is_some() {
+                let k = self.class(i as Cls);
+                if k.decl.is_some() {
+                    self.locked(|| {
+                        for m in k.vt.values().flat_map(|v| v.iter()).chain(k.ctors.iter()).filter(|m| m.cls == k.id && m.decl.is_some() && m.native.is_none() && !m.is_abstract) {
+                            m.code.get_or_init(|| super::compile::method(self, m));
+                            n += 1;
+                        }
+                        k.clinit.get_or_init(|| super::compile::class_init(self, k));
+                        k.init.get_or_init(|| super::compile::instance_init(self, k));
+                    });
+                }
+            }
+            i += 1;
+        }
+        n
+    }
+
     pub fn note(&self, s: String) {
-        eprintln!("[engine] {s}");
+        match self.notes.get() {
+            Some(n) => n.lock().unwrap().push(s),
+            None => eprintln!("[engine] {s}"),
+        }
+    }
+    /// Makes a list of the problems found from here on, for `noted`.
+    pub fn take_notes(&self) {
+        self.notes.get_or_init(Default::default);
+    }
+    pub fn noted(&self) -> Vec<String> {
+        self.notes.get().map(|n| n.lock().unwrap().clone()).unwrap_or_default()
     }
 
     /// The number a class name goes by, linked or not.
@@ -337,6 +379,23 @@ impl Program {
             }
         }
         all
+    }
+    pub fn source(&self, class: &str) -> Option<&PathBuf> {
+        self.files.get(&intern(class))
+    }
+    pub fn source_files(&self) -> impl Iterator<Item = (&Sym, &PathBuf)> {
+        self.files.iter()
+    }
+
+    pub fn read_files(&self) -> Vec<PathBuf> {
+        self.read.lock().unwrap().iter().cloned().collect()
+    }
+    /// How much of the source is loaded: files read, classes in them, those linked, and their methods.
+    pub fn loaded(&self) -> [usize; 5] {
+        let linked: Vec<&Class> = self.classes.iter().filter_map(|c| c.get().copied()).collect();
+        let methods = |c: &&Class| c.vt.values().flat_map(|m| m.iter()).filter(|m| m.cls == c.id).count();
+        let run = |c: &&Class| c.vt.values().flat_map(|m| m.iter()).filter(|m| m.cls == c.id && m.code.get().is_some()).count();
+        [self.read.lock().unwrap().len(), self.names.read().unwrap().1.len(), linked.len(), linked.iter().map(methods).sum(), linked.iter().map(run).sum()]
     }
 
     fn read_file(&self, path: &Path) {

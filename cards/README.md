@@ -8,7 +8,7 @@ They are built into the engine. Each says at the top what it was printed as:
 // UNF 107 COMMON _____ Goblin
 ```
 
-Once XMage has a card, its own is used. Then ours can go.
+Once XMage has a card, its own is used, and `cards` says so. Then ours can go.
 
 **Stickers** (rule 123) are in `convoke/stickers`: all 48 sheets with their 96 abilities.
 Names, sizes and abilities change what a card is, stay on it while everyone can see it, and
@@ -53,4 +53,4 @@ stays as it was:
 - What a card's own continuous effect looks for in a filter that all copies of the card share.
 - What embalm and eternalize say of the token they make: only the text changes.
 
-The tests of these cards come in a later change.
+`tests/java` has tests of these, written like XMage's. `test convoke.test` runs them.

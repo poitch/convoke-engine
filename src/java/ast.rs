@@ -39,6 +39,8 @@ pub struct ClassDecl {
     pub inits: Vec<Init>,
     pub methods: Vec<Method>,
     pub inners: Vec<Arc<ClassDecl>>,
+    /// The names of its annotations.
+    pub marks: Vec<Sym>,
 }
 
 #[derive(Debug)]
@@ -94,6 +96,10 @@ pub struct Method {
     pub varargs: bool,
     pub ret: Ty,
     pub body: Option<Body>,
+    /// Where in its file it begins and ends, with its annotations.
+    pub at: (u32, u32),
+    /// Its annotations; for `@Test(expected = X.class)`, with the `X`.
+    pub marks: Vec<(Sym, Option<Sym>)>,
 }
 
 #[derive(Debug)]

@@ -59,7 +59,8 @@ Sizes of three ordinary messages, as JSON and as protobuf:
 | A question with three options | 347 | 109 |
 | An answer | 91 | 11 |
 
-Part of that is that names became numbers. What is lost is reading it off the wire.
+Part of that is that names became numbers. What is lost is reading it off the wire, so
+`convoke-engine listen` follows a game and prints what is said in it, or with `--raw` every message.
 
 What came of it, measured on 2026-12-26 on a Mac mini with the same four decks:
 
@@ -238,14 +239,19 @@ card sources in a small package.
 
 ## How it is checked
 
-The unit tests are here. In a later change come commands that play a recorded game by both protocols and
-compare them at each question, have players that know nothing but this protocol, kill engines under
-such games, try what each kind of client may and may not do, and send noise.
+- `replay --doubt` plays a recorded game again and compares the two protocols: at every second question what
+  whoever is asked is shown and offered, at every tenth what everybody else is shown too, and at each
+  question that the recorded answer can be given. The recorded games and dozens between random decks agree.
+  It does not compare piles, or what emblems, dungeons and planes are called.
+- `bots --new` has players that only know the protocol, and check that what they put together from
+  the changes is what the engine has.
+- `crash --new`, also `--routed`, kills engines and routers under such games.
+- `tour --new` tries what each kind of client may and may not do, and sends noise.
 
 ## In which order
 
-1. Done: the schema, starting and following, the state and its changes, answers, and the
-   router.
+1. Done: the schema, starting and following, the state and its changes, answers, the router, and
+   `replay --doubt`.
 2. Done: settings, skipping ahead, only what can be answered, taking back, and loops. Left for later: what
    cannot be paid for, and which lines of the log no longer hold.
 3. Done: convoke has moved over, and has let go of XMage and its bridge.

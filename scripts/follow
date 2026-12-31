@@ -1,0 +1,100 @@
+#!/bin/bash
+# See what is new in XMage, and whether this engine still agrees with it.
+#
+#   scripts/follow            the newest release
+#   scripts/follow master     what is not released yet
+#
+# Fetches that version beside the one in use, in a directory of the same name with -next after it, lists
+# the cards that came, went and changed, and runs it: every card built, the Java behind native code
+# compared, and XMage's own tests, with those that fail there and not on the version in use
+# (`failing.txt`). Writes a report and changes nothing else. To move to a version, put its tag or its
+# whole commit in `xmage.version`, the marks it prints in `natives.txt`, and what still fails in
+# `failing.txt`, once the report reads well.
+#
+# It runs where XMage's source and a built engine are, so call it through scripts/build-host.
+set -e
+cd "$(dirname "$0")/.."
+AT="${XMAGE_SRC:?set XMAGE_SRC to a checkout of XMage}"
+AT="${AT%/}"
+E="${ENGINE:-${CARGO_TARGET_DIR:-target}/release/convoke-engine}"
+USED="$(cat xmage.version)"
+WANT="${1:-$(git -C "$AT" ls-remote --tags --refs origin 'xmage_*' | sed 's,.*refs/tags/,,' | grep -E '^xmage_[0-9]+\.' | sort -V | tail -1)}"
+OUT="${OUT:-$(dirname "$AT")/follow}"
+NEXT="$AT-next"
+mkdir -p "$OUT"
+# What an earlier run found is not what this one did.
+rm -f "$OUT"/{cards,core,build,natives,marks,check,tests}.txt "$OUT/tests.tsv" "$OUT/report.md"
+
+if [ "$WANT" = "$USED" ]; then
+    echo "$USED is the newest release, and the one in use"
+    exit 0
+fi
+
+git -C "$AT" fetch -q --depth 1 --filter=blob:none origin "$([ "$WANT" = master ] && echo master || echo "refs/tags/$WANT:refs/tags/$WANT")"
+TO="$(git -C "$AT" rev-parse "$([ "$WANT" = master ] && echo FETCH_HEAD || echo "$WANT^{commit}")")"
+# The version in use is what is checked out. A clone of that alone need not know its tag.
+FROM="$(git -C "$AT" rev-parse HEAD)"
+if [[ "$USED" =~ ^[0-9a-f]{40}$ && "$USED" != "$FROM" ]]; then
+    echo "$AT is at $FROM, and xmage.version says $USED" >&2
+    exit 1
+fi
+dated() { git -C "$AT" log -1 --format=%ct "$1"; }
+if [ "$TO" = "$FROM" ] || [ "$(dated "$TO")" -le "$(dated "$FROM")" ]; then
+    echo "$WANT is not newer than the version in use, $USED"
+    exit 0
+fi
+its() { git -C "$1" rev-parse --path-format=absolute --git-common-dir; }
+if [ ! -d "$NEXT" ]; then
+    git -C "$AT" worktree add -q -f --no-checkout --detach "$NEXT" "$TO"
+elif [ "$(its "$NEXT" 2>/dev/null)" != "$(its "$AT")" ]; then
+    echo "$NEXT belongs to another checkout than $AT. Remove it, and this makes it anew" >&2
+    exit 1
+fi
+# Only the directories that are there in the one in use, whatever they were the last time.
+if git -C "$AT" sparse-checkout list > "$OUT/sparse.txt" 2>/dev/null; then
+    git -C "$NEXT" sparse-checkout set --stdin < "$OUT/sparse.txt"
+else
+    git -C "$NEXT" sparse-checkout disable
+fi
+# Nobody edits these, and an earlier run may have been stopped in the middle of this.
+git -C "$NEXT" checkout -q --force --detach "$TO"
+
+# Cards by what happened to them. A file is a card; its name is the class.
+git -C "$AT" diff --name-status --no-renames "$FROM" "$TO" -- Mage.Sets/src/mage/cards > "$OUT/cards.txt"
+git -C "$AT" diff --name-only "$FROM" "$TO" -- Mage/src/main > "$OUT/core.txt"
+of() { awk -v k="$1" '$1 == k { n = split($2, p, "/"); sub(/\.java$/, "", p[n]); print p[n] }' "$OUT/cards.txt"; }
+some() { of "$1" | head -"${2:-40}" | paste -sd ' ' - ; }
+
+# Each has its own process, so a crash in one is a line in the report and not the end of it.
+export XMAGE_SRC="$NEXT"
+"$E" cards > "$OUT/build.txt" 2>&1 &
+{ "$E" natives --against natives.txt; } > "$OUT/natives.txt" 2>&1 &
+"$E" natives > "$OUT/marks.txt" 2>&1 &
+"$E" check > "$OUT/check.txt" 2>&1 &
+wait || true
+: > "$OUT/tests.tsv" # written once the tests are through, which they may never be
+"$E" test --threads "${THREADS:-6}" --secs "${SECS:-500}" --each 25 --out "$OUT/tests.tsv" > "$OUT/tests.txt" 2>&1 || true
+
+{
+    echo "# XMage $WANT, against $USED"
+    echo
+    echo "Commit ${TO:0:12}, $(git -C "$AT" log -1 --format=%cd --date=short "$TO")."
+    echo
+    for k in "A new" "M changed" "D gone"; do
+        echo "- $(of "${k%% *}" | wc -l | tr -d ' ') cards ${k#* }: $(some "${k%% *}")"
+    done
+    echo "- $(wc -l < "$OUT/core.txt" | tr -d ' ') files of its rules changed"
+    echo
+    echo "## Cards"; echo; echo '```'; tail -5 "$OUT/build.txt"; echo '```'; echo
+    if grep -q "^ours is not used" "$OUT/build.txt"; then
+        echo "## Cards of our own that can go"; echo; sed -n 's/^ours is not used, .*: /- /p' "$OUT/build.txt"; echo
+    fi
+    echo "## Java behind native code"; echo; echo '```'; cat "$OUT/natives.txt"; echo '```'; echo
+    echo "## Not understood"; echo; echo '```'; head -20 "$OUT/check.txt"; tail -1 "$OUT/check.txt"; echo '```'; echo
+    echo "## XMage's tests"; echo; echo '```'; tail -4 "$OUT/tests.txt" | cut -c1-600; echo '```'; echo
+    [ -s "$OUT/tests.tsv" ] || { echo "**They did not get to the end, so nothing is known of them.**"; echo; }
+    echo "Failing here and not on $USED:"; echo; echo '```'
+    awk -F '\t' 'NR == FNR { known[$1]; next } $1 != "ok" && !($2 in known) { sub(/\\n.*/, "", $3); print $2 ": " substr($3, 1, 200) }' failing.txt "$OUT/tests.tsv"
+    echo '```'
+} > "$OUT/report.md"
+cat "$OUT/report.md"

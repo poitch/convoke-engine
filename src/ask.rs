@@ -872,6 +872,21 @@ impl Open {
         let best = found.first().map_or(0, |w| w.0.max(1));
         found.into_iter().filter(|w| w.0 <= best).take(20).map(|w| w.1.clone()).collect()
     }
+    /// Whether this answer is one of those that picks can come to. For checking against recorded games.
+    pub fn offers(&self, d: &Do) -> bool {
+        let pass = matches!(d, Do::Yes | Do::No | Do::Int(_) | Do::Text(None)) && self.ask.may_pass;
+        pass || *d == self.none || match (&self.form, d) {
+            (Form::One(ways) | Form::Pay(ways, _), d) => ways.iter().any(|w| w.first == *d),
+            (Form::Fight(list, _), Do::Id(n)) => list.iter().any(|l| l.0 == *n),
+            (Form::Targets(ids) | Form::Order(ids) | Form::Modes(ids, _), Do::Id(n)) => ids.contains(n),
+            // Enough has been chosen.
+            (Form::Targets(_), Do::Yes | Do::No) => self.ask.choices.iter().filter(|c| c.chosen).count() as i32 >= self.ask.min,
+            (Form::Number, Do::Int(n)) => (self.ask.min..=self.ask.max).contains(n),
+            (Form::Split, Do::Text(Some(t))) => t.split_whitespace().count() == self.ask.choices.len(),
+            (Form::Word(all), Do::Text(Some(t))) => all.iter().any(|w| w.0 == *t),
+            _ => false,
+        }
+    }
 }
 /// The target a question is about, to know it again.
 pub fn target(r: &mut Reader, q: &Question) -> R<Option<V>> {

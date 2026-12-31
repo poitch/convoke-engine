@@ -997,7 +997,8 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn step_of(name: &str) -> Step {
+/// What the protocol calls a step of XMage's.
+pub fn step_of(name: &str) -> Step {
     match name {
         "UNTAP" => Step::STEP_UNTAP,
         "UPKEEP" => Step::STEP_UPKEEP,

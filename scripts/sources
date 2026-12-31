@@ -24,5 +24,6 @@ git sparse-checkout set --no-cone \
     /Mage.Common/src/main/java/mage/ \
     /Mage.Server/src/main/ \
     /Mage.Server.Plugins/ \
-    /Mage.Sets/src/
+    /Mage.Sets/src/ \
+    /Mage.Tests/src/ /Mage.Tests/piperDecks/ '/Mage.Tests/*.dck'
 git checkout -q --detach "$WANT"

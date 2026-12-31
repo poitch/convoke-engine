@@ -23,7 +23,8 @@ pub const VERSION: u32 = 1;
 const LONGEST: [usize; 3] = [4 << 10, 256 << 10, 8 << 20];
 /// How many games a client that is not a host can follow at once.
 pub const FOLLOWS: usize = 32;
-const GONE: &str = "this game is gone";
+/// How a game has ended for whoever comes to it when nothing is left of it.
+pub const GONE: &str = "this game is gone";
 pub const HOSTS: &str = "only a host can do that";
 
 /// Why a request came to nothing.
@@ -272,9 +273,9 @@ impl Client {
             }
             Some(What::Start(x)) => {
                 hosts()?;
-                let (s, a) = (s.clone(), a.clone());
+                let (s, a, seed) = (s.clone(), a.clone(), s.deals());
                 self.server.later(Box::new(move || {
-                    if let Err(e) = start(&s, *x, &a) {
+                    if let Err(e) = start(&s, *x, seed, &a) {
                         a.say(Err(e));
                     }
                 }));
@@ -467,7 +468,7 @@ fn look_at(s: &Server, d: &Deck, kind: &str) -> Result<(game::Deck, proto::Check
 }
 
 /// Deals a game. It says so itself, before the game goes on.
-fn start(s: &Arc<Server>, x: proto::Start, a: &Answer) -> Result<(), Refused> {
+fn start(s: &Arc<Server>, x: proto::Start, seed: u64, a: &Answer) -> Result<(), Refused> {
     if x.token.chars().count() > 100 {
         return no(Code::CODE_BAD_REQUEST, "a token has up to 100 letters");
     }
@@ -509,7 +510,7 @@ fn start(s: &Arc<Server>, x: proto::Start, a: &Answer) -> Result<(), Refused> {
     }
     let key = || format!("{:016x}{:016x}", random(), random());
     let keys = Keys { open: x.open, seats: seats.iter().map(|_| key()).collect(), watch: key(), token: x.token };
-    let (t, new) = s.table_for(rules, seats, keys);
+    let (t, new) = s.table_for(rules, seats, keys, seed);
     if !new {
         // The same request came twice at once.
         started(s, &t, a);

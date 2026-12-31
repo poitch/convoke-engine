@@ -1,4 +1,4 @@
-//! Reads Java source: just the language XMage is written in (Java 8, without its annotations).
+//! Reads Java source: just the language XMage is written in (Java 8, annotations kept only on classes and methods).
 pub mod ast;
 pub mod lex;
 pub mod parse;

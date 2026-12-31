@@ -1,0 +1,14 @@
+#!/bin/bash
+# Time two random games at once, and with decks two games of those and a profile of one besides. Their seeds
+# are fixed, so the same prints mean that the same messages were sent.
+# usage: scripts/bench [deck...]
+cd "$(dirname "$0")/.."
+DECKS="${1+$(printf '%q ' "$@")}"
+exec scripts/build-host "cargo build --release --message-format short 2>&1 | grep -E '^(src.*)?(error|warning)' | head -30
+cargo build --release -q 2>/dev/null || exit 1
+O=\$(mktemp -d)
+bench() { n=\$1; shift; nice \"\$ENGINE\" bench \"\$@\" > \"\$O/\$n.txt\" 2>&1 || touch \"\$O/bad\"; }
+for i in 2 3; do bench bench-r\$i --random --seed \$i & done
+if [ $# -gt 0 ]; then for i in 3 4; do bench bench-d\$i $DECKS --seed \$i & done; bench profile $DECKS --seed 3 --profile & fi
+wait; cat \"\$O\"/bench-*.txt | cut -c1-400; head -\${LINES_SHOWN:-45} \"\$O/profile.txt\" 2>/dev/null | tail -n +2 | cut -c1-120
+[ ! -e \"\$O/bad\" ]; bad=\$?; rm -rf \"\$O\"; exit \$bad"

@@ -1,0 +1,32 @@
+#!/bin/bash
+# Record the games in tests/games again, or only those that are named. A game can only be played again
+# with the cards it was played with, so this follows a move to another version of XMage, and a change
+# to a card of ours. Afterwards see that `scripts/replays` agrees, and that the two that went wrong
+# still do without what mends them (tests/games/README.md, which also says why `many-blocks` is not here).
+#
+# A game that does not get as far as it should is not taken, and then no file is changed on this machine.
+cd "$(dirname "$0")/.."
+scripts/build-host "ONLY=$(printf %q "$*")"'; cargo build --release --message-format short 2>&1 | grep -E "^(error|src.*error)" -A12 | head -60; [ ${PIPESTATUS[0]} = 0 ] || exit 1
+T=$(mktemp -d); D=tests/games/decks
+record() { # name, moves to keep, and how to deal it
+    n=$1; keep=$2; shift 2
+    case " ${ONLY:-$n} " in *" $n "*) ;; *) return ;; esac
+    nice "$ENGINE" bots "$@" --new --games 1 --threads 1 --secs 60 --diary "$T/$n" > "$T/$n.txt" 2>&1
+    find "$T/$n" -name "*.jsonl" -exec head -n $((keep + 1)) {} \; > "$T/$n.jsonl" 2>/dev/null
+    made=$(($(wc -l < "$T/$n.jsonl") - 1))
+    if [ $made = $keep ]; then echo "$n: $(tail -1 "$T/$n.txt" | cut -c1-160)"
+    else echo "FAIL  $n: $((made < 0 ? 0 : made)) moves of $keep"; tail -5 "$T/$n.txt" | cut -c1-300; touch "$T/bad"; fi
+}
+b=$D/blocks-alone.txt; f=$D/failed-look.txt; s=$D/stickers.txt; a=$D/attractions.txt
+record blocks-alone 900 $b $b $b $b --seed 5 &
+record failed-look 900 $f $f $f $f --seed 5 &
+record computers 272 --random --ai 2 --skill 2 --seed 201 &
+record random 700 --random --seed 77 &
+record stickers 700 $s $s $s $s --seed 9 &
+record attractions 700 $a $a $a $a --seed 9 &
+wait
+for n in $ONLY; do [ -e "$T/$n.jsonl" ] || { echo "FAIL  $n is not a game this can record"; touch "$T/bad"; }; done
+[ -e "$T/bad" ] || cp "$T"/*.jsonl tests/games/ || touch "$T/bad"
+[ ! -e "$T/bad" ]; bad=$?; rm -rf "$T"; exit $bad' || exit 1
+HOST="${CONVOKE_BUILD_HOST:-$(cat .local/host 2>/dev/null)}"
+[ -z "$HOST" ] || scp -q "$HOST:convoke-engine/src/tests/games/*.jsonl" tests/games/

@@ -34,10 +34,13 @@ the same machine runs them, and each replacement has to keep them passing.
 ## Native code answers to the Java
 
 - `vm/fast.rs` does small methods natively, only for speed. Each gives what its
-  Java gives; `CHECK=1` runs both and stops where they differ, and XMage's tests
-  are run that way before a change to them is kept. What runs those comes in a later change.
+  Java gives; `CHECK=1` runs both and says where they differ, and XMage's tests
+  are run that way before a change to them is kept.
 - `vm/ours.rs` changes lines of XMage's Java as they are read. Each change names
   the exact text it replaces and how often it is there.
+- `natives.txt` holds a mark for every method that native code stands in for,
+  made from its Java without comments or spacing. When XMage changes one, the
+  mark differs, and a person compares the two before the version is moved.
 
 ## Many games
 
@@ -111,9 +114,9 @@ the same machine runs them, and each replacement has to keep them passing.
   questions that may never be asked now. What holds whatever is asked stays: that
   somebody watched, left or conceded, or said how much they want to be asked. That a move
   is left out is one more line in the diary, and nothing is taken out of the file.
-- Unit tests check what stays and goes with a move that is left out, and what happens when the disk is
-  full. What kills a server over and over, and compares what players are shown before and after, comes
-  in a later change.
+- `crash` checks from outside that games come back, with a server that is killed and
+  players that compare what they are shown before and after. What stays and goes with a
+  move that is left out, and what happens when the disk is full, only unit tests check.
 
 ## Many machines
 
@@ -149,3 +152,6 @@ the same machine runs them, and each replacement has to keep them passing.
 - By the bridge's protocol an engine shows its open questions again to every connection
   that is new to a game, the first time that asks for it. A question is never lost with the
   connection it was sent on.
+- `crash --routed` kills, freezes, empties and removes engines under their games, and
+  the router too. With `--new` its players follow their games again when they are cut off, and
+  without it they are only refused what they ask meanwhile.

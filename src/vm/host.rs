@@ -1,6 +1,6 @@
 //! What XMage gets from outside its rules code (its card and token databases, reflection), and the
 //! methods this engine answers itself instead of running their Java.
-use super::program::Native;
+use super::program::{Native, Program};
 use super::run::{Answer, Exc, Vm, R};
 use super::value::*;
 use crate::disk;
@@ -257,6 +257,19 @@ fn respond(vm: &mut Vm, player: &V, game: &V) -> R<V> {
     }
 }
 
+/// Reads XMage's own deck format: `2 [M10:145] Lightning Bolt`, with `SB:` before a sideboard card.
+fn dck(vm: &mut Vm, text: &str) -> R<V> {
+    let line = Regex::new(r"^(SB:)?\s*(\d+)\s*\[([^\]:]+):([^\]:]+)\]\s*(.*?)\s*$").unwrap();
+    let out = make(vm, "mage.cards.decks.DeckCardLists", &[])?;
+    for m in text.lines().filter_map(|l| line.captures(l)) {
+        let args = [V::str(&m[5]), V::str(&m[4]), V::str(&m[3]), V::Int(m[2].parse().unwrap_or(1))];
+        let card = make(vm, "mage.cards.decks.DeckCardInfo", &args)?;
+        let to = vm.call_str(&out, if m.get(1).is_some() { "getSideboard" } else { "getCards" }, &[])?;
+        vm.call_str(&to, "add", &[card])?;
+    }
+    Ok(out)
+}
+
 fn playable(vm: &mut Vm, name: &str, this: &V, a: &[V], n: usize) -> R<V> {
     let run = |vm: &mut Vm| vm.safely(|vm| vm.original("mage.players.PlayerImpl", name, this, a));
     if a.len() != n {
@@ -310,6 +323,14 @@ const NATIVES: &[(&str, &str, Native)] = &[
     // There is no database to fill, and nothing to save games to.
     ("mage.cards.repository.CardScanner", "scan", |_, _, _| Ok(V::Null)),
     ("mage.collectors.DataCollectorServices", "init", |_, _, _| Ok(V::Null)),
+    ("mage.cards.decks.importer.DeckImporter", "importDeckFromFile", |vm, _, a| {
+        let name = vm.str(&a[0])?;
+        let p = vm.prog.clone();
+        let tests = p.data.roots.iter().find(|r| r.ends_with("Mage.Tests/src/test/java"));
+        let text = tests.and_then(|r| disk::text(&r.join("../../..").join(&name)));
+        let Some(text) = text else { return Err(vm.fatal(format!("no deck {name}"))) };
+        dck(vm, &text)
+    }),
     ("mage.util.ThreadUtils", "isRunGameThread", |_, _, _| Ok(V::Bool(true))),
     ("mage.util.ThreadUtils", "ensureRunInGameThread", |_, _, _| Ok(V::Null)),
     ("mage.util.DebugUtil", "getMethodNameWithSource", |_, _, _| Ok(V::str(""))),
@@ -393,6 +414,29 @@ fn all() -> impl Iterator<Item = &'static (&'static str, &'static str, Native)> 
 }
 pub fn natives() -> FxHashMap<(Sym, Sym), Native> {
     all().map(|(c, m, f)| ((intern(c), intern(m)), *f)).collect()
+}
+
+/// Every method that is not run from its Java, by class and name.
+pub fn names() -> impl Iterator<Item = (&'static str, &'static str)> {
+    all().map(|(c, m, _)| (*c, *m))
+}
+
+/// Natives whose Java has gone, so they answer nothing.
+pub fn stale(p: &Program) -> Vec<String> {
+    let mut out = vec![];
+    for (c, m, _) in all() {
+        let there = p.find_str(c).is_some_and(|c| *m == "<init>" || p.class(c).vt.contains_key(&intern(m)));
+        if !there {
+            out.push(format!("{c}.{m}"));
+        }
+    }
+    for x in super::ours::PATCHES {
+        let src = p.source(x.class).and_then(|f| disk::text(f)).unwrap_or_default();
+        out.extend(super::ours::patched(x.class, src).1);
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 #[cfg(test)]

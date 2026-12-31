@@ -1,17 +1,24 @@
 pub mod ask;
 pub mod auto;
-#[cfg(test)]
+pub mod autopilot;
+pub mod bots;
+pub mod caller;
 pub mod client;
+pub mod crash;
+pub mod cutoff;
 pub mod desk;
 pub mod diary;
 pub mod disk;
 pub mod door;
+pub mod doubt;
 pub mod flags;
 pub mod game;
 pub mod ids;
 pub mod java;
 pub mod json;
 pub mod live;
+pub mod manners;
+pub mod load;
 pub mod post;
 #[rustfmt::skip]
 #[allow(clippy::all)]
@@ -23,5 +30,8 @@ pub mod see;
 pub mod server;
 pub mod squash;
 pub mod state;
+pub mod upstream;
+pub mod suite;
+pub mod tour;
 pub mod vm;
 pub mod wire;

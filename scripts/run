@@ -1,4 +1,5 @@
 #!/bin/bash
 # Build, and only if that works, run the engine.
-#   scripts/run serve
-"$(dirname "$0")/build-host" "cargo build --release --message-format short 2>&1 | grep -E '^(error|src.*error)' -A12 | head -${ERRS:-90}; [ \${PIPESTATUS[0]:-0} = 0 ] && \$ENGINE $*"
+#   scripts/run cards
+ARGS="${1+$(printf '%q ' "$@")}"
+"$(dirname "$0")/build-host" "cargo build --release --message-format short 2>&1 | grep -E '^(error|src.*error)' -A12 | head -${ERRS:-90}; [ \${PIPESTATUS[0]:-0} = 0 ] && \"\$ENGINE\" $ARGS"

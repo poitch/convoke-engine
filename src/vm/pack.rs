@@ -17,7 +17,6 @@ impl std::fmt::Debug for Frozen {
     }
 }
 impl Frozen {
-    #[cfg(test)]
     pub fn size(&self) -> usize {
         size_of::<Frozen>() + self.bytes.len() + self.held.capacity() * size_of::<V>()
     }
@@ -655,7 +654,6 @@ impl Heap {
         }
     }
     /// How much is kept while asleep, besides the strings others have too.
-    #[cfg(test)]
     pub fn slept(&self) -> usize {
         self.asleep.as_ref().map_or(0, |z| z.bytes.len() + z.texts.len() + z.held.len() * size_of::<V>() + z.lent.len() * 12 + z.turns.iter().map(|t| t.size()).sum::<usize>())
     }
