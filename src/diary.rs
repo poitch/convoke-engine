@@ -42,7 +42,7 @@ pub enum Move {
     Text(Option<String>),
     /// An answer that names a thing in the game.
     Named(String),
-    /// Mana of a colour, from that player's pool.
+    /// Mana of a color, from that player's pool.
     Mana(Sym, String),
     Act(Sym, Option<String>),
     /// How much they want to be asked. Not a move, but the game goes another way for it.

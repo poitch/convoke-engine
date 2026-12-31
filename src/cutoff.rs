@@ -46,6 +46,10 @@ fn status(c: &mut Caller) -> Res<proto::Status> {
         r => Err(format!("no status but {r:?}")),
     }
 }
+/// The tables whose games are on.
+fn on(c: &Crowd) -> Vec<usize> {
+    (0..c.tables.len()).filter(|t| c.tables[*t].over.is_none()).collect()
+}
 /// The seats at these tables.
 fn seats(c: &Crowd, of: impl IntoIterator<Item = usize>) -> Vec<u32> {
     of.into_iter().flat_map(|t| (0..c.tables[t].keys.len()).map(move |i| Crowd::number(t, i))).collect()
@@ -84,14 +88,14 @@ fn older(dir: &Path) -> std::io::Result<()> {
 
 /// Kills the engine under these tables, `kills` times and once at rest, and then makes moves that bring
 /// down a thread and all of it. The tables where those were made are in `hit` then, also if it cannot go on.
-fn bring_down(faults: &mut Faults, server: &mut Server, c: &mut Crowd, tables: &[Vec<Seat>], kills: usize, play: Duration, dir: &Path, hit: &mut Vec<usize>) -> Res<()> {
+fn bring_down(faults: &mut Faults, server: &mut Server, c: &mut Crowd, kills: usize, play: Duration, dir: &Path, hit: &mut Vec<usize>) -> Res<()> {
     for k in 0..=kills {
         // Not at a round moment.
         let more = c.rng.random() >> 8 & 0xFF;
         c.play_on(play + Duration::from_millis(more as u64))?;
         let rest = k == kills;
         let before = if rest { c.settle()?; Some(look(c)) } else { None };
-        let on: Vec<usize> = (0..tables.len()).filter(|t| c.tables[*t].over.is_none()).collect();
+        let on = on(c);
         let its = seats(c, on.iter().copied());
         let was = streams(c, &its);
         if (k == 0 || rest) && on.is_empty() {
@@ -127,7 +131,7 @@ fn bring_down(faults: &mut Faults, server: &mut Server, c: &mut Crowd, tables: &
     for what in ["thread", "server"] {
         c.settle()?;
         // The first that is on, and then the last.
-        let on: Vec<usize> = (0..tables.len()).filter(|t| c.tables[*t].over.is_none()).collect();
+        let on = on(c);
         let Some(&t) = (if what == "thread" { on.first() } else { on.last() }) else {
             faults.push(none_on(&format!("a move that brings down the {what}")));
             continue;
@@ -215,11 +219,11 @@ pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, p
         faults.push(format!("with one connection by each protocol it counts {connected}"));
     }
     let mut hit = vec![];
-    let done = bring_down(faults, &mut server, &mut c, tables, kills, play, dir, &mut hit);
+    let done = bring_down(faults, &mut server, &mut c, kills, play, dir, &mut hit);
     // Also if that could not go on, as this may be why.
     faults.extend(heard(&c));
     let known = c.report.errors.clone();
-    println!("{} games ended, {} answers, connected {} more times", c.report.finished, c.report.answers, c.report.redialled);
+    println!("{} games ended, {} answers, connected {} more times", c.report.finished, c.report.answers, c.report.redialed);
 
     // What was written down is the game that was played, also after such a move.
     let there = diaries(dir);
@@ -257,7 +261,7 @@ pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, p
     w.ask(proto::Stop { game: id.clone(), ..Default::default() })?;
 
     // Nothing is left once the games are stopped.
-    let on: Vec<usize> = (0..c.tables.len()).filter(|t| c.tables[*t].over.is_none()).collect();
+    let on = on(&c);
     for t in &c.tables {
         let r = w.reply(proto::Stop { game: t.id.clone(), ..Default::default() }, Duration::from_secs(60))?;
         // A server that has started again is without those that had ended.
@@ -306,7 +310,7 @@ fn take_down(faults: &mut Faults, (engines, router, key): &mut Behind, c: &mut C
     check(spread.iter().all(|n| *n > 0), format!("{} games are spread over the engines: {spread:?}", tables.len()));
 
     // The games of an engine that are on, and those elsewhere.
-    let on = |c: &Crowd, i: usize| -> (Vec<usize>, Vec<usize>) { (0..c.tables.len()).filter(|t| c.tables[*t].over.is_none()).partition(|t| ids::engine(&c.tables[*t].id) == Some(NAMES[i])) };
+    let on = |c: &Crowd, i: usize| -> (Vec<usize>, Vec<usize>) { on(c).into_iter().partition(|t| ids::engine(&c.tables[*t].id) == Some(NAMES[i])) };
     // All may be over by now, and then new ones begin until there is one of each.
     let mut late = 0;
     let mut some = |c: &mut Crowd, engines: &[Server], i: usize| -> Res<(Vec<usize>, Vec<usize>)> {
@@ -358,12 +362,12 @@ fn take_down(faults: &mut Faults, (engines, router, key): &mut Behind, c: &mut C
     // One hangs, which looks like a machine that lost its power, and then goes on.
     let its = some(c, &engines, 1)?.0;
     let mut other = Caller::with(&router.at, &key)?;
-    let (stopped, start, dialled) = (engines[1].signal("-STOP"), Instant::now(), c.report.redialled);
+    let (stopped, start, dialed) = (engines[1].signal("-STOP"), Instant::now(), c.report.redialed);
     c.may_be_cut = true;
     other.tell(proto::Stop { game: ids::new("west"), ..Default::default() })?;
     let (said, long) = (ask_of(&mut other, "east"), start.elapsed());
     check(said == none && long < Duration::from_secs(2), format!("whoever waits for an engine that hangs is answered by another, after {long:.1?}: {said:?}"));
-    while c.report.redialled == dialled && start.elapsed() < Duration::from_secs(14) {
+    while c.report.redialed == dialed && start.elapsed() < Duration::from_secs(14) {
         c.play_on(Duration::from_millis(100))?;
     }
     let noticed = start.elapsed();

@@ -1,6 +1,6 @@
 package org.jsoup;
 
-/** The little that XMage asks of the library of this name: what a line of its log says without its colours. */
+/** The little that XMage asks of the library of this name: what a line of its log says without its colors. */
 public class Jsoup {
 
     private final String text;

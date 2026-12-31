@@ -25,7 +25,7 @@ And from writing players for it, which had to make up for what was missing:
 | Missing | What a client did about it |
 |---|---|
 | Whose a spell or ability on the stack is | guesses from the words of the log |
-| Which mana sources can pay for this | reads the rules text for "add" and compares colours |
+| Which mana sources can pay for this | reads the rules text for "add" and compares colors |
 | What is being paid, in the second and third question about one payment | remembers it from the first |
 | Which costs a player can afford | nothing: a bot tried to cast one creature some 500 times in a turn, with a cost it could not pay |
 | That something was taken back | nothing: the log kept 500 lines of sacrifices that never came to be |
@@ -155,7 +155,7 @@ that changes that. An `Answer` picks any of them by number.
   asks about them one by one, and the engine answers for the player until it is done or something
   comes up that they were not asked.
 - **`PAY`** says what is left to pay, for what, and lists only sources that help, or all that can be used
-  if none does. One choice for each ability and colour, and no second and third question. What was picked
+  if none does. One choice for each ability and color, and no second and third question. What was picked
   and is not needed any more is not used.
 - An answer to a question that has gone by is refused by its number. After a crash the same question comes
   again with other ids, so an answer also says in which `stream` it was read.

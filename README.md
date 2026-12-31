@@ -253,7 +253,7 @@ report. It changes nothing: a person reads the report and then moves
 `tools/missing_cards.py` lists the cards that XMage lacks by group, and in each the most played first. It
 compares a checkout with Scryfall's "oracle cards" file, and its first lines say how.
 
-## Licence
+## License
 
 MIT or Apache-2.0, at your choice. The XMage scripts it runs are MIT; see `NOTICE`.
 

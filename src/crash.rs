@@ -333,7 +333,7 @@ impl Hub {
         Ok(())
     }
     /// Goes on by another connection. What was asked by the last one has no reply any more.
-    fn dialled(&mut self, wire: Wire) {
+    fn dialed(&mut self, wire: Wire) {
         self.wire = wire;
         self.sent.clear();
     }
@@ -525,7 +525,7 @@ fn trip(hub: &mut Hub, server: &mut Server, what: &str, i: usize) -> Res<String>
             }
             Ok(w)
         })?;
-        hub.dialled(wire);
+        hub.dialed(wire);
     }
     let after = hub.look_at(&all)?;
     // By asking, whoever has just connected is also sent the open questions once more.
@@ -602,8 +602,8 @@ fn bring_down(faults: &mut Faults, server: &mut Server, hub: &mut Hub, kills: us
         server.kill();
         let down = Instant::now();
         server.again()?;
-        hub.dialled(server.dial()?);
-        let dialled = down.elapsed();
+        hub.dialed(server.dial()?);
+        let dialed = down.elapsed();
         let after = hub.look().map_err(|e| format!("kill {}: a game is gone: {e}", k + 1))?;
         let (back, away) = (down.elapsed(), after.iter().filter(|g| g.iter().any(|s| s["view"].is_null())).count());
         if away > 0 {
@@ -640,7 +640,7 @@ fn bring_down(faults: &mut Faults, server: &mut Server, hub: &mut Hub, kills: us
         }
         faults.extend(changed(&before, &after));
         println!(
-            "kill {}{}: {on} of {} games on, {} answers so far; answering again after {dialled:.1?}, every game back after {back:.1?}; {lines} lines of the logs compared",
+            "kill {}{}: {on} of {} games on, {} answers so far; answering again after {dialed:.1?}, every game back after {back:.1?}; {lines} lines of the logs compared",
             k + 1, if rest { ", at rest" } else { "" }, hub.games.len(), hub.games.iter().map(|g| g.answers).sum::<usize>()
         );
     }
@@ -705,7 +705,7 @@ pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, p
     faults.extend(remove(&mut hub, 0));
     server.kill();
     server.again()?;
-    hub.dialled(server.dial()?);
+    hub.dialed(server.dial()?);
     for g in 1..hub.games.len() {
         faults.extend(remove(&mut hub, g));
     }
@@ -923,7 +923,7 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
 
     router.kill();
     router.again()?;
-    hub.dialled(router.dial()?);
+    hub.dialed(router.dial()?);
 
     let d = changed(&before, &hub.look()?);
     check(d.is_empty(), format!("the router is killed, and the next one knows every game {}", d.first().map_or("", |d| d)));

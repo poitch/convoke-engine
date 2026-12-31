@@ -211,7 +211,7 @@ def main():
         else:
             missing.append(rec)
     # A keyword counts as missing from XMage when next to none of its cards are there. Those of one or
-    # two cards are flavour words, which Scryfall lists with the keywords, and not mechanics.
+    # two cards are flavor words, which Scryfall lists with the keywords, and not mechanics.
     said = {'Open an Attraction', 'Roll to Visit Your Attractions', 'Hidden agenda', 'Double agenda', 'Augment', 'Intensity'}
     new_kw = {k for k, n in lacks_kw.items() if n >= 3 and k not in said and has_kw[k] <= max(1, n // 10)}
     # Sets the newer XMage has more cards of than ours: work on them goes on.

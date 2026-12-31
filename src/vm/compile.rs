@@ -356,7 +356,7 @@ pub fn default_ctor(p: &Program, cls: &'static Class, argc: usize) -> &'static C
     finish(p, cls, s::init, r.map(|_| c.done()))
 }
 
-/// Field initialisers and initialiser blocks of an instance.
+/// Field initializers and initializer blocks of an instance.
 pub fn instance_init(p: &Program, cls: &'static Class) -> &'static Code {
     let d: &'static ClassDecl = unsafe { std::mem::transmute(cls.decl.as_deref().unwrap()) };
     let mut c = new_comp(p, cls, intern("<fields>"), false);

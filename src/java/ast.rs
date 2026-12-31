@@ -35,7 +35,7 @@ pub struct ClassDecl {
     pub imps: Vec<Ty>,
     pub consts: Vec<EnumConst>,
     pub fields: Vec<Field>,
-    /// Field initialisers and blocks, in source order.
+    /// Field initializers and blocks, in source order.
     pub inits: Vec<Init>,
     pub methods: Vec<Method>,
     pub inners: Vec<Arc<ClassDecl>>,
