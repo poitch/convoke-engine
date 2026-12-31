@@ -65,7 +65,7 @@ impl Way {
 #[derive(Clone, Debug)]
 enum Form {
     One(Vec<Way>),
-    /// Towards the cost of this ability.
+    /// Toward the cost of this ability.
     Pay(Vec<Way>, u32),
     /// Each creature, and whom or what it can attack or block.
     Fight(Vec<(u32, Vec<u32>)>, bool),
@@ -91,7 +91,7 @@ pub struct Open {
 /// What a player wants, as far as XMage has not been told yet.
 #[derive(Clone, Debug)]
 pub enum Goal {
-    /// Which ability of what was just picked, and which colour of mana. It is asked right then or not at all.
+    /// Which ability of what was just picked, and which color of mana. It is asked right then or not at all.
     Ability { id: Option<u32>, color: Option<char> },
     /// Who is to fight whom, and what has been tried for that: `true` to take it back.
     Fight { want: Vec<(u32, u32)>, tried: Vec<(u32, u32, bool)>, now: Option<(u32, u32)>, block: bool },
@@ -857,7 +857,7 @@ impl Open {
         let mut found: Vec<(u32, &String)> = all.iter().map(|w| (like(&w.1), &w.1)).collect();
         found.sort_by_key(|w| w.0);
         if found.first().is_some_and(|w| w.0 == 2) {
-            // Nothing has that in it, so it is misspelt: those that are nearly that, if any are.
+            // Nothing has that in it, so it is misspelled: those that are nearly that, if any are.
             let long = said.chars().count();
             let most = (long / 3).max(2);
             // Every letter it is longer or shorter by is one that has to be put in or left out.

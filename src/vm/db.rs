@@ -47,7 +47,7 @@ impl Fact {
             _ => 1,
         })).sum()
     }
-    /// Whether the cost has a colour (`W`, `U`, …).
+    /// Whether the cost has a color (`W`, `U`, …).
     pub fn has(&self, color: char) -> bool {
         self.cost.contains(color)
     }

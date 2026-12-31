@@ -3,7 +3,7 @@ convoke-engine runs card scripts and rules classes from XMage
 are not part of this repository. Some of its code is: `src/vm/ours.rs` quotes the
 lines of XMage that it changes, and some of `cards/` began as cards that XMage has
 switched off. XMage is distributed under the MIT License, reproduced here as that
-licence requires:
+license requires:
 
     MIT License
 

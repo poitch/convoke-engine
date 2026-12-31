@@ -94,7 +94,7 @@ the same machine runs them, and each replacement has to keep them passing.
   are open, is tried again for some three seconds. After that the thread goes down with
   whatever needed it, so that nothing is kept of half a card, and the next game to want
   that card reads it again. A move that needed it is left out like any other, but that does
-  not count towards the three times.
+  not count toward the three times.
 - A game is given up as well if it cannot be made again without such a file, if its diary is
   the file, or if it came to one three times after the same move, since then it may not get
   past it. But its diary stays where it is for the next server, unless somebody ends

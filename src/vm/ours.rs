@@ -131,7 +131,7 @@ pub const PATCHES: &[Patch] = &[
     patch("mage.game.match.MatchImpl", 1, "shufflePlayers();", "if (!convoke.Fixes.seated()) shufflePlayers();"),
     // XMage puts everyone before those who sat down earlier, so turns and priority would go round the wrong way.
     patch("mage.util.CircularList", 1, "add(this.index, element);", "add(convoke.Fixes.seated() ? list.size() : this.index, element);"),
-    // The land's {C} and the colour it makes for a life are not the same to whoever pays.
+    // The land's {C} and the color it makes for a life are not the same to whoever pays.
     patch("mage.player.human.HumanPlayer", 1, "ManaUtil.tryToAutoPay(unpaid, useableAbilities);", "convoke.Fixes.ways(unpaid, useableAbilities);"),
     // The score, whether it is rated, how many wins it takes: nothing that is so of our games.
     patch("mage.game.match.MatchImpl", 1, "sb.append(\"<br/><b>Match score:</b><br/>\");", "if (convoke.Fixes.seated()) return \"Game has started\"; sb.append(\"<br/><b>Match score:</b><br/>\");"),

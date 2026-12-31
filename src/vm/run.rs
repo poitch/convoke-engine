@@ -30,7 +30,7 @@ pub struct Frame {
     code: &'static Code,
     pc: u32,
     base: u32,
-    /// The caller wants no result (constructors, initialisers).
+    /// The caller wants no result (constructors, initializers).
     drop: bool,
 }
 
@@ -135,7 +135,7 @@ pub enum Answer {
     Int(i32),
     /// Nothing at all is an answer to some choices.
     Text(Option<String>),
-    /// Mana of a colour (`WHITE`, …) floating in a player's pool.
+    /// Mana of a color (`WHITE`, …) floating in a player's pool.
     Mana(Sym, u32),
     /// This player concedes, whoever was asked.
     Concede(u32),
@@ -620,9 +620,9 @@ impl Vm {
         if matches!(self.heap.statics.get(self.prog.class(c).place as usize), Some(Some(_))) {
             return Ok(());
         }
-        self.initialise(c)
+        self.initialize(c)
     }
-    fn initialise(&mut self, c: Cls) -> R<()> {
+    fn initialize(&mut self, c: Cls) -> R<()> {
         let k = self.class(c);
         self.heap.set_statics(k.place, k.static_defaults.clone());
         if k.decl.is_none() {

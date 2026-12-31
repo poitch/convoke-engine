@@ -259,7 +259,7 @@ public class Look {
         return false;
     }
     /**
-     * Whether one mana of this kind can go towards a cost, also where it counts as another kind. That can depend on
+     * Whether one mana of this kind can go toward a cost, also where it counts as another kind. That can depend on
      * the part it pays: North Star is for the mana cost and not for a kicker.
      */
     private static boolean pays(ManaType type, Ability paying, ManaCost unpaid, Game game) {
@@ -305,7 +305,7 @@ public class Look {
         }
         return Math.max(1, Math.min(ability.getMaxMoreActivationsThisTurn(game), unpaid.manaValue()));
     }
-    /** The colours a player will be asked to choose between if this mana ability is used to pay a cost. */
+    /** The colors a player will be asked to choose between if this mana ability is used to pay a cost. */
     public static String colors(ActivatedManaAbilityImpl ability, ManaCost unpaid, Game game) {
         List<Mana> all = ability.getNetMana(game);
         String out = "";

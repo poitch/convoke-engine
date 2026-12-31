@@ -290,7 +290,7 @@ pub struct Report {
     pub compared: u64,
     pub resumed: u64,
     /// How often the connection was gone.
-    pub redialled: u32,
+    pub redialed: u32,
     pub errors: BTreeMap<String, u32>,
     /// Answers that led back to the same question, by what it was.
     pub nowhere: BTreeMap<String, u32>,
@@ -516,7 +516,7 @@ impl Crowd {
         self.away.clear();
         self.open.clear();
         self.tables.iter_mut().for_each(|t| t.answered = None);
-        self.report.redialled += 1;
+        self.report.redialed += 1;
         self.follow()
     }
     pub fn is_over(&self) -> bool {
@@ -1129,7 +1129,7 @@ mod tests {
             c.may_be_cut = may;
             c.play_on(Duration::from_secs(20)).unwrap();
             // Either way they go on by another connection.
-            assert!(c.is_over() && c.report.redialled == 1, "{:?}", c.report);
+            assert!(c.is_over() && c.report.redialed == 1, "{:?}", c.report);
             // How a connection ends is told in more than one way.
             let errors = &c.report.errors;
             assert!(errors.values().sum::<u32>() == wrong && errors.keys().all(|e| e.starts_with("not a packet") == noise), "{may} {errors:?}");

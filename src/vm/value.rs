@@ -285,7 +285,7 @@ pub struct Heap {
     pub allocs: usize,
     pub next_id: u32,
     pub rng: u64,
-    /// Static fields by `Class::place`, absent until the class is initialised.
+    /// Static fields by `Class::place`, absent until the class is initialized.
     pub statics: Vec<Statics>,
     log: Vec<Undo>,
     /// Where something was made that has to be gone again. In a slot that had something else, that is
