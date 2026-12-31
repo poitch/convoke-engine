@@ -1,8 +1,8 @@
 #!/bin/bash
 # Record the games in tests/games again, or only those that are named. A game can only be played again
 # with the cards it was played with, so this follows a move to another version of XMage, and a change
-# to a card of ours. Afterwards see that `scripts/replays` agrees, and that the two that went wrong
-# still do without what mends them (tests/games/README.md, which also says why `many-blocks` is not here).
+# to a card of ours. Afterwards see that `scripts/replays` agrees, and that `blocks-alone` still goes wrong
+# without what mends it (tests/games/README.md, which also says why `many-blocks` is not here).
 #
 # A game that does not get as far as it should is not taken, and then no file is changed on this machine.
 cd "$(dirname "$0")/.."
@@ -20,9 +20,9 @@ record() { # name, moves to keep, and how to deal it
 b=$D/blocks-alone.txt; f=$D/failed-look.txt; s=$D/stickers.txt; a=$D/attractions.txt
 record blocks-alone 900 $b $b $b $b --seed 5 &
 record failed-look 900 $f $f $f $f --seed 5 &
-record computers 272 --random --ai 2 --skill 2 --seed 201 &
+record computers 272 --random --ai 2 --skill 2 --seed 202 &
 record random 700 --random --seed 77 &
-record stickers 700 $s $s $s $s --seed 9 &
+record stickers 700 $s $s $s $s --seed 6 &
 record attractions 700 $a $a $a $a --seed 9 &
 wait
 for n in $ONLY; do [ -e "$T/$n.jsonl" ] || { echo "FAIL  $n is not a game this can record"; touch "$T/bad"; }; done

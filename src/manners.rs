@@ -1231,7 +1231,7 @@ fn hear(views: &mut Views, c: &mut Caller, long: u64) -> Res<Vec<(u32, proto::As
 /// Valid messages with some bytes changed, from a host and from a player.
 fn noise_from(at: &str, key: &str, start: &proto::Start, follow: &proto::Follow, seed: u64) {
     let mut rng = Heap::default();
-    rng.rng = seed | 1;
+    rng.seed(seed);
     let mut small = start.clone();
     small.seats.iter_mut().for_each(|s| s.deck.get_or_insert_default().cards.truncate(3));
     let whole = [

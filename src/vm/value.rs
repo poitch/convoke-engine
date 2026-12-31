@@ -527,8 +527,11 @@ impl Heap {
         }
     }
 
+    /// Starts the random numbers over. No two seeds have any in common. Nor has one with the game that is dealt
+    /// by the same seed, which starts from the seed as it is.
     pub fn seed(&mut self, n: u64) {
-        self.rng = n.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        self.rng = n;
+        self.rng = self.random();
     }
     pub fn random(&mut self) -> u64 {
         self.rng = self.rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -600,6 +603,21 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_two_seeds_share_random_numbers_or_have_those_of_a_game() {
+        let some = |start: &dyn Fn(&mut Heap)| {
+            let mut h = Heap::default();
+            start(&mut h);
+            (0..500).map(|_| h.random()).collect::<Vec<u64>>()
+        };
+        let of = |n| some(&|h| h.seed(n));
+        assert_eq!(of(7), of(7));
+        // As `Game::new` does it.
+        let game = |n| some(&|h| h.rng = n);
+        let all: std::collections::HashSet<u64> = (0..20).flat_map(|n| [of(n), game(n)]).flatten().collect();
+        assert_eq!(all.len(), 2 * 20 * 500);
+    }
 
     fn obj(n: i32) -> Obj {
         Obj::new(0, [V::Int(n)], Base::None)
