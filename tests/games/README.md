@@ -14,12 +14,12 @@ again, and they have to come out as they did and look the same by both protocols
 | `attractions` | Four times every Attraction with the cards that ask for them, for what is opened, rolled and visited, and for the junkyards by the engine's own protocol |
 
 A game can only be played again with the very cards it was played with. After a move to another
-version of XMage `scripts/record` plays new ones from `decks` and the same seeds. After a change to our
+version of XMage `scripts/record` plays new ones from `decks`, by the seeds that are in it. After a change to our
 own cards name the games that have them, as in `scripts/record attractions stickers`. It cannot do so
 for `many-blocks`, which came up by chance among random games. That one stays for as long as it plays as
 it did. If one of its cards changes, among them our Ride Guide, look for another such game, or let it go
 and take its name out of `scripts/replays`.
 
-`blocks-alone` and `failed-look` are of use only while they fail without what mends them. To see
-that, build once without the patch in `src/vm/ours.rs` that calls `convoke.Fixes.block` (the game then
-never ends), and once with `Vm::finish` not cutting the stack back after a call that failed.
+`blocks-alone` is of use only while it fails without what mends it. To see that, build once without
+the patch in `src/vm/ours.rs` that calls `convoke.Fixes.block`: the game then never ends. `failed-look` comes
+out right even if neither `Vm::finish` nor `Vm::aside` cuts the stack back, since by now more places do.
