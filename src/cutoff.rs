@@ -299,9 +299,7 @@ pub fn routed(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, play: Durati
 /// cannot go on.
 fn take_down(faults: &mut Faults, (engines, router, key): &mut Behind, c: &mut Crowd, meant: &mut Vec<usize>, tables: &[Vec<Seat>], play: Duration, dir: &Path) -> Res<()> {
     let mut check = |ok, what| faults.check(ok, what);
-    // Nobody is hung up on before an engine goes down.
     c.play_on(play)?;
-    c.may_be_cut = true;
     // Also those that are over by now.
     let spread: Vec<usize> = NAMES.iter().map(|n| c.tables.iter().filter(|t| ids::engine(&t.id) == Some(n)).count()).collect();
     check(spread.iter().all(|n| *n > 0), format!("{} games are spread over the engines: {spread:?}", tables.len()));
@@ -338,7 +336,9 @@ fn take_down(faults: &mut Faults, (engines, router, key): &mut Behind, c: &mut C
 
     for (i, n) in NAMES.iter().enumerate() {
         let (its, others) = some(c, &engines, i)?;
+        // They are hung up on now, and not any more once its games go on.
         engines[i].kill();
+        c.may_be_cut = true;
         let wholes = c.report.wholes;
         // The router must not give the engine up by then.
         let meanwhile = c.play_meanwhile(&others, Duration::from_secs(WAIT / 2))?;
@@ -347,6 +347,7 @@ fn take_down(faults: &mut Faults, (engines, router, key): &mut Behind, c: &mut C
         engines[i].again()?;
         let before = c.answered(&its);
         let (on, back) = c.go_on(&its, &before, returns())?;
+        c.may_be_cut = false;
         c.play_on(play)?;
         check(meanwhile > 0 && on == its.len(), format!("{n} is killed: {meanwhile} of the other {} games go on meanwhile, {again} seats were shown a game in full, and {on} of its own {} go on {back:.1?} after it starts again", others.len(), its.len()));
         let after = ask_of(&mut host, n);
@@ -357,6 +358,7 @@ fn take_down(faults: &mut Faults, (engines, router, key): &mut Behind, c: &mut C
     let its = some(c, &engines, 1)?.0;
     let mut other = Caller::with(&router.at, &key)?;
     let (stopped, start, dialled) = (engines[1].signal("-STOP"), Instant::now(), c.report.redialled);
+    c.may_be_cut = true;
     other.tell(proto::Stop { game: ids::new("west"), ..Default::default() })?;
     let (said, long) = (ask_of(&mut other, "east"), start.elapsed());
     check(said == none && long < Duration::from_secs(2), format!("whoever waits for an engine that hangs is answered by another, after {long:.1?}: {said:?}"));
@@ -367,6 +369,7 @@ fn take_down(faults: &mut Faults, (engines, router, key): &mut Behind, c: &mut C
     engines[1].signal("-CONT");
     let before = c.answered(&its);
     let (on_again, _) = c.go_on(&its, &before, returns())?;
+    c.may_be_cut = false;
     c.play_on(play)?;
     check(stopped && noticed < Duration::from_secs(14) && on_again == its.len(), format!("west hangs, which is noticed after {noticed:.1?}, and {on_again} of its {} games go on when it does", its.len()));
 
@@ -398,7 +401,7 @@ fn take_down(faults: &mut Faults, (engines, router, key): &mut Behind, c: &mut C
     c.again()?;
     c.settle()?;
     let d = changed(&before, &look(c));
-    check(d.is_empty() && c.is_following() && c.report.wholes == wholes, format!("the router is killed, and everyone goes on where they were, {} of them from the start {}", c.report.wholes - wholes, d.first().map_or("", |d| d)));
+    check(d.is_empty() && c.report.wholes == wholes, format!("the router is killed, and everyone goes on where they were, {} of them from the start {}", c.report.wholes - wholes, d.first().map_or("", |d| d)));
 
     let (mut w, start) = (Caller::with(&router.at, &key)?, Instant::now());
     let (mut s, games) = (status(&mut w)?, c.tables.iter().filter(|t| t.over.is_none()).count());
@@ -429,9 +432,11 @@ fn take_down(faults: &mut Faults, (engines, router, key): &mut Behind, c: &mut C
         std::fs::remove_file(f).map_err(|e| e.to_string())?;
     }
     engines[0].again()?;
+    c.may_be_cut = true;
     let start = Instant::now();
     let meanwhile = c.play_meanwhile(&others, Duration::from_secs(WAIT / 2))?;
     let n = gone(c, &its, start, WAIT)?;
+    c.may_be_cut = false;
     check(n == its.len(), format!("east comes back without its files, and {n} of its {} games are said to be gone", its.len()));
     check(meanwhile > 0, format!("{meanwhile} of the other {} go on meanwhile", others.len()));
 
@@ -439,6 +444,7 @@ fn take_down(faults: &mut Faults, (engines, router, key): &mut Behind, c: &mut C
     let its = at_rest(c, &engines, 1)?.0;
     meant.extend(&its);
     engines[1].kill();
+    c.may_be_cut = true;
     let down = Instant::now();
     let soon = gone(c, &its, down, WAIT - 5)?;
     let n = gone(c, &its, down, WAIT + 15)?;

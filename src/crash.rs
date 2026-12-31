@@ -392,6 +392,16 @@ impl Hub {
         }
         Ok(())
     }
+    /// The same while nothing is down or on its way back, so that no answer comes at a bad moment.
+    fn play_well(&mut self, long: Duration, check: &mut dyn FnMut(bool, String)) -> Res<()> {
+        let n = self.refused.len();
+        self.play(long)?;
+        let odd = self.refused.split_off(n);
+        if !odd.is_empty() {
+            check(false, format!("while every engine is up no answer is refused {odd:?}"));
+        }
+        Ok(())
+    }
     /// Waits until nothing more comes, with the open questions left open. A reply is waited for, and a move
     /// that takes long. It is an error if a reply does not come, if nobody is asked anything in a game that is
     /// on, or if there is never a pause.
@@ -595,17 +605,10 @@ fn bring_down(faults: &mut Faults, server: &mut Server, hub: &mut Hub, kills: us
         server.again()?;
         hub.dialled(server.dial()?);
         let dialled = down.elapsed();
-        let after = match hub.look() {
-            Ok(a) => a,
-            Err(e) => {
-                faults.push(format!("kill {}: a game is gone: {e}", k + 1));
-                break;
-            }
-        };
+        let after = hub.look().map_err(|e| format!("kill {}: a game is gone: {e}", k + 1))?;
         let (back, away) = (down.elapsed(), after.iter().filter(|g| g.iter().any(|s| s["view"].is_null())).count());
         if away > 0 {
-            faults.push(format!("kill {}: {away} of {} games are not back after {back:.1?}", k + 1, hub.games.len()));
-            break;
+            return Err(format!("kill {}: {away} of {} games are not back after {back:.1?}", k + 1, hub.games.len()));
         }
         let mut lines = 0;
         for (i, g) in hub.games.iter_mut().enumerate() {
@@ -642,28 +645,26 @@ fn bring_down(faults: &mut Faults, server: &mut Server, hub: &mut Hub, kills: us
             k + 1, if rest { ", at rest" } else { "" }, hub.games.len(), hub.games.iter().map(|g| g.answers).sum::<usize>()
         );
     }
-    if faults.is_empty() {
+    hub.play(play)?;
+    for what in ["thread", "server"] {
+        hub.settle()?;
+        // The first that is on, and then the last.
+        let mut on = (0..hub.games.len()).filter(|i| hub.games[*i].end.is_none());
+        let Some(of) = (if what == "thread" { on.next() } else { on.next_back() }) else {
+            faults.push(none_on(&format!("a move that brings down the {what}")));
+            continue;
+        };
+        match trip(hub, server, what, of).map_err(|e| format!("a move that brings down the {what}: {e}")) {
+            Ok(more) => println!("a move that brings down the {what}: {more}"),
+            // There may be nothing left to talk to.
+            Err(e) if what == "server" => return Err(e),
+            Err(e) => faults.push(e),
+        }
+        // Before the next of these, as a server that starts again forgets what was wrong with this one.
+        let before = hub.answered(&[of]);
         hub.play(play)?;
-        for what in ["thread", "server"] {
-            hub.settle()?;
-            // The first that is on, and then the last.
-            let mut on = (0..hub.games.len()).filter(|i| hub.games[*i].end.is_none());
-            let Some(of) = (if what == "thread" { on.next() } else { on.next_back() }) else {
-                faults.push(none_on(&format!("a move that brings down the {what}")));
-                continue;
-            };
-            match trip(hub, server, what, of).map_err(|e| format!("a move that brings down the {what}: {e}")) {
-                Ok(more) => println!("a move that brings down the {what}: {more}"),
-                // There may be nothing left to talk to.
-                Err(e) if what == "server" => return Err(e),
-                Err(e) => faults.push(e),
-            }
-            // Before the next of these, as a server that starts again forgets what was wrong with this one.
-            let before = hub.answered(&[of]);
-            hub.play(play)?;
-            if hub.go_on(&[of], &before, returns())?.0 == 0 {
-                faults.push(format!("a move that brings down the {what}: game {of} does not go on after it, {:?}", hub.games[of].end));
-            }
+        if hub.go_on(&[of], &before, returns())?.0 == 0 {
+            faults.push(format!("a move that brings down the {what}: game {of} does not go on after it, {:?}", hub.games[of].end));
         }
     }
     // What was just answered may end a game.
@@ -679,7 +680,10 @@ pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, p
     faults.extend(hub.faults());
     println!("{} games ended", hub.games.iter().filter(|g| g.end.is_some()).count());
     hub.games.iter().filter_map(|g| g.end.as_ref()).for_each(|e| println!("over: {e}"));
-    done?;
+    if done.is_err() {
+        faults.extend(given_up(dir));
+        return done;
+    }
     let s = hub.wire.ask(json!({"op": "status"}))?;
     println!("{s}");
     if s["games"] != json!(hub.games.iter().filter(|g| g.end.is_none()).count()) || s["name"] != "east" || !s["memory"].is_u64() {
@@ -786,7 +790,7 @@ pub fn routed(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, play: Durati
 /// Does that, and notes the games that are meant to be lost. Gives an error if it cannot go on.
 fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut Hub, meant: &mut Vec<usize>, tables: &[Vec<Seat>], play: Duration, dir: &Path) -> Res<()> {
     let mut check = |ok, what| faults.check(ok, what);
-    hub.play(play)?;
+    hub.play_well(play, &mut check)?;
     let on = |hub: &Hub, name: &str| -> Vec<usize> { (0..hub.games.len()).filter(|i| ids::engine(&hub.games[*i].id) == Some(name) && hub.games[*i].end.is_none()).collect() };
     // Also those that are over by now.
     let spread: Vec<usize> = NAMES.iter().map(|n| hub.games.iter().filter(|g| ids::engine(&g.table) == Some(n)).count()).collect();
@@ -835,7 +839,7 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
         engines[i].again()?;
         let before = hub.answered(&its);
         let (on, back) = hub.go_on(&its, &before, returns())?;
-        hub.play(play)?;
+        hub.play_well(play, &mut check)?;
         check(meanwhile > 0 && on == its.len(), format!("{n} is killed: {meanwhile} of the other {} games go on meanwhile, and {on} of its own {} go on {back:.1?} after it starts again", others.len(), its.len()));
     }
 
@@ -862,7 +866,7 @@ fn take_down(faults: &mut Faults, (engines, router, _): &mut Behind, hub: &mut H
     let after = peek(hub);
     check(meanwhile.is_ok_and(|s| s["view"].is_null()) && after.is_err_and(|e| e.contains(CLOSED)), "a stranger who asks for one of its games meanwhile is told to wait, and then that it is not for them".into());
     let (went, _) = hub.go_on(&its, &before, returns())?;
-    hub.play(play)?;
+    hub.play_well(play, &mut check)?;
     check(stopped && seen && went == its.len(), format!("west hangs, which is noticed after {noticed:.1?}, and {went} of its {} games go on when it does", its.len()));
 
     // The players of one more game concede. Somebody comes to watch as it ends, and somebody else after

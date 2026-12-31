@@ -479,7 +479,7 @@ fn hasty(run: &Run) -> Res<String> {
     }
     let mut t = begun(run, w, &all)?;
     t.ids.remove(&names[1]);
-    let e = t.until("the game to go on without them", 20, |e| left(&e["data"]["gameView"], &names[1]))?;
+    let e = t.until("the game to go on without them", 20, |e| question(e) && left(&e["data"]["gameView"], &names[1]))?;
     if left(&e["data"]["gameView"], &names[2]) { Err("somebody else has left".into()) } else { Ok(String::new()) }
 }
 

@@ -890,6 +890,11 @@ pub mod tests {
         d.follow(eye, Follower { peer: Arc::as_ptr(&heard) as u64, game: 1, out }, 0, 0);
         heard
     }
+    /// Shows whoever sits here nothing but a question with this number.
+    pub fn ask(d: &mut Desk, eye: usize, n: u32) {
+        let q = Question { kind: crate::java::sym::intern("ask"), text: "Yes?".into(), player: 1, args: vec![], by: None };
+        d.look(eye, 1 << eye, &Moment::of(Default::default(), vec![]), Some((&ask::odd(&q), n)));
+    }
     /// What things a line of the log names here, by the text.
     fn named(u: &Update) -> Vec<(&str, u32)> {
         u.events.iter().flat_map(|e| &e.words).filter(|w| w.object != 0).map(|w| (w.text.as_str(), w.object)).collect()

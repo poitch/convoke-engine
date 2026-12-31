@@ -346,7 +346,7 @@ fn tour(at: &str, key: &str, seats: &[Seat], seed: u64, check: &mut dyn FnMut(bo
 /// nothing but life. And a land that makes any color for a life offers that beside its {C}.
 fn paying(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
     let (ape, ogre, goblin, town) = ("Simian Spirit Guide", "Treasonous Ogre", "Goblin Piker", "Starting Town");
-    let d = Duel::led(host, "paying", "Norin the Wary", &[(30, ape), (14, ogre), (10, goblin), (10, town)], &["One", "Two"])?;
+    let mut d = Duel::led(host, "paying", "Norin the Wary", &[(30, ape), (14, ogre), (10, goblin), (10, town)], &["One", "Two"])?;
     // What was paid with one answer, and what was still asked for after it.
     let mut paid: Vec<(String, i32, String)> = vec![];
     let kinds = |paid: &[(String, i32, String)]| paid.iter().map(|p| p.0.as_str()).collect::<std::collections::BTreeSet<_>>().len();
@@ -409,8 +409,10 @@ fn paying(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
                 a.choices.iter().take(a.min.max(1) as usize).map(|c| c.id).collect()
             };
             let picks = picks.into_iter().map(|choice| Pick { choice, ..Default::default() }).collect();
+            // What was answered may still be open here.
+            let again = std::mem::replace(&mut d.done[n as usize], a.q) == a.q;
             let said = d.host.code(proto::Answer { game: n, q: a.q, picks, ..Default::default() })?;
-            if said != FINE && said != Code::CODE_TOO_LATE {
+            if said != FINE && !(again && said == Code::CODE_TOO_LATE) {
                 return Err(format!("{:?} for {:?}", said, a.text));
             }
         }

@@ -345,7 +345,8 @@ pub struct Crowd {
     open: BTreeSet<u32>,
     /// What was answered: the game's number, the question and the picks.
     said: FxHashMap<u32, Said>,
-    last: FxHashMap<u32, (Ask, Vec<Pick>)>,
+    /// The last of these from each seat.
+    last: FxHashMap<u32, Said>,
     /// Follows that have no reply yet, and those that have to be tried again.
     asked: FxHashMap<u32, u32>,
     away: Vec<(Instant, u32)>,
@@ -511,7 +512,6 @@ impl Crowd {
             std::thread::sleep(Duration::from_millis(50));
         }
         self.said.clear();
-        self.last.clear();
         self.asked.clear();
         self.away.clear();
         self.open.clear();
@@ -525,10 +525,6 @@ impl Crowd {
     /// The seat at this table that has a question.
     pub fn asked_at(&self, t: usize) -> Option<u32> {
         (0..self.tables[t].keys.len()).map(|i| Crowd::number(t, i)).find(|n| self.views.get(n).is_some_and(|v| v.ask.is_some()))
-    }
-    /// Whether every seat has been told that it follows its game.
-    pub fn is_following(&self) -> bool {
-        self.asked.is_empty() && self.away.is_empty()
     }
 
     fn wrong(&mut self, what: String) {
@@ -641,8 +637,10 @@ impl Crowd {
         self.open.remove(&n);
         let stream = self.stream(n);
         let id = self.wire.tell(proto::Answer { game: n, q: a.q, picks: picks.clone(), until: (until as i32).into(), always: (always as i32).into(), times, stream, ..Default::default() })?;
-        self.last.insert(n, (a.clone(), picks.clone()));
-        self.said.insert(id, Said { n, ask: a, picks, stream });
+        let again = self.last.get(&n).is_some_and(|l| (l.ask.q, l.stream) == (a.q, stream) && !l.stands);
+        let x = Said { id, n, ask: a, picks, stream, again, stands: false };
+        self.last.insert(n, x.clone());
+        self.said.insert(id, x);
         Ok(())
     }
     fn stream(&self, n: u32) -> u32 {
@@ -676,12 +674,15 @@ impl Crowd {
         if let Some(x) = was.as_ref().filter(|_| !matches!(code, Code::CODE_TOO_LATE | Code::CODE_AWAY)) {
             // The question stands, so no other is on its way.
             self.tables[Crowd::place(x.n).0].answered = None;
+            if let Some(l) = self.last.get_mut(&x.n).filter(|l| l.id == r.id) {
+                l.stands = true;
+            }
         }
         let offered = was.as_ref().is_some_and(|x| self.bots.entry(x.n).or_default().is_offered(&x.ask, code, &r.error.words));
         match was {
             Some(x) if offered => drop(self.open.insert(x.n)),
-            // It was answered before the connection was gone.
-            Some(_) if code == Code::CODE_TOO_LATE && self.report.redialled + self.report.resumed as u32 > 0 => {}
+            // It was answered before they were cut off or came back, and the reply may have been lost.
+            Some(x) if code == Code::CODE_TOO_LATE && x.again => {}
             // The router could not hand it on to an engine that has just gone down. It cuts the connection
             // then, and the question comes again.
             Some(_) if code == Code::CODE_AWAY => {}
@@ -722,8 +723,8 @@ impl Crowd {
         }
         for e in u.events.iter().filter(|e| e.kind == proto::event::Kind::KIND_ERROR && !u.state.whole) {
             let mut what = said(e);
-            if let Some((a, _)) = self.last.get(&u.game).filter(|_| what.contains("could not be done")) {
-                what += &format!(" After {:?} {}", a.kind, a.text);
+            if let Some(l) = self.last.get(&u.game).filter(|_| what.contains("could not be done")) {
+                what += &format!(" After {:?} {}", l.ask.kind, l.ask.text);
             }
             *out.errors.entry(what).or_default() += 1;
             self.tables[t].errors += (i == 0) as usize;
@@ -735,7 +736,7 @@ impl Crowd {
         let odd = v.take(&u);
         self.report.named += u.events.iter().flat_map(|e| &e.words).filter(|w| w.object != 0 && v.state.objects.iter().any(|o| o.id == w.object)).count() as u64;
         self.report.latest = self.report.latest.max(v.state.turn.number);
-        let (over, ask, turns) = (v.over.clone(), v.ask.clone(), v.state.turn.number);
+        let (over, ask, turns, now) = (v.over.clone(), v.ask.clone(), v.state.turn.number, v.stream);
         let who = over.iter().flat_map(|o| &o.winners).map(|w| v.name(*w)).collect::<Vec<_>>().join(", ");
         odd.into_iter().for_each(|o| self.wrong(o));
         if let Some(o) = over {
@@ -770,8 +771,8 @@ impl Crowd {
         if !u.ask.is_set() {
             return Ok(());
         }
-        if let Some((was, picks)) = self.last.get(&u.game) {
-            if was.q == a.q && !u.state.whole && !u.events.iter().any(|e| e.kind == proto::event::Kind::KIND_ERROR) {
+        if let Some(Said { ask: was, picks, stream, .. }) = self.last.get(&u.game) {
+            if (was.q, *stream) == (a.q, now) && !u.state.whole && !u.events.iter().any(|e| e.kind == proto::event::Kind::KIND_ERROR) {
                 // Only shown again.
                 return Ok(());
             }
@@ -789,12 +790,19 @@ impl Crowd {
         Ok(())
     }
 }
-/// An answer that was sent: from which seat, to what, and in which run of updates that was read.
+/// An answer that was sent: by which request, from which seat, to what, and in which run of updates that
+/// was read.
+#[derive(Clone)]
 struct Said {
+    id: u32,
     n: u32,
     ask: Ask,
     picks: Vec<Pick>,
     stream: u32,
+    /// Whether this seat had answered that already.
+    again: bool,
+    /// It was refused, and the question is still open.
+    stands: bool,
 }
 
 /// Plays these tables at once over one connection until they end or time runs out.
@@ -1158,7 +1166,7 @@ mod tests {
                 c.again().unwrap();
             }
             // Until every reply is there.
-            while c.tables[0].over.is_none() || !c.is_following() {
+            while c.tables[0].over.is_none() || !c.asked.is_empty() {
                 c.play(Duration::from_millis(20), false).unwrap();
             }
             let hangs = c.settle_by(Instant::now()).unwrap_err();
@@ -1207,6 +1215,77 @@ mod tests {
             drop(c);
             engine.join().unwrap();
         }
+    }
+
+    #[test]
+    fn only_a_question_that_was_answered_before_may_be_answered_too_late() {
+        let (at, engine) = engine(3, |r| match r {
+            What::Follow(_) => Some(Odd::Ask(Kind::KIND_PRIORITY)),
+            What::Answer(_) => Some(Odd::Refuse(Code::CODE_TOO_LATE)),
+            _ => None,
+        });
+        let mut c = Crowd::sit(&at, "", &[two()], 1).unwrap();
+        // They dial again, and are asked for the first time. Then they do that once more, and are asked the same.
+        let all = c.tables[0].keys.len();
+        for times in 0..2 {
+            c.again().unwrap();
+            while c.bots.len() < all || c.bots.values().any(|b| b.same < times) || !c.said.is_empty() {
+                c.play(Duration::from_millis(20), true).unwrap();
+            }
+            assert_eq!(c.report.errors.values().sum::<u32>(), all as u32, "{times} {:?}", c.report);
+        }
+        drop(c);
+        engine.join().unwrap();
+    }
+
+    #[test]
+    fn a_question_that_stands_after_a_refusal_was_not_answered() {
+        let (at, engine) = engine(1, |r| match r {
+            What::Follow(_) => Some(Odd::Ask(Kind::KIND_WORD)),
+            What::Answer(x) if x.picks.first().is_some_and(|p| p.text == "Karn") => Some(Odd::Refuse(Code::CODE_TOO_LATE)),
+            What::Answer(_) => Some(Odd::Offer("Karn")),
+            _ => None,
+        });
+        let mut c = Crowd::sit(&at, "", &[two()], 1).unwrap();
+        let start = Instant::now();
+        while c.report.errors.is_empty() && start.elapsed() < Duration::from_secs(20) {
+            c.play(Duration::from_millis(20), true).unwrap();
+        }
+        assert!(c.report.errors.keys().any(|e| e.contains("CODE_TOO_LATE")), "{:?}", c.report);
+        // Of two answers to the same, the refusal of the first says nothing of the second.
+        let n = Crowd::number(0, 0);
+        let mut twice = [0; 2].map(|_| {
+            let ask = c.views[&n].ask.clone().unwrap();
+            c.say(n, ask, vec![], 0, 0, 0).unwrap();
+            c.last[&n].id
+        }).into_iter();
+        for stands in [false, true] {
+            let error = proto::Error { code: Code::CODE_BAD_ANSWER.into(), ..Default::default() };
+            c.reply(proto::Reply { id: twice.next().unwrap(), error: error.into(), ..Default::default() }).unwrap();
+            assert_eq!(c.last[&n].stands, stands);
+        }
+        drop(c);
+        engine.join().unwrap();
+    }
+
+    #[test]
+    fn a_question_of_the_same_number_in_another_stream_is_a_new_one() {
+        let (at, engine) = engine(1, |r| matches!(r, What::Answer(_)).then_some(Odd::SayNothing));
+        let mut c = Crowd::sit(&at, "", &[two()], 1).unwrap();
+        let ask = Ask { q: 5, kind: Kind::KIND_PRIORITY.into(), may_pass: true, ..Default::default() };
+        let me = Crowd::number(0, 0);
+        let news = |stream, n, whole, ask: Option<&Ask>| Update {
+            game: me, stream, n, state: proto::State { whole, ..Default::default() }.into(), ask: ask.cloned().map_or(Default::default(), Into::into), ..Default::default()
+        };
+        c.update(news(1, 1, true, Some(&ask))).unwrap();
+        c.say(me, ask.clone(), vec![], 0, 0, 0).unwrap();
+        c.update(news(1, 2, false, Some(&ask))).unwrap();
+        assert!(!c.open.contains(&me), "it is only shown again");
+        c.update(news(2, 1, true, None)).unwrap();
+        c.update(news(2, 2, false, Some(&ask))).unwrap();
+        assert!(c.open.contains(&me), "{:?}", c.report);
+        drop(c);
+        engine.join().unwrap();
     }
 
     #[test]

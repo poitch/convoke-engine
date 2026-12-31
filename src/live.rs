@@ -907,25 +907,36 @@ impl Live {
         let Some(d) = &self.desk else { return };
         let shown = lock(d).follow(seat, f, stream, n);
         if !shown {
-            self.show();
+            self.joined();
         }
     }
     /// Someone is at the desk who has not been shown the game as it is.
     pub fn joined(&mut self) {
-        self.show();
+        // If there is more to do, the open question may be answered for them. Until it is known what that
+        // comes to, there is only the table to be seen.
+        if self.more {
+            self.show_table();
+        } else {
+            self.show();
+        }
     }
     /// Shows the game as it is, at a desk.
     fn show(&mut self) {
         self.present(false);
     }
-    /// The same, unless the open question may be answered here and can be: then that comes back, and
-    /// nobody has been shown anything.
+    /// The same without a question.
+    fn show_table(&mut self) {
+        let Some(d) = self.desk.clone() else { return };
+        if let Err(e) = self.aside(|vm, g| lock(&d).show(vm, g, None, false, None)) {
+            eprintln!("[engine] {}: could not show the game: {e}", self.name());
+        }
+    }
+    /// Shows it with the open question, unless that may be answered here and can be: then the answer comes
+    /// back, and nobody has been shown anything.
     fn present(&mut self, may: bool) -> Option<ask::Said> {
         let d = self.desk.clone()?;
         let Some((seat, q)) = self.seat_asked().zip(self.game.status.clone()) else {
-            if let Err(e) = self.aside(|vm, g| lock(&d).show(vm, g, None, false, None)) {
-                eprintln!("[engine] {}: could not show the game: {e}", self.name());
-            }
+            self.show_table();
             return None;
         };
         let (me, to, n) = (q.player, self.game.players[seat], self.number());
@@ -1971,6 +1982,28 @@ pub mod tests {
             // The log has every error, and what was for Ann alone comes after it.
             let all = [&broke, &broke, "it begins", "number 6"];
             assert_eq!(said, [all.into_iter().filter(|x| !start || *x != "it begins").collect(), all[..2].to_vec()]);
+        }
+    }
+
+    #[test]
+    fn whoever_comes_while_there_is_more_to_do_sees_the_table_and_no_question() {
+        let little = Little::new("more");
+        for more in [false, true] {
+            let desk = Arc::new(Mutex::new(Desk::new(false)));
+            let mut l = Live::at_desk(little.game(), &TWO(), desk.clone());
+            l.start();
+            // Nothing in this game can be shown, so Ann is asked by hand.
+            let ann = crate::desk::tests::join(&mut lock(&desk), 0);
+            crate::desk::tests::ask(&mut lock(&desk), 0, l.number());
+            assert!(lock(&ann)[0].ask.is_set());
+            l.more = more;
+            let bob = crate::desk::tests::join(&mut lock(&desk), 1);
+            l.joined();
+            // Whoever is shown the game hears what was said, if nothing else.
+            assert!(!lock(&bob).is_empty());
+            assert_eq!(lock(&desk).asked(0).is_none(), more, "her question stands only if it is for her to answer");
+            l.carry_on();
+            assert!(!l.has_more());
         }
     }
 
