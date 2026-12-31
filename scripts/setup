@@ -3,21 +3,32 @@
 # `xmage.version`, into xmage/<version> here, where the engine looks for them.
 #
 # Run it once, and again whenever xmage.version has changed. Each version has a directory of its own, so an
-# engine that is running keeps what it reads. What is no longer used can be deleted.
+# engine that is running keeps what it reads. What is no longer used can be deleted. A directory that is not
+# all there, such as one that was being deleted, is replaced, with whatever was edited in it.
 set -e
+# A hook of git's is told which repository it is for, and that is not XMage's.
+unset $(git rev-parse --local-env-vars)
 cd "$(dirname "$0")/.."
 WHICH="$(cat xmage.version)"
 AT="xmage/$WHICH"
-if [ -d "$AT" ]; then
+# Whether all of it is there. Without a network, git still knows which files there should be. It is told
+# where to look, or it would answer for the repository around this one if .git is damaged.
+whole() {
+    [ -f "$AT/.git/index" ] && git -C "$AT" --git-dir=.git rev-parse -q --verify 'HEAD^{commit}' > /dev/null 2>&1 &&
+        GONE="$(git -C "$AT" --git-dir=.git ls-files --deleted 2> /dev/null)" && [ -z "$GONE" ]
+}
+if whole; then
     echo "the cards are in $AT already"
 else
     echo "getting the cards into $AT"
     mkdir -p xmage
     # It gets its name once all of it is there. What was cut off before that is thrown away: whatever git
     # was in the middle of could be left in it.
-    rm -rf "$AT.part"
+    rm -rf "$AT.part" "$AT.old"
     scripts/sources "$AT.part" "$WHICH"
+    [ ! -e "$AT" ] || mv "$AT" "$AT.old"
     mv "$AT.part" "$AT"
     echo "done: $(find "$AT/Mage.Sets/src/mage/cards" -name '*.java' | wc -l | tr -d ' ') cards"
 fi
+rm -rf "$AT.old"
 [ -z "$XMAGE_SRC" ] || echo "but XMAGE_SRC is set, so the engine reads $XMAGE_SRC instead"

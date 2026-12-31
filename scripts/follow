@@ -14,9 +14,14 @@
 # It runs where XMage's source and a built engine are, so call it through scripts/build-host.
 set -e
 cd "$(dirname "$0")/.."
-AT="$(cd "${XMAGE_SRC:-xmage/$(cat xmage.version)}" && pwd)" || { echo "there is no XMage. scripts/setup gets it" >&2; exit 1; }
-E="${ENGINE:-${CARGO_TARGET_DIR:-target}/release/convoke-engine}"
 USED="$(cat xmage.version)"
+AT="${XMAGE_SRC:-$PWD/xmage/$USED}"
+if [ ! -e "$AT/.git" ]; then
+    echo "there is no checkout of XMage at $AT$([ -n "$XMAGE_SRC" ] && echo ", where XMAGE_SRC says it is" || echo ". scripts/setup gets it")" >&2
+    exit 1
+fi
+AT="$(cd "$AT" && pwd)"
+E="${ENGINE:-${CARGO_TARGET_DIR:-target}/release/convoke-engine}"
 WANT="${1:-$(git -C "$AT" ls-remote --tags --refs origin 'xmage_*' | sed 's,.*refs/tags/,,' | grep -E '^xmage_[0-9]+\.' | sort -V | tail -1)}"
 OUT="${OUT:-$(dirname "$AT")/follow}"
 NEXT="$AT-next"
