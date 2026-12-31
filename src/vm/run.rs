@@ -917,7 +917,10 @@ impl Vm {
             (Ct::Int | Ct::Long | Ct::Dbl, Ct::Cls(jc::Number | jc::Serializable | jc::Comparable)) => 20,
             (Ct::Bool | Ct::Char, Ct::Cls(jc::Serializable | jc::Comparable)) => 20,
             (Ct::Fun(n), Ct::Cls(c)) => match self.class(c).functional? {
-                k if k == n || n == u8::MAX => 5,
+                // A filter's `add` takes a `Predicate`, or an `ObjectSourcePlayerPredicate`, which extends that one but is
+                // handed something else. Java goes by what the method behind `Watcher::check` takes. That is not looked at
+                // here: the plain one is right for each of XMage's. One that wants the other would need a cast.
+                k if k == n || n == u8::MAX => 5 + u32::from(self.class(c).ifaces.iter().any(|i| self.class(*i).functional.is_some())),
                 _ => return None,
             },
             (Ct::Cls(a), Ct::Cls(p)) => *self.class(a).anc.get(&p)? as u32,
@@ -2473,6 +2476,28 @@ mod tests {
         let c = vm.prog.find_str("t.Uses").unwrap();
         let it = vm.construct(c, &[]).unwrap_or_else(|e| panic!("{}", vm.describe(&e)));
         for (method, n) in [("second", 2), ("twice", 3)] {
+            assert!(matches!(vm.call_str(&it, method, &[]), Ok(V::Int(x)) if x == n), "{method}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_method_reference_goes_to_the_plainer_of_two_interfaces() {
+        let dir = std::env::temp_dir().join(format!("java-Refs-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("t")).unwrap();
+        for (name, java) in [
+            ("Wide", "public interface Wide<T> { boolean test(T it, int n); }"), ("Pair", "public class Pair<T> { }"), ("Narrow", "public interface Narrow<T> extends Wide<Pair<T>> { }"),
+            // The nearest comes first where there is nothing else to tell them apart.
+            ("Up", "public class Up { int add(Wide<String> w) { return 1; } }"), ("Down", "public class Down extends Up { int add(Narrow n) { return 2; } }"),
+            ("One", "public class One implements Narrow<String> { public boolean test(Pair<String> it, int n) { return true; } }"),
+            ("Uses", "public class Uses { static boolean check(String s, int n) { return true; } int ref() { return new Down().add(Uses::check); } int one() { return new Down().add(new One()); } }"),
+        ] {
+            std::fs::write(dir.join(format!("t/{name}.java")), format!("package t; {java}")).unwrap();
+        }
+        let mut vm = Vm::new(Program::new(&[dir.clone()]));
+        let c = vm.prog.find_str("t.Uses").unwrap();
+        let it = vm.construct(c, &[]).unwrap_or_else(|e| panic!("{}", vm.describe(&e)));
+        for (method, n) in [("ref", 1), ("one", 2)] {
             assert!(matches!(vm.call_str(&it, method, &[]), Ok(V::Int(x)) if x == n), "{method}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
