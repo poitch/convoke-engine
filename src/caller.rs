@@ -1284,6 +1284,8 @@ mod tests {
         c.update(news(2, 1, true, None)).unwrap();
         c.update(news(2, 2, false, Some(&ask))).unwrap();
         assert!(c.open.contains(&me), "{:?}", c.report);
+        c.say(me, ask, vec![], 0, 0, 0).unwrap();
+        assert!(!c.last[&me].again);
         drop(c);
         engine.join().unwrap();
     }

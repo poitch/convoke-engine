@@ -66,6 +66,7 @@ pub fn run(seats: &[Seat], seed: u64) -> Faults {
         Ok(s) => s,
         Err(e) => {
             faults.push(e);
+            faults.extend(bare.err());
             return faults;
         }
     };
@@ -433,13 +434,14 @@ fn lying(s: &proto::State, zone: Zone) -> impl Iterator<Item = &proto::Object> {
 struct Duel<'a> {
     host: &'a mut Caller,
     game: String,
+    keys: Vec<String>,
     views: Views,
     /// The question each has answered already.
-    done: [u32; 4],
+    done: [u32; 5],
     /// Who was asked what when, since this was last looked at.
     seen: Vec<(u32, Kind, Step, u32, bool)>,
     /// Until when the server says that each passes, one after the other.
-    passing: [Vec<Until>; 4],
+    passing: [Vec<Until>; 5],
     /// What each was told apart from the log, and how many updates came.
     notices: Vec<(u32, String)>,
     updates: usize,
@@ -465,7 +467,7 @@ impl<'a> Duel<'a> {
         for (i, k) in game.keys.iter().enumerate() {
             host.code(proto::Follow { r#as: i as u32 + 1, game: game.game.clone(), key: k.clone(), ..Default::default() })?;
         }
-        Ok(Duel { host, game: game.game.clone(), views: Views::new(), done: [u32::MAX; 4], seen: vec![], passing: Default::default(), notices: vec![], updates: 0, until: Instant::now() + Duration::from_secs(60) })
+        Ok(Duel { host, game: game.game.clone(), keys: game.keys.clone(), views: Views::new(), done: [u32::MAX; 5], seen: vec![], passing: Default::default(), notices: vec![], updates: 0, until: Instant::now() + Duration::from_secs(60) })
     }
     /// Stops the game, and leaves nothing of it to be heard by whoever has the connection next.
     fn stop(self) -> Res<()> {
@@ -804,6 +806,28 @@ fn loops(host: &mut Caller, check: &mut dyn FnMut(bool, &str)) -> Res<()> {
     d.times(n, &a, &[], left)?;
     let (n, a) = d.next()?;
     check((left, n, a.kind == Kind::KIND_PRIORITY, d.seen.len()) == (40, 1, true, 2), &format!("nobody is asked whether that is a draw: {:?}", d.seen));
+
+    // From here on Two lets that go by unasked. One says how often, and is there twice more: from before,
+    // and from meanwhile.
+    let equip = d.find(1, &a, Act::ACT_ACTIVATE, shuko)[0];
+    d.times(1, &a, &[equip], 0)?;
+    let (n, a) = d.wait(|_, n, a| n == 2 && a.kind == Kind::KIND_PRIORITY)?;
+    d.say(n, &a, &[], Until::UNTIL_UNSPECIFIED, Always::ALWAYS_THIS_TURN)?;
+    let a = d.main_with(1, Act::ACT_ACTIVATE, shuko, 0)?;
+    let equip = d.find(1, &a, Act::ACT_ACTIVATE, shuko)[0];
+    d.until = Instant::now() + Duration::from_secs(60);
+    let me = |n| proto::Follow { r#as: n, game: d.game.clone(), key: d.keys[0].clone(), ..Default::default() };
+    let (before, meanwhile) = (me(3), me(4));
+    d.host.code(before)?;
+    d.told(|d| d.views.get(&3).is_some_and(|v| v.ask.as_ref().is_some_and(|x| x.q == a.q)))?;
+    d.seen.clear();
+    d.times(1, &a, &[equip], 200)?;
+    let began = Instant::now();
+    d.host.code(meanwhile)?;
+    d.told(|d| [1, 3, 4].iter().all(|n| d.views.get(n).is_some_and(|v| v.ask.as_ref().is_none_or(|x| x.q != a.q))))?;
+    let (soon, closed) = (began.elapsed(), [1, 3, 4].iter().all(|n| d.views[n].ask.is_none()));
+    d.next()?;
+    check(closed && d.seen.len() == 1 && d.seen[0].0 != 2, &format!("whoever is there or comes back while their loop goes round has no question open after {soon:.1?}, and the next one after {:.1?}: {:?}", began.elapsed(), d.seen));
     d.stop()
 }
 

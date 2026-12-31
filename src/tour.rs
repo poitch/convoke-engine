@@ -10,6 +10,7 @@ use crate::wire::Wire;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
 type Res<T> = Result<T, String>;
@@ -150,7 +151,10 @@ const LATECOMER: &str = "fan_late";
 pub fn run(addr: &str, seats: &[Seat], seed: u64) -> Faults {
     let run = Run { addr, seats, seed, own: own("tour"), booked: Default::default() };
     let mut faults = Faults::default();
-    everything(&run, &mut faults);
+    // What a server says that this does not expect can bring it down, too.
+    if catch_unwind(AssertUnwindSafe(|| everything(&run, &mut faults))).is_err() {
+        faults.push("it stopped: a check fell over what it was told".into());
+    }
     faults.extend(run.clear().err().map(|e| format!("everything is taken away: {e}")));
     faults
 }

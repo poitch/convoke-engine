@@ -467,10 +467,9 @@ pub fn diaries(dir: &Path) -> Vec<PathBuf> {
     all.retain(|f| f.extension().is_some_and(|x| x == "jsonl"));
     all
 }
-/// What there is to say if east gave a diary up.
-pub fn given_up(dir: &Path) -> Option<String> {
-    let lost = dir.join("engine-east/lost");
-    disk::is_dir(&lost).then(|| format!("a diary was given up, in {}", lost.display()))
+/// What there is to say of each engine that gave a diary up.
+pub fn given_up(dir: &Path) -> Vec<String> {
+    NAMES.iter().map(|n| dir.join(format!("engine-{n}/lost"))).filter(|l| disk::is_dir(l)).map(|l| format!("a diary was given up, in {}", l.display())).collect()
 }
 fn line(l: &Value) -> String {
     format!("{} {} {}", l["time"], l["turnInfo"], l["message"])
@@ -680,10 +679,7 @@ pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, p
     faults.extend(hub.faults());
     println!("{} games ended", hub.games.iter().filter(|g| g.end.is_some()).count());
     hub.games.iter().filter_map(|g| g.end.as_ref()).for_each(|e| println!("over: {e}"));
-    if done.is_err() {
-        faults.extend(given_up(dir));
-        return done;
-    }
+    done?;
     let s = hub.wire.ask(json!({"op": "status"}))?;
     println!("{s}");
     if s["games"] != json!(hub.games.iter().filter(|g| g.end.is_none()).count()) || s["name"] != "east" || !s["memory"].is_u64() {
@@ -725,7 +721,6 @@ pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, p
     if s["tables"] != json!(0) || left > 0 {
         faults.push(format!("with every table removed there are {} tables and {left} diaries", s["tables"]));
     }
-    faults.extend(given_up(dir));
     Ok(())
 }
 

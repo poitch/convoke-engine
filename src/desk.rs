@@ -469,6 +469,14 @@ impl Desk {
         self.eyes.get(seat).map_or(0, |e| e.stream)
     }
 
+    /// What was asked last is answered, and nobody is shown yet what is open now.
+    pub fn close(&mut self) {
+        self.wake();
+        for (i, e) in self.eyes.iter_mut().enumerate().filter(|x| x.1.stream != 0 && x.1.asked.is_some()) {
+            (e.asked, e.open) = (None, None);
+            e.give(Update { no_ask: true, ..Default::default() }, self.over.as_ref(), self.passing.get(i).copied().unwrap_or_default());
+        }
+    }
     /// Has the open question sent again, although it is the same.
     pub fn ask_again(&mut self, seat: usize) {
         if let Some(e) = self.eyes.get_mut(seat) {

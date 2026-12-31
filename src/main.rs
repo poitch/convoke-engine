@@ -477,14 +477,16 @@ fn take_down(args: &[String]) {
     let dir = std::env::temp_dir().join(format!("convoke-engine-crash-{:x}", ids::random()));
     let (play, threads, kills) = (Duration::from_secs(f.num("--play", 5)), f.some("--threads", 3), f.num("--kills", 4) as usize);
     let mut faults = crash::Faults::default();
-    let r = match (f.has("--new"), routed) {
+    // What an engine says that these do not expect can bring them down, too.
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match (f.has("--new"), routed) {
         (true, true) => cutoff::routed(&mut faults, &tables, seed, play, &dir, threads),
         (true, false) => cutoff::run(&mut faults, &tables, seed, kills, play, &dir, threads),
         (false, true) => crash::routed(&mut faults, &tables, seed, play, &dir, threads),
         (false, false) => crash::run(&mut faults, &tables, seed, kills, play, &dir, threads),
-    };
+    }));
     // What kept it from going on may have come of what was found before.
-    faults.extend(r.err());
+    faults.extend(r.unwrap_or_else(|_| Err("it stopped: a check fell over what it was told".into())).err());
+    faults.extend(crash::given_up(&dir));
     if faults.is_empty() {
         println!("ok");
         let _ = std::fs::remove_dir_all(&dir);

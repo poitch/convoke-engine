@@ -1106,6 +1106,10 @@ impl Live {
         self.outlived();
         let next = self.wanted();
         self.more = next.is_none() && !self.is_over() && self.began.is_some_and(|b| b.elapsed() > SLICE);
+        if let Some(d) = self.desk.as_ref().filter(|_| self.more) {
+            // Else the last question would seem to be open until all of it is done.
+            lock(d).close();
+        }
         let next = next.or_else(|| if self.more { None } else { self.passes().or_else(|| self.only()) });
         self.game.vm.hurry = next.is_some();
         next
@@ -2004,6 +2008,29 @@ pub mod tests {
             assert_eq!(lock(&desk).asked(0).is_none(), more, "her question stands only if it is for her to answer");
             l.carry_on();
             assert!(!l.has_more());
+        }
+    }
+
+    #[test]
+    fn a_question_that_was_answered_is_closed_while_there_is_more_to_do() {
+        let little = Little::new("answered");
+        for long in [false, true] {
+            let desk = Arc::new(Mutex::new(Desk::new(false)));
+            let mut l = Live::at_desk(little.game(), &TWO(), desk.clone());
+            l.start();
+            let ann = crate::desk::tests::join(&mut lock(&desk), 0);
+            crate::desk::tests::ask(&mut lock(&desk), 0, l.number());
+            lock(&ann).clear();
+            (l.more, l.began) = (true, Some(Instant::now() - if long { 2 * SLICE } else { Duration::ZERO }));
+            l.carry_on();
+            let closed: Vec<_> = lock(&ann).iter().map(|u| u.no_ask).collect();
+            assert_eq!((l.has_more(), closed.contains(&true), lock(&desk).asked(0).is_none()), (long, long, long));
+            // The same goes for whoever comes from here on, and it is said once.
+            let again = crate::desk::tests::join(&mut lock(&desk), 0);
+            assert_eq!(lock(&again)[0].ask.is_set(), !long);
+            lock(&ann).clear();
+            l.carry_on();
+            assert!(l.has_more() == long && lock(&ann).iter().all(|u| !u.no_ask));
         }
     }
 

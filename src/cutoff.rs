@@ -2,7 +2,7 @@
 //! playing dials again and finds every game as it was.
 use crate::caller::Crowd;
 use crate::client::Caller;
-use crate::crash::{address, behind_router, diaries, given_up, none_on, replay, returns, serve, Behind, Faults, Plays, Server, MOST_LATE, NAMES};
+use crate::crash::{address, behind_router, diaries, none_on, replay, returns, serve, Behind, Faults, Plays, Server, MOST_LATE, NAMES};
 use crate::game::Seat;
 use crate::ids;
 use crate::live::FAILED;
@@ -83,8 +83,8 @@ fn older(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Kills the engine under these tables, `kills` times and once at rest, and then makes moves that bring
-/// down a thread and all of it. Gives the tables where those were made, or an error if it cannot go on.
-fn bring_down(faults: &mut Faults, server: &mut Server, c: &mut Crowd, tables: &[Vec<Seat>], kills: usize, play: Duration, dir: &Path) -> Res<Vec<usize>> {
+/// down a thread and all of it. The tables where those were made are in `hit` then, also if it cannot go on.
+fn bring_down(faults: &mut Faults, server: &mut Server, c: &mut Crowd, tables: &[Vec<Seat>], kills: usize, play: Duration, dir: &Path, hit: &mut Vec<usize>) -> Res<()> {
     for k in 0..=kills {
         // Not at a round moment.
         let more = c.rng.random() >> 8 & 0xFF;
@@ -123,7 +123,6 @@ fn bring_down(faults: &mut Faults, server: &mut Server, c: &mut Crowd, tables: &
         }
     }
     c.play_on(play)?;
-    let mut hit = vec![];
     // Moves that the engine cannot survive. The game is to go on as if they had not been made.
     for what in ["thread", "server"] {
         c.settle()?;
@@ -194,8 +193,7 @@ fn bring_down(faults: &mut Faults, server: &mut Server, c: &mut Crowd, tables: &
         }
     }
     // What was just answered may end a game.
-    c.settle()?;
-    Ok(hit)
+    c.settle()
 }
 /// Somebody answers after their game has gone to sleep, and does not wait for what comes of it.
 fn last_word(c: &mut Crowd) -> Res<()> {
@@ -216,14 +214,16 @@ pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, p
     if connected != json!(2) {
         faults.push(format!("with one connection by each protocol it counts {connected}"));
     }
-    let done = bring_down(faults, &mut server, &mut c, tables, kills, play, dir);
+    let mut hit = vec![];
+    let done = bring_down(faults, &mut server, &mut c, tables, kills, play, dir, &mut hit);
     // Also if that could not go on, as this may be why.
     faults.extend(heard(&c));
+    let known = c.report.errors.clone();
     println!("{} games ended, {} answers, connected {} more times", c.report.finished, c.report.answers, c.report.redialled);
 
     // What was written down is the game that was played, also after such a move.
     let there = diaries(dir);
-    for t in done? {
+    for t in hit {
         let d = dir.join(format!("engine-east/{}.jsonl", c.tables[t].id));
         // A server that goes down while it makes a game again that has ended goes on without that.
         if c.tables[t].over.is_some() && !there.contains(&d) {
@@ -235,6 +235,7 @@ pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, p
             Err(why) => faults.push(format!("{} cannot be played again: {why}", d.display())),
         }
     }
+    done?;
 
     let mut one = Crowd::sit(&server.at, "", &tables[..1], seed)?;
     let said = last_word(&mut one);
@@ -273,7 +274,7 @@ pub fn run(faults: &mut Faults, tables: &[Vec<Seat>], seed: u64, kills: usize, p
     if s.games != 0 || left > 0 || !c.is_over() {
         faults.push(format!("with every game stopped there are {} games and {left} diaries, and {heard} of {} tables were told", s.games, on.len()));
     }
-    faults.extend(given_up(dir));
+    faults.extend(c.report.errors.iter().filter(|e| known.get(e.0) != Some(e.1)).map(|(e, n)| format!("{n} times by the end: {e}")));
     Ok(())
 }
 
