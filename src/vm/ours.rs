@@ -234,6 +234,12 @@ pub fn patched(class: &str, mut src: String) -> (String, Vec<String>) {
     (src, lost)
 }
 
+/// What stands for all that is mended in a class, if anything is: another one when that changes.
+pub fn mark(class: &str) -> Option<String> {
+    let all: String = PATCHES.iter().filter(|p| p.class == class).map(|p| format!("{}\0{}\0{}\0", p.times, p.from, p.to)).collect();
+    (!all.is_empty()).then(|| format!("{:016x}", crate::upstream::fnv(&all)))
+}
+
 /// What was made for one moment's views, by the kind of thing, the object it shows and how much of it.
 pub type Moment = FxHashMap<(u8, H, bool), V>;
 

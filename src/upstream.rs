@@ -64,6 +64,6 @@ fn find<'a>(types: &'a [Arc<ClassDecl>], class: &str) -> Option<&'a Arc<ClassDec
 }
 
 /// FNV-1a: small, and the same on every machine and in every version.
-fn fnv(s: &str) -> u64 {
+pub fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf29ce484222325, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }

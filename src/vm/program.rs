@@ -243,6 +243,18 @@ impl Program {
         Arc::new(p)
     }
 
+    /// Reads what every game needs, while there is nothing else to do.
+    pub fn warm(&self) {
+        self.data.facts();
+        if !self.own.is_empty() {
+            crate::own::words::table();
+            self.lib();
+        }
+    }
+    fn lib(&self) -> &Lib {
+        self.lib.get_or_init(|| Lib::new(self))
+    }
+
     /// Runs `f` as the only thread linking or compiling. Calls may nest.
     pub fn locked<T>(&self, f: impl FnOnce() -> T) -> T {
         if HELD.get() {
@@ -385,7 +397,8 @@ impl Program {
     }
     /// Which file of a package each such class is in: the first, if there are several.
     fn seconds(&self, package: Sym) -> FxHashMap<Box<str>, Sym> {
-        let mut near: Vec<_> = self.files.iter().filter(|(f, _)| f.str().rsplit_once('.').is_some_and(|(p, _)| p == package.str())).collect();
+        // A definition has no class that another file could speak of.
+        let mut near: Vec<_> = self.files.iter().filter(|(f, _)| !self.own.contains_key(f)).filter(|(f, _)| f.str().rsplit_once('.').is_some_and(|(p, _)| p == package.str())).collect();
         near.sort_by_key(|(_, p)| *p);
         let mut all = FxHashMap::default();
         for (f, path) in near {
@@ -420,7 +433,7 @@ impl Program {
             return Ok(java.into());
         }
         if let Some(def) = self.own.get(&intern(name)) {
-            return crate::own::java(self.lib.get_or_init(|| Lib::new(self)), name, def);
+            return crate::own::java(self.lib(), name, def);
         }
         Ok(disk::text(path).unwrap_or_else(|| disk::down(path, &"it was there when the engine started, and is not any more")))
     }
@@ -445,12 +458,15 @@ impl Program {
             Ok(f) => f,
             Err(e) => return self.note(format!("{}: {e}", path.display())),
         };
+        // What is ours has the name of its class for a path.
+        let name = path.file_name().unwrap().to_string_lossy();
+        let name = if name.ends_with(".java") { name.into_owned() } else { format!("{}.java", name.rsplit('.').next().unwrap()) };
         let ctx = Arc::new(FileCtx {
             package: f.package,
             imports: f.imports.into_iter().collect(),
             stars: f.stars,
             statics: f.statics,
-            path: path.file_name().unwrap().to_string_lossy().into_owned(),
+            path: name,
         });
         for c in f.classes {
             let full = intern(&format!("{}.{}", f.package, c.name));

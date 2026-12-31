@@ -4,15 +4,14 @@
 #   scripts/convert                     all that are in cards/xmage
 #   scripts/convert MyrBattlesphere     and this one
 #
-# It makes up the words that are missing. If a card cannot be converted any more, its definition goes, and
-# the engine plays XMage's Java again. In the end it builds the engine with them, and compares each card
-# with XMage's.
+# It makes up the words that are missing, and compares each card with XMage's. If one is another card, all of
+# them stay as they were, and so they do if none can be converted. If only some cannot be any more, or XMage
+# has no such card any more, their definitions go, and the engine plays XMage's Java. In the end it builds the
+# engine with the new ones.
 cd "$(dirname "$0")/.."
 scripts/build-host "MORE=$(printf %q "$*")"'; build() { cargo build --release --message-format short 2>&1 | grep -E "^(error|src.*error)" -A12 | head -60; [ ${PIPESTATUS[0]} = 0 ]; }
-names() { find cards/xmage -name "*.card" | sed -E "s,.*/,,; s,[.]card$,,"; }
 build || exit 1
-"$ENGINE" convert $({ names; printf "%s\n" $MORE; } | sort -u) --add --quiet --out cards/xmage || exit 1
-build || exit 1
-"$ENGINE" convert $(names) --check --quiet' || exit 1
+"$ENGINE" convert $MORE --again --add --check --quiet --out cards/xmage || exit 1
+build' || exit 1
 HOST="${CONVOKE_BUILD_HOST:-$(cat .local/host 2>/dev/null)}"
 [ -z "$HOST" ] || rsync -a --delete --include '*/' --include '*.card' --include more-words.txt --exclude '*' "$HOST:convoke-engine/src/cards/" cards/

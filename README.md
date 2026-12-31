@@ -196,7 +196,7 @@ goes to the engine that is least busy, and stays there.
 | `bench <deck>...` | time per answer, with everything its players are sent |
 | `test [name part]...` | XMage's own tests, and ours, for 55 seconds or `--secs n`; `--known failing.txt` for those that may fail |
 | `cards [name part]...` | build every card |
-| `convert [class]...` | our definitions of XMage's cards, made from its Java: see [cards/xmage/README.md](cards/xmage/README.md). `--out dir` keeps them, `--check` builds each card both ways and compares, `--add` makes up the words that are missing, `--words dir` takes the words from there, and `--java` shows what a definition is turned back into |
+| `convert [class]...` | our definitions of XMage's cards, made from its Java: see [cards/xmage/README.md](cards/xmage/README.md). `--out dir` keeps them, `--again` takes those that are there already too, `--check` builds each card both ways and compares, and nothing is kept if one differs, `--add` makes up the words that are missing, `--words dir` takes the words from there, and `--java` shows what a definition is turned back into |
 | `check [package]...` | a list of the Java this engine does not understand |
 | `natives [--against natives.txt]` | the Java it stands in for, and what changed there |
 

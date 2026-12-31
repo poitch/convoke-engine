@@ -25,6 +25,9 @@ pub fn file(lib: &Lib, w: &Words, full: &str, card: &Card) -> R<String> {
     for p in &card.parts {
         j.class(lib, w, p, if p.name == "card" { &card.shared } else { &[] }, &mut out)?;
     }
+    if let Some(e) = j.wrong {
+        return Err(e);
+    }
     let mut head = format!("package {package};\n");
     for c in &j.used {
         let known = lib.full(c);
@@ -49,8 +52,9 @@ struct Java<'a> {
     /// Other cards that are spoken of, but only as what a card can be.
     cards: BTreeSet<String>,
     lib: Option<&'a Lib>,
-    /// Those of the card's own of which there is only one.
-    single: Vec<&'a str>,
+    parts: &'a [Part],
+    /// What could not be said, the last of it.
+    wrong: Option<String>,
 }
 const JAVAS_CLASSES: &[&str] = &["Object", "String", "Integer", "Boolean", "Math", "Set", "List", "Map", "Collection", "Arrays", "Collections", "Collectors", "Objects", "Optional", "UUID", "ArrayList", "HashSet", "HashMap", "LinkedHashSet", "Stream", "IntStream",
     "Iterator", "LinkedHashMap", "LinkedList", "TreeMap", "TreeSet", "EnumSet", "EnumMap", "Comparator", "Locale", "Queue", "Deque", "ArrayDeque", "Random", "Function", "BiFunction", "Predicate", "BiPredicate",
@@ -61,7 +65,7 @@ const ELSEWHERE: &[&str] = &["org.apache.log4j.Logger", "java.io.Serializable", 
 
 impl<'a> Java<'a> {
     fn of(card: &'a str, parts: &'a [Part]) -> Java<'a> {
-        Java { card, spare: vec![], n: 0, used: BTreeSet::new(), cards: BTreeSet::new(), lib: None, single: parts.iter().filter(|p| p.single).map(|p| p.name.as_str()).collect() }
+        Java { card, spare: vec![], n: 0, used: BTreeSet::new(), cards: BTreeSet::new(), lib: None, parts, wrong: None }
     }
     fn name(&mut self, c: &str) -> String {
         if let Some(rest) = c.strip_prefix("part0") {
@@ -98,27 +102,26 @@ impl<'a> Java<'a> {
         if p.single {
             out.push_str("    instance;\n");
         }
-        for f in &p.fields {
-            let ty = self.name(&f.ty);
-            let first = f.first.as_ref().map(|x| self.lasting(x)).transpose()?;
-            writeln!(body, "    {ty} {}{};", f.name, first.map_or(String::new(), |x| format!(" = {x}"))).unwrap();
-        }
         // Java makes them in the order they are written, and one can need another.
         let mut left: Vec<&(String, X)> = shared.iter().collect();
         while !left.is_empty() {
-            let needs = |x: &X| {
-                let mut found = false;
-                x.walk(&mut |x| found |= matches!(x, X::Var(n) if left.iter().any(|l| l.0 == *n)));
-                found
-            };
-            let at = left.iter().position(|l| !needs(&l.1)).ok_or("things that need each other to be made")?;
+            let at = left.iter().position(|l| !self.needs(&l.1).iter().any(|n| left.iter().any(|l| l.0 == *n))).ok_or("things that need each other to be made")?;
             let (n, x) = left.remove(at);
             let (ty, first) = (self.kind(x), self.lasting(x)?);
-            writeln!(body, "    static final {ty} {n} = {first};").unwrap();
+            self.spare.drain(..).for_each(|s| out.push_str(&s));
+            writeln!(out, "    static final {ty} {n} = {first};").unwrap();
+        }
+        for f in &p.fields {
+            let ty = self.name(&f.ty);
+            let first = f.first.as_ref().map(|x| self.before(x, &[])).transpose()?;
+            writeln!(body, "    {ty} {}{};", f.name, first.map_or(String::new(), |x| format!(" = {x}"))).unwrap();
         }
         let mut params: Vec<String> = p.params.iter().map(|(n, t)| format!("{} {n}", self.name(t))).collect();
         if is_card {
             params = vec!["UUID ownerId".into(), format!("{} setInfo", self.name("CardSetInfo"))];
+        }
+        if p.single && !(p.lets.is_empty() && p.mods.is_empty() && p.begin.is_empty() && p.params.is_empty()) {
+            return Err(format!("{} is one thing for all, and is told how each one is made", p.name));
         }
         if !p.single {
             writeln!(body, "    public {name}({}) {{", params.join(", ")).unwrap();
@@ -179,6 +182,23 @@ impl<'a> Java<'a> {
         *out += "}\n";
         Ok(())
     }
+    /// The names this speaks of when it is made, and those that the card's own classes in it do.
+    fn needs(&self, x: &X) -> BTreeSet<String> {
+        let (mut all, mut left) = (BTreeSet::new(), vec![x.clone()]);
+        while let Some(x) = left.pop() {
+            x.walk(&mut |x| {
+                let (X::New(n, _) | X::Var(n)) = x else { return };
+                if !all.insert(n.clone()) {
+                    return;
+                }
+                if let Some(p) = self.parts.iter().find(|p| p.name == *n) {
+                    left.extend(p.fields.iter().filter_map(|f| f.first.clone()).chain([p.make.clone(), X::Fn(vec![], p.begin.clone())]));
+                    left.extend(p.lets.iter().map(|l| l.1.clone()).chain(p.mods.iter().cloned()));
+                }
+            });
+        }
+        all
+    }
     fn kind(&mut self, x: &X) -> String {
         match x {
             X::With(x, _) => self.kind(x),
@@ -188,6 +208,11 @@ impl<'a> Java<'a> {
     }
     /// Something as it is made in a constructor, where what is done to it can come before it is used.
     fn made(&mut self, x: &X, out: &mut String) -> R<String> {
+        let x = self.set_up(x, out)?;
+        Ok(self.x(&x, ""))
+    }
+    /// Makes whatever something is done to and does that, and gives what is left to say.
+    fn set_up(&mut self, x: &X, out: &mut String) -> R<X> {
         let mut first = vec![];
         let x = self.apart(x.clone(), &mut first)?;
         for (n, x, mods) in first {
@@ -196,13 +221,13 @@ impl<'a> Java<'a> {
                 self.done(&m, &n, out)?;
             }
         }
-        Ok(self.x(&x, ""))
+        Ok(x)
     }
-    /// Something that is made before the class itself: where anything is done to it, a method of the class makes it.
+    /// Something that is made before a constructor begins: where anything is done to it, a method of the class makes it.
     fn before(&mut self, x: &X, params: &[String]) -> R<String> {
         fn go(j: &mut Java, x: X, params: &[String]) -> R<X> {
             if !matches!(x, X::With(..)) {
-                return if matches!(x, X::Fn(..)) { Ok(x) } else { x.each(&mut |x| go(j, x, params)) };
+                return if matches!(x, X::Fn(..)) { j.once(x) } else { x.each(&mut |x| go(j, x, params)) };
             }
             j.n += 1;
             let n = format!("k{}", j.n);
@@ -227,7 +252,8 @@ impl<'a> Java<'a> {
                 first.push((n.clone(), x, mods));
                 Ok(X::Var(n))
             }
-            X::Fn(p, b) => Ok(X::Fn(p, b)),
+            // It can run any number of times, and what it uses is made once.
+            x @ X::Fn(..) => self.once(x),
             x => x.each(&mut |x| self.apart(x, first)),
         }
     }
@@ -236,16 +262,7 @@ impl<'a> Java<'a> {
             let on = self.x(part, on);
             return mods.iter().try_for_each(|m| self.done(m, &on, out));
         }
-        let mut first = String::new();
-        let mut parts = vec![];
-        let m = self.apart(m.clone(), &mut parts)?;
-        for (n, x, mods) in parts {
-            writeln!(first, "        {} {n} = {};", self.kind(&x), self.x(&x, "")).unwrap();
-            for m in mods {
-                self.done(&m, &n, &mut first)?;
-            }
-        }
-        *out += &first;
+        let m = self.set_up(m, out)?;
         writeln!(out, "        {};", self.act(&m, on)).unwrap();
         Ok(())
     }
@@ -256,8 +273,14 @@ impl<'a> Java<'a> {
     }
     fn once(&mut self, x: X) -> R<X> {
         if !matches!(x, X::With(..)) {
+            // The card's own code may do something to what it is given, and so may whoever keeps it.
+            let keeps = |n: &str| ["my_", "set", "add", "with", "put"].iter().any(|p| n.starts_with(p));
             return match x {
-                X::Fn(p, b) => Ok(X::Fn(p, each_in(b, &mut |x| self.once(x))?)),
+                X::New(c, v) if !own(&c) && !self.filters(&c) => Ok(X::New(c, all(v, &mut |x| self.given(x))?)),
+                X::Call(on, n, v) if !keeps(&n) => {
+                    let on = if n == "match" { self.given(*on)? } else { self.once(*on)? };
+                    Ok(X::Call(Box::new(on), n, all(v, &mut |x| self.given(x))?))
+                }
                 x => x.each(&mut |x| self.once(x)),
             };
         }
@@ -268,6 +291,31 @@ impl<'a> Java<'a> {
         writeln!(s, "        return {made};\n    }}\n    private static final {ty} {n} = {n}();").unwrap();
         self.spare.push(s);
         Ok(X::Var(n))
+    }
+    /// Something that XMage's code is given, or that is only asked. A filter that is always the same is made
+    /// once too: when a word of a card changes, `vm/words.rs` looks for those in its classes. One inside
+    /// another filter is not, since a card can ask for that one and add something to it.
+    fn given(&mut self, x: X) -> R<X> {
+        if let X::If(c, y, n) = x {
+            return Ok(X::If(Box::new(self.once(*c)?), Box::new(self.given(*y)?), Box::new(self.given(*n)?)));
+        }
+        let x = self.once(x)?;
+        if !self.is_filter(&x) {
+            return Ok(x);
+        }
+        self.n += 1;
+        let (n, ty) = (format!("k{}", self.n), self.kind(&x));
+        let s = format!("    private static final {ty} {n} = {};\n", self.x(&x, ""));
+        self.spare.push(s);
+        Ok(X::Var(n))
+    }
+    fn is_filter(&self, x: &X) -> bool {
+        let mut same = true;
+        x.walk(&mut |x| same &= matches!(x, X::New(..) | X::Array(..) | X::Class(_) | X::Get(..) | X::Null | X::Bool(_) | X::Int(_) | X::Str(_)));
+        same && matches!(x, X::New(c, _) if self.filters(c))
+    }
+    fn filters(&self, c: &str) -> bool {
+        !own(c) && self.lib.is_some_and(|l| l.is(c, "Filter") == Some(true))
     }
     fn block(&mut self, b: &[St], deep: usize, out: &mut String) -> R<()> {
         let pad = "    ".repeat(deep);
@@ -352,9 +400,9 @@ impl<'a> Java<'a> {
             X::Long(i) => format!("{i}L"),
             X::Dbl(d) => d.clone(),
             X::Char(c) => format!("'{}'", match c { '\'' => "\\'".into(), '\\' => "\\\\".into(), '\n' => "\\n".into(), c => c.to_string() }),
-            X::Str(s) => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\t', "\\t")),
+            X::Str(s) => super::text::quoted(s),
             X::Var(n) if n == "$" || n == "itself" => on.into(),
-            X::Var(n) if own(n) => self.name(n) + if self.single.contains(&n.as_str()) { ".instance" } else { "" },
+            X::Var(n) if own(n) => self.name(n) + if self.parts.iter().any(|p| p.single && p.name == *n) { ".instance" } else { "" },
             X::Var(n) if shared(n) => format!("{}.{n}", self.card),
             X::Var(n) => n.clone(),
             X::Class(c) => self.name(c),
@@ -381,15 +429,19 @@ impl<'a> Java<'a> {
                 [St::Give(Some(x))] => format!("({}) -> {}", p.join(", "), self.act(x, on)),
                 b => {
                     let mut s = String::new();
-                    // `once` has been through all of it already.
-                    let _ = self.block(b, 0, &mut s);
+                    if let Err(e) = self.block(b, 0, &mut s) {
+                        self.wrong = Some(e);
+                    }
                     format!("({}) -> {{\n{s}}}", p.join(", "))
                 }
             },
             X::Hole(n) => format!("${n}"),
             X::Rest(n) => format!("$${n}"),
             X::Obj(i) => format!("#{i}"),
-            X::With(a, _) => self.x(a, on),
+            X::With(a, _) => {
+                self.wrong = Some("something is done to what is made in the middle of an expression".into());
+                self.x(a, on)
+            }
             X::Word(n, _) | X::Dot(_, n, _) => format!("<{n}>"),
             X::One(e, v) => format!("<{e}.{v}>"),
             X::List(v) => format!("[{}]", self.all(v, on)),

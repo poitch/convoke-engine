@@ -4,7 +4,7 @@ use super::tree::*;
 use super::words::*;
 use std::fmt::Write;
 
-const OPS: &[(&str, &str, u8)] = &[
+pub(super) const OPS: &[(&str, &str, u8)] = &[
     ("||", "or", 1), ("&&", "and", 2), ("==", "==", 3), ("!=", "!=", 3), ("<", "<", 4), (">", ">", 4), ("<=", "<=", 4), (">=", ">=", 4),
     ("|", "|", 5), ("&", "&", 5), ("^", "^", 5), (">>>", ">>>", 5), (">>", ">>", 5), ("<<", "<<", 5), ("+", "+", 6), ("-", "-", 6), ("*", "*", 7), ("/", "/", 7), ("%", "%", 7),
 ];
@@ -68,6 +68,7 @@ pub fn write(w: &Words, c: &Card) -> String {
         out += "\n";
         thing(w, &format!("{n} = "), x, 0, &mut out, "");
     }
+    c.mended.iter().for_each(|m| write!(out, "\nmended = \"{m}\"\n").unwrap());
     out
 }
 /// Something done to what is above it, with what is done to its own last thing below.
@@ -179,7 +180,8 @@ fn given(w: &Words, row: Option<&Row>, args: &[X]) -> String {
     }
     if out.is_empty() { String::new() } else { format!("({})", out.join(", ")) }
 }
-fn quoted(s: &str) -> String {
+/// A text as Java writes it, and we do too.
+pub(super) fn quoted(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
@@ -699,6 +701,9 @@ pub fn read(w: &Words, text: &str) -> R<Card> {
     if let Some((n, _, l)) = all.iter().find(|l| l.1 % 2 != 0) {
         return Err(format!("line {n}: it is neither at one depth nor at the next: {l}"));
     }
+    if all.is_empty() {
+        return Err("there is nothing in it".into());
+    }
     let all = all.into_iter().map(|(n, deep, l)| (n, deep / 2, l)).collect();
     let mut l = Lines { w, all, i: 0 };
     let card = l.card().map_err(|e| {
@@ -708,6 +713,10 @@ pub fn read(w: &Words, text: &str) -> R<Card> {
     super::bound::check(w, &card)?;
     Ok(card)
 }
+/// What its last line says that the engine mended in it, if it does.
+pub fn mark(text: &str) -> Option<&str> {
+    text.trim_end().rsplit('\n').next()?.strip_prefix("mended = \"")?.strip_suffix('"')
+}
 impl Lines<'_> {
     fn deep(&self) -> Option<usize> {
         self.all.get(self.i).map(|l| l.1)
@@ -716,10 +725,16 @@ impl Lines<'_> {
         Ok(P { w: self.w, t: lex(self.all[self.i].2)?, i: 0 })
     }
     fn card(&mut self) -> R<Card> {
-        let (mut parts, mut all) = (vec![], vec![]);
+        let (mut parts, mut all, mut mended) = (vec![], vec![], None);
         while self.i < self.all.len() {
             if self.deep() != Some(0) {
                 return Err("this belongs to nothing".into());
+            }
+            if self.i + 1 == self.all.len() && !parts.is_empty() {
+                if let Some(m) = mark(self.all[self.i].2) {
+                    mended = Some(m.into());
+                    break;
+                }
             }
             let mut part = Part { name: "card".into(), ..Default::default() };
             let mut p = self.p()?;
@@ -742,7 +757,10 @@ impl Lines<'_> {
             }
             parts.push(part);
         }
-        Ok(Card { parts, shared: all })
+        if parts.is_empty() {
+            return Err("there is no card".into());
+        }
+        Ok(Card { parts, shared: all, mended })
     }
     /// `name = something`, with what is done to it below.
     fn named(&mut self, deep: usize) -> R<(String, X)> {

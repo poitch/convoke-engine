@@ -6,7 +6,7 @@
 #
 # Fetches that version beside the one in use, in a directory of the same name with -next after it, lists
 # the cards that came, went and changed, and runs it: every card built, the Java behind native code
-# compared, our definitions of its cards compared with what `convert` writes now, and XMage's own tests,
+# compared, our definitions of its cards written again and compared with those here, and XMage's own tests,
 # with those that fail there and not on the version in use (`failing.txt`). Writes a report and changes
 # nothing else. To move to a version, put its tag or its whole commit in `xmage.version`, the marks it
 # prints in `natives.txt`, and what still fails in `failing.txt`, once the report reads well. Then run
@@ -28,7 +28,7 @@ OUT="${OUT:-$(dirname "$AT")/follow}"
 NEXT="$AT-next"
 mkdir -p "$OUT"
 # What an earlier run found is not what this one did.
-rm -f "$OUT"/{cards,core,build,natives,marks,check,convert,tests}.txt "$OUT/tests.tsv" "$OUT/report.md"
+rm -f "$OUT"/{cards,core,again,build,natives,marks,check,convert,tests}.txt "$OUT/tests.tsv" "$OUT/report.md"
 
 if [ "$WANT" = "$USED" ]; then
     echo "$USED is the newest release, and the one in use"
@@ -70,16 +70,21 @@ git -C "$AT" diff --name-only "$FROM" "$TO" -- Mage/src/main > "$OUT/core.txt"
 of() { awk -v k="$1" '$1 == k { n = split($2, p, "/"); sub(/\.java$/, "", p[n]); print p[n] }' "$OUT/cards.txt"; }
 some() { of "$1" | head -"${2:-40}" | paste -sd ' ' - ; }
 
-# Each has its own process, so a crash in one is a line in the report and not the end of it.
 export XMAGE_SRC="$NEXT"
-"$E" cards > "$OUT/build.txt" 2>&1 &
+# Our definitions as this version has them, without words that the engine does not know yet. A card that needs
+# one is played from XMage's Java.
+rm -rf "${OUT:?}/words"
+cp -R cards "$OUT/words"
+"$E" convert --again --quiet --out "$OUT/words/xmage" > "$OUT/again.txt" 2>&1 || cat "$OUT/again.txt" >&2
+# Each has its own process, so a crash in one is a line in the report and not the end of it.
+OWN_CARDS="$OUT/words/xmage" "$E" cards > "$OUT/build.txt" 2>&1 &
 { "$E" natives --against natives.txt; } > "$OUT/natives.txt" 2>&1 &
 "$E" natives > "$OUT/marks.txt" 2>&1 &
-"$E" check > "$OUT/check.txt" 2>&1 &
+OWN_CARDS="$OUT/words/xmage" "$E" check > "$OUT/check.txt" 2>&1 &
 "$E" convert --check --quiet > "$OUT/convert.txt" 2>&1 &
 wait || true
 : > "$OUT/tests.tsv" # written once the tests are through, which they may never be
-"$E" test --threads "${THREADS:-6}" --secs "${SECS:-500}" --each 25 --out "$OUT/tests.tsv" > "$OUT/tests.txt" 2>&1 || true
+OWN_CARDS="$OUT/words/xmage" "$E" test --threads "${THREADS:-6}" --secs "${SECS:-500}" --each 25 --out "$OUT/tests.tsv" > "$OUT/tests.txt" 2>&1 || true
 
 {
     echo "# XMage $WANT, against $USED"
@@ -97,7 +102,7 @@ wait || true
     fi
     echo "## Java behind native code"; echo; echo '```'; cat "$OUT/natives.txt"; echo '```'; echo
     echo "## Not understood"; echo; echo '```'; head -20 "$OUT/check.txt"; tail -1 "$OUT/check.txt"; echo '```'; echo
-    echo "## Our definitions of its cards"; echo; echo '```'; grep '^! the definition of' "$OUT/convert.txt" || true; tail -1 "$OUT/convert.txt"; echo '```'; echo
+    echo "## Our definitions of its cards"; echo; echo '```'; grep -E '^(!|XMage has no|the definition of)' "$OUT/again.txt" || true; tail -1 "$OUT/again.txt"; grep '^! the definition of' "$OUT/convert.txt" || true; tail -1 "$OUT/convert.txt"; echo '```'; echo
     echo "## XMage's tests"; echo; echo '```'; tail -4 "$OUT/tests.txt" | cut -c1-600; echo '```'; echo
     [ -s "$OUT/tests.tsv" ] || { echo "**They did not get to the end, so nothing is known of them.**"; echo; }
     echo "Failing here and not on $USED:"; echo; echo '```'

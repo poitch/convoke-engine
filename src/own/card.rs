@@ -1,5 +1,5 @@
 //! A whole card: its class and the ones it brings along, out of Java and as our definition.
-use super::lib::{Lib, Names};
+use super::lib::{Lib, Names, ALIKE};
 use super::read::{self, letter, Scope};
 use super::tree::*;
 use super::words::{camel, java_name, mine, typed, Sort, Words, STAYS};
@@ -15,6 +15,8 @@ pub struct Card {
     pub parts: Vec<Part>,
     /// `shared1`, `shared2`...: things that there is one of for all copies of the card.
     pub shared: Vec<(String, X)>,
+    /// What stands for the changes that the engine makes in XMage's Java of it, and that are in this.
+    pub mended: Option<String>,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Part {
@@ -91,7 +93,7 @@ impl Card {
                 ..p
             })
         });
-        Ok(Card { parts: parts.collect::<R<_>>()?, shared: self.shared.into_iter().map(|(n, v)| Ok((n, x(v)?))).collect::<R<_>>()? })
+        Ok(Card { parts: parts.collect::<R<_>>()?, shared: self.shared.into_iter().map(|(n, v)| Ok((n, x(v)?))).collect::<R<_>>()?, mended: self.mended })
     }
     pub fn say(self, w: &Words) -> R<Card> {
         self.through(&|x| w.say(x), &|x| w.say_make(x), &|b| w.say_all(b), &|t| w.ty(t))
@@ -273,10 +275,6 @@ struct Maker<'a> {
     /// Those that something is done to in the course of a game.
     changed: &'a mut HashSet<(String, String)>,
 }
-/// Kinds of constants of which nobody can tell one from another like it.
-const ALIKE: &[&str] = &["Filter", "Condition", "DynamicValue", "Hint", "Predicate"];
-/// What does something to a filter or a list.
-const CHANGES: &[&str] = &["add", "addAll", "put", "putAll", "putIfAbsent", "remove", "removeAll", "removeIf", "retainAll", "clear", "compute", "computeIfAbsent", "computeIfPresent", "merge", "sort", "replaceAll", "set", "setMessage"];
 impl Maker<'_> {
     /// A class of the card's own by its name, with or without what it is written inside of.
     fn own(&self, class: &str) -> Option<&Arc<ClassDecl>> {
@@ -1233,9 +1231,13 @@ impl Maker<'_> {
                 X::Var(_) => out.push(x),
                 X::If(_, y, n) => [y, n].into_iter().for_each(|x| it(x, out)),
                 X::As(_, x) => it(x, out),
+                X::Get(x, _) => it(x, out),
+                // What something gives can be a part of it, but a copy is not.
+                X::Call(x, n, _) if n != "copy" => it(x, out),
                 _ => {}
             }
         }
+        let lib = self.lib;
         let (mut called, mut done): (Vec<(String, X)>, Vec<X>) = Default::default();
         let mut call = |x: &X| match x {
             X::Set(o, l, r) if o == "=" => {
@@ -1244,8 +1246,16 @@ impl Maker<'_> {
                 if let X::Var(n) = &**l {
                     called.extend(all.into_iter().map(|x| (n.clone(), x.clone())));
                 }
+                if let X::Get(on, _) = &**l {
+                    done.push((**on).clone());
+                }
             }
-            X::Call(on, n, _) | X::Ref(on, n) if CHANGES.contains(&n.as_str()) => done.push((**on).clone()),
+            X::Set(_, on, _) | X::Step(_, _, on) => {
+                if let X::Get(on, _) = &**on {
+                    done.push((**on).clone());
+                }
+            }
+            X::Call(on, n, _) | X::Ref(on, n) if lib.changes(n) => done.push((**on).clone()),
             _ => {}
         };
         let whole = X::Fn(vec![], b.to_vec());
@@ -1370,7 +1380,7 @@ impl Maker<'_> {
         fn all_(b: Vec<St>, number: &dyn Fn(&str) -> Option<String>, share: Share) -> R<Vec<St>> {
             typed(each_in(b, &mut |x| x_(x, number, share))?, &|t| Ok(number(t).unwrap_or(t.into())))
         }
-        let c = Card { parts: vec![p], shared: vec![] }.through(&|x| x_(x, &number, &share), &|x| x_(x, &number, &share), &|b| all_(b, &number, &share), &|t| Ok(number(t).unwrap_or(t.into())))?;
+        let c = Card { parts: vec![p], ..Default::default() }.through(&|x| x_(x, &number, &share), &|x| x_(x, &number, &share), &|b| all_(b, &number, &share), &|t| Ok(number(t).unwrap_or(t.into())))?;
         Ok(c.parts.into_iter().next().unwrap())
     }
 }

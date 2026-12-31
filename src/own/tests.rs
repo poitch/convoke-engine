@@ -1,7 +1,9 @@
 //! The converter against a small library that is laid out like XMage's, so that nothing has to be there.
 use super::lib::Lib;
+use super::card::{Card, Part};
+use super::tree::{St, X};
 use super::words::{table, Sort, Words};
-use super::{definitions_in, propose, same, text, tool, Definitions};
+use super::{definitions_in, java, propose, readable, same, stale, text, tool, Definitions};
 use crate::java::sym::intern;
 use crate::vm::program::Program;
 use crate::vm::run::Vm;
@@ -73,12 +75,14 @@ const RULES: &[(&str, &str)] = &[
          }",
     ),
     ("mage/abilities/effects/CardsEffect", "import mage.filter.FilterCard; public class CardsEffect extends DrawEffect { FilterCard filter; public CardsEffect(FilterCard filter) { super(1); this.filter = filter; } }"),
+    ("mage/abilities/effects/AsksEffect", "import mage.filter.FilterCard; import mage.game.Game; import mage.abilities.Ability; public class AsksEffect extends DrawEffect { java.util.function.Supplier<FilterCard> of; public AsksEffect(java.util.function.Supplier<FilterCard> of) { super(1); this.of = of; } protected AsksEffect(final AsksEffect effect) { super(effect); this.of = effect.of; } public boolean apply(Game game, Ability source) { game.say(\"asks \" + of.get().all.size()); return true; } }"),
     ("mage/abilities/effects/CardEffect", "import mage.cards.Card; public class CardEffect extends DrawEffect { public CardEffect(Card card) { super(card.size()); } }"),
     ("mage/filter/predicate/Predicate", "public interface Predicate<T> { boolean apply(T input); }"),
     ("mage/filter/predicate/SizePredicate", "import mage.cards.Card; public class SizePredicate implements Predicate<Card> { int n; public SizePredicate(int n) { this.n = n; } public boolean apply(Card c) { return c.size() == n; } }"),
-    ("mage/filter/Filter", "import mage.filter.predicate.Predicate; import mage.cards.Card; public class Filter { List<Predicate> all = new ArrayList<>(); String message; public Filter(String message) { this.message = message; } public void add(Predicate p) { all.add(p); } public boolean match(Card c) { return all.stream().allMatch(p -> p.apply(c)); } public String getMessage() { return message; } }"),
-    ("mage/filter/FilterCard", "public class FilterCard extends Filter { public FilterCard(String message) { super(message); } }"),
-    ("mage/game/Game", "public class Game { public List<String> said = new ArrayList<>(); public void say(String text) { said.add(text); } public int getTurn() { return 4; } public String told() { return said.toString(); } }"),
+    ("mage/filter/Filter", "import mage.filter.predicate.Predicate; import mage.cards.Card; public class Filter { List<Predicate> all = new ArrayList<>(); String message; public Filter(String message) { this.message = message; } public void add(Predicate p) { all.add(p); } public boolean match(Card c) { return all.stream().allMatch(p -> p.apply(c)); } public String getMessage() { return message; } public void setMessage(String message) { this.message = message; } }"),
+    ("mage/filter/FilterPair", "public class FilterPair extends Filter { FilterCard one = new FilterCard(\"one\"); public FilterPair(String message) { super(message); } public FilterPair(String message, FilterCard one) { super(message); this.one = one; } public FilterCard getOne() { return one; } }"),
+    ("mage/filter/FilterCard", "import mage.filter.predicate.Predicate; public class FilterCard extends Filter { public FilterCard(String message) { super(message); } public FilterCard copy() { return new FilterCard(message); } public FilterCard only(Predicate p) { this.add(p); return this; } }"),
+    ("mage/game/Game", "public class Game { public List<String> said = new ArrayList<>(); public void say(String text) { said.add(text); } public int getTurn() { return 4; } public int turn() { return 5; } public String told() { return said.toString(); } }"),
 ];
 const WORDS: &str = "
 enum card_type = CardType: creature instant
@@ -106,6 +110,14 @@ impl Files {
         RULES.iter().for_each(|(path, java)| f.put(path, java));
         cards.iter().for_each(|(name, java)| f.put(&at(name), java));
         f
+    }
+    /// The words that come with the engine say more of a card than this small library knows.
+    fn whole(cards: &[(&str, String)]) -> Files {
+        let files = Files::new(cards);
+        files.put("mage/constants/SpellAbilityType", "public enum SpellAbilityType { BASE }");
+        let rules = RULES.iter().find(|r| r.0 == "mage/cards/CardImpl").unwrap().1;
+        files.put("mage/cards/CardImpl", &rules.replace("protected CardImpl(final", "protected CardImpl(UUID ownerId, CardSetInfo setInfo, CardType[] types, String costs, SpellAbilityType kind) { } protected CardImpl(final"));
+        files
     }
     fn put(&self, path: &str, java: &str) {
         let to = self.0.join(format!("{path}.java"));
@@ -174,14 +186,22 @@ fn plays(own: &str, made: &str, copied: &str) -> [Vec<String>; 2] {
         let mut vm = files.vm();
         let made = |vm: &mut Vm| {
             let game = new(vm, "mage.game.Game", &[])?;
-            let card = bear(vm)?;
-            let all = vm.call(&card, intern("getAbilities"), &[])?;
-            let ability = vm.call(&all, intern("get"), &[V::Int(0)])?;
-            let effects = vm.call(&ability, intern("getEffects"), &[])?;
-            let effect = vm.call(&effects, intern("get"), &[V::Int(0)])?;
-            // A copy of it, since that is what a game does with everything.
-            let effect = vm.call(&effect, intern("copy"), &[])?;
+            let of = |vm: &mut Vm| {
+                let card = bear(vm)?;
+                let all = vm.call(&card, intern("getAbilities"), &[])?;
+                let ability = vm.call(&all, intern("get"), &[V::Int(0)])?;
+                let effects = vm.call(&ability, intern("getEffects"), &[])?;
+                let effect = vm.call(&effects, intern("get"), &[V::Int(0)])?;
+                // A game copies everything.
+                Ok((vm.call(&effect, intern("copy"), &[])?, ability))
+            };
+            // Twice the same one, then a copy of that, and then that of another such card.
+            let (effect, ability) = of(vm)?;
             vm.call(&effect, intern("apply"), &[game.clone(), ability.clone()])?;
+            vm.call(&effect, intern("apply"), &[game.clone(), ability.clone()])?;
+            let effect = vm.call(&effect, intern("copy"), &[])?;
+            vm.call(&effect, intern("apply"), &[game.clone(), ability])?;
+            let (effect, ability) = of(vm)?;
             vm.call(&effect, intern("apply"), &[game.clone(), ability])?;
             vm.call(&game, intern("told"), &[])
         };
@@ -425,6 +445,8 @@ fn needy() -> Vec<(&'static str, String)> {
         ("Bear", BEAR.to_string()),
         ("Elf", card("Elf", "this.addAbility(new EntersAbility(new ElfEffect()));", &effect("Elf", "", &format!("public boolean apply(Game game, Ability source) {{ {elf} }}")))),
         ("Small", card("Small", "this.addAbility(new EntersAbility(new DrawEffect(1).setText(\"one\")));", "")),
+        // Both this and `getTurn` would be called `turn`.
+        ("Calf", card("Calf", "this.addAbility(new EntersAbility(new CalfEffect()));", &effect("Calf", "", "public boolean apply(Game game, Ability source) { return game.turn() > 1; }"))),
     ]
 }
 
@@ -438,14 +460,23 @@ fn words_are_only_ever_added() {
     assert_eq!(converted(&back, "").more, all.more);
     // With the words there, nothing is left to add.
     assert_eq!(converted(&cards, &all.more).more, all.more);
-    // One card's words stay as they are when more cards come.
-    for one in &cards {
-        let first = converted(std::slice::from_ref(one), "");
+    let is = |more: &str, word: &str, java: &str| tool::rows_of(more).any(|r| r == format!("dot {word} = $.{java}()"));
+    // One card's words stay as they are when more cards come, and so does one that the tool would not choose.
+    for one in cards.iter().chain([&cards[3]]).enumerate() {
+        let (i, one) = one;
+        let before = if i == cards.len() { "dot of_the_calf = $.turn()\n" } else { "" };
+        let first = converted(std::slice::from_ref(one), before);
+        assert!(is(&first.more, "of_the_calf", "turn") == !before.is_empty(), "{i} {:?}", tool::rows_of(&first.more).collect::<Vec<_>>());
         let then = converted(&cards, &first.more);
         let gone: Vec<&str> = tool::rows_of(&first.more).filter(|r| !tool::rows_of(&then.more).any(|t| t == *r)).collect();
         assert_eq!(gone, Vec::<&str>::new());
-        let at = cards.iter().position(|c| c == one).unwrap();
-        assert_eq!(then.cards[at], first.cards[0]);
+        assert_eq!(then.cards[i.min(3)].clone().unwrap(), first.cards[0].clone().unwrap());
+        // Whichever comes first has the shorter one.
+        match one.0 {
+            "Calf" if before.is_empty() => assert!(is(&then.more, "turn", "turn") && is(&then.more, "get_turn", "getTurn"), "{}", then.more),
+            "Bear" | "Elf" => assert!(is(&then.more, "turn", "getTurn") && is(&then.more, "turn_0", "turn"), "{}", then.more),
+            _ => {}
+        }
     }
 }
 
@@ -532,18 +563,18 @@ fn a_card_does_the_same_from_its_definition() {
     let apply = |body: &str| format!("public boolean apply(Game game, Ability source) {{ {body} return true; }}");
     let cases: Vec<(String, &[&str])> = vec![
         // One thing for all copies and all uses of it, as the Java has it.
-        ("private static final Map<String, Integer> seen = new HashMap<>();".to_string() + &apply("seen.put(\"k\" + seen.size(), 1); game.say(\"seen \" + seen.size());"), &["seen 1", "seen 2"]),
+        ("private static final Map<String, Integer> seen = new HashMap<>();".to_string() + &apply("seen.put(\"k\" + seen.size(), 1); game.say(\"seen \" + seen.size());"), &["seen 1", "seen 2", "seen 3", "seen 4"]),
         // The game knows it by an id, so it can't be made anew wherever it is used.
         ("private static final DrawEffect one = new DrawEffect(1);".to_string() + &apply("Object a = one; Object b = one; game.say(\"one \" + (a == b));"), &["one true", "one true"]),
         // What a class sets up by itself is there in a copy too.
-        ("private final List<String> own = new ArrayList<>(); { own.add(\"x\"); }".to_string() + &apply("own.add(\"y\"); game.say(\"own \" + own.size());"), &["own 2", "own 3"]),
+        ("private final List<String> own = new ArrayList<>(); { own.add(\"x\"); }".to_string() + &apply("own.add(\"y\"); game.say(\"own \" + own.size());"), &["own 2", "own 3", "own 2", "own 2"]),
         (apply("switch (game.getTurn()) { case 1: game.say(\"one\"); break; case 4: game.say(\"four\"); case 5: game.say(\"five\"); break; default: game.say(\"other\"); }"), &["four", "five", "four", "five"]),
         (apply("for (int i = 0; i < 5; i++) { if (i == 1) { continue; } if (i == 3) { break; } game.say(\"i\" + i); }"), &["i0", "i2", "i0", "i2"]),
         (apply("int n = 3; while (n > 0) { n -= 2; } do { n += 5; } while (n < 6); do { n++; } while (n < 6); game.say(\"n\" + n);"), &["n10", "n10"]),
         (apply("int a = 7; int b = a - (3 - 1); int c = (a + b) * 2; int d = a - 3 - 1; game.say(b + \"/\" + c + \"/\" + d + \"/\" + (a > b ? \"more\" : \"less\") + (1 + 2) + 1 + 2);"), &["5/24/3/more312", "5/24/3/more312"]),
         (apply("int bits = (1 << 4) | 3; game.say(\"\" + (bits >> 1) + (bits & 2) + (-bits >>> 28));"), &["9215", "9215"]),
         (apply("String all = Stream.of(3, 1, 2).filter(n -> n > 1).map(n -> { int twice = n * 2; return \"v\" + twice; }).collect(Collectors.joining(\"+\")); game.say(all);"), &["v6+v4", "v6+v4"]),
-        ("private int times = 0; private int more(int by) { times += by; return times; }".to_string() + &apply("game.say(\"t\" + more(1) + more(2));"), &["t13", "t46"]),
+        ("private int times = 0; private int more(int by) { times += by; return times; }".to_string() + &apply("game.say(\"t\" + more(1) + more(2));"), &["t13", "t46", "t13"]),
         (apply("int z = 0; if ((z = game.getTurn()) != 3) { game.say(\"z\" + z); }"), &["z4", "z4"]),
         // The one for all others goes on through both of those after it.
         (apply("switch (game.getTurn()) { default: game.say(\"a\"); case 1: game.say(\"b\"); case 2: game.say(\"c\"); break; }"), &["a", "b", "c", "a", "b", "c"]),
@@ -552,33 +583,58 @@ fn a_card_does_the_same_from_its_definition() {
         // Each of these is one thing, wherever it is used.
         ("private static final UUID id = UUID.randomUUID();".to_string() + &apply("game.say(\"id \" + id.equals(id));"), &["id true", "id true"]),
         ("private static final DrawEffect[] some = {new DrawEffect(1)};".to_string() + &apply("Object a = some[0]; Object b = some[0]; game.say(\"some \" + (a == b));"), &["some true", "some true"]),
-        ("private static final List<String> seen = new ArrayList<>();".to_string() + &apply("List<String> all = seen; all.add(\"x\"); game.say(\"seen \" + seen.size());"), &["seen 1", "seen 2"]),
+        ("private static final List<String> seen = new ArrayList<>();".to_string() + &apply("List<String> all = seen; all.add(\"x\"); game.say(\"seen \" + seen.size());"), &["seen 1", "seen 2", "seen 3"]),
         // A filter can be written wherever it is used, unless something is done to it, by whatever name.
-        ("private static final FilterCard filter = new FilterCard(\"x\");".to_string() + &apply("FilterCard f = game.getTurn() > 3 ? filter : null; f.add(new SizePredicate(1)); game.say(\"asks \" + filter.all.size());"), &["asks 1", "asks 2"]),
-        ("private static final FilterCard filter = new FilterCard(\"x\");".to_string() + &apply("FilterCard f = filter; FilterCard g = f; g.add(new SizePredicate(1)); game.say(\"asks \" + filter.all.size());"), &["asks 1", "asks 2"]),
+        ("private static final FilterCard filter = new FilterCard(\"x\");".to_string() + &apply("FilterCard f = game.getTurn() > 3 ? filter : null; f.add(new SizePredicate(1)); game.say(\"asks \" + filter.all.size());"), &["asks 1", "asks 2", "asks 3"]),
+        ("private static final FilterCard filter = new FilterCard(\"x\");".to_string() + &apply("FilterCard f = filter; FilterCard g = f; g.add(new SizePredicate(1)); game.say(\"asks \" + filter.all.size());"), &["asks 1", "asks 2", "asks 3"]),
         ("private static final FilterCard filter = new FilterCard(\"x\");".to_string() + &apply("Arrays.asList(new SizePredicate(1), new SizePredicate(2)).forEach(filter::add); game.say(\"asks \" + filter.all.size());"), &["asks 2", "asks 4"]),
-        ("private static final FilterCard filter = new FilterCard(\"x\");".to_string() + &apply("Arrays.asList(1).forEach(i -> { FilterCard f = filter; f.add(new SizePredicate(i)); }); game.say(\"asks \" + filter.all.size());"), &["asks 1", "asks 2"]),
+        ("private static final FilterCard filter = new FilterCard(\"x\");".to_string() + &apply("Arrays.asList(1).forEach(i -> { FilterCard f = filter; f.add(new SizePredicate(i)); }); game.say(\"asks \" + filter.all.size());"), &["asks 1", "asks 2", "asks 3"]),
+        // By whatever method of XMage's, on whatever part of it, but not on a copy.
+        ("private static final FilterCard filter = new FilterCard(\"x\");".to_string() + &apply("filter.setMessage(filter.getMessage() + \"!\"); game.say(\"called \" + filter.getMessage());"), &["called x!", "called x!!", "called x!!!"]),
+        ("private static final FilterPair pair = new FilterPair(\"x\");".to_string() + &apply("pair.getOne().add(new SizePredicate(1)); game.say(\"one \" + pair.getOne().all.size());"), &["one 1", "one 2", "one 3"]),
+        ("private static final FilterCard filter = new FilterCard(\"x\");".to_string() + &apply("FilterCard f = filter.copy(); f.add(new SizePredicate(1)); game.say(\"copy \" + f.all.size() + filter.all.size());"), &["copy 10", "copy 10"]),
+        // A filter of a method's own begins anew each time, whatever makes it.
+        (apply("FilterCard f = new FilterCard(\"x\"); f.add(new SizePredicate(1)); game.say(\"new \" + f.all.size());"), &["new 1", "new 1"]),
+        (apply("game.say(\"only \" + new FilterCard(\"x\").only(new SizePredicate(1)).all.size());"), &["only 1", "only 1"]),
+        (apply("FilterPair pair = new FilterPair(\"x\", new FilterCard(\"y\")); pair.getOne().add(new SizePredicate(1)); game.say(\"inner \" + pair.getOne().all.size());"), &["inner 1", "inner 1", "inner 1"]),
+        ("private static final FilterPair pair = new FilterPair(\"x\");".to_string() + &apply("pair.one.add(new SizePredicate(1)); game.say(\"own one \" + pair.one.all.size());"), &["own one 1", "own one 2", "own one 3"]),
+        ("private static final FilterCard filter = new FilterCard(\"x\");".to_string() + &apply("filter.message += \"y\"; game.say(\"called \" + filter.message);"), &["called xy", "called xyy", "called xyyy"]),
+        ("private static final FilterCard filter = new FilterCard(\"x\");".to_string() + &apply("filter.message = filter.message + \"z\"; game.say(\"set \" + filter.message);"), &["set xz", "set xzz", "set xzzz"]),
+        ("private static int twice(int a) { return a * 2; }".to_string() + &apply("game.say(\"twice \" + twice(2));"), &["twice 4", "twice 4"]),
+        ("private int all(FilterCard f) { f.add(new SizePredicate(1)); return f.all.size(); }".to_string() + &apply("game.say(\"given \" + this.all(new FilterCard(\"x\")));"), &["given 1", "given 1"]),
+        // What is done to a filter is done before a function can ask for it, wherever that is written.
+        ("private static final FilterCard filter = new FilterCard(\"x\"); static { filter.add(new SizePredicate(1)); } private java.util.function.Supplier<FilterCard> of = () -> filter;".to_string() + &apply("game.say(\"asks \" + of.get().all.size());"), &["asks 1", "asks 1"]),
+        ("private static final FilterCard filter = new FilterCard(\"x\"); static { filter.add(new SizePredicate(1)); } static class Inside extends AsksEffect { Inside() { super(() -> filter); } Inside(Inside i) { super(i); } public Inside copy() { return new Inside(this); } }".to_string() + &apply("new Inside().apply(game, source);"), &["asks 1", "asks 1"]),
         // What something makes for a constant is made once too, and what it needs is there before it.
         ("private static final String key = \"k\" + UUID.randomUUID();".to_string() + &apply("game.say(\"key \" + key.equals(key));"), &["key true", "key true"]),
         ("private static final List<UUID> all = Arrays.asList(Ids.id); static class Ids { static final UUID id = UUID.randomUUID(); }".to_string() + &apply("game.say(\"in \" + all.contains(Ids.id));"), &["in true", "in true"]),
+        ("private static final List<UUID> all = new ArrayList<>(); static { all.add(Ids.id); } static class Ids { static final UUID id = UUID.randomUUID(); }".to_string() + &apply("game.say(\"put in \" + all.contains(Ids.id));"), &["put in true", "put in true"]),
+        ("private static final Inside inside = new Inside(); static class Inside { static final UUID id = UUID.randomUUID(); final List<UUID> all = new ArrayList<>(); Inside() { this.all.add(id); } boolean good() { return all.contains(id); } }".to_string() + &apply("game.say(\"deeper \" + inside.good());"), &["deeper true", "deeper true"]),
+        ("enum Small implements Predicate<Card> { instance; private final FilterCard f = new FilterCard(\"x\").only(new SizePredicate(1)); private final CardsEffect cards = new CardsEffect(new FilterCard(\"x\")); public boolean apply(Card c) { return f.all.size() == 1 && cards.filter != null; } }".to_string() + &apply("game.say(\"small \" + Small.instance.apply(null));"), &["small true", "small true"]),
         (apply("Object o = source; if (o instanceof EntersAbility && !(o instanceof Card)) { EntersAbility it = (EntersAbility) o; game.say(\"effects \" + it.getEffects().size()); }"), &["effects 1", "effects 1"]),
     ];
     for (own, says) in cases {
         let [java, ours] = plays(&own, "", "");
-        assert_eq!(java, says, "the test itself is wrong: {own}");
-        assert_eq!(ours, says, "{own}");
+        assert!(java.len() > says.len() - 1 && java.iter().zip(says).all(|(a, b)| a == b), "the test itself is wrong: {own} {java:?}");
+        assert_eq!(ours, java, "{own}");
     }
+    // What is done to a copy of a filter does not make that one thing for all.
+    let asks = |made: &str| text_of("Bear", &card("Bear", "this.addAbility(new EntersAbility(new BearEffect()));", &effect("Bear", "", &("private static final FilterCard filter = new FilterCard(\"x\");".to_string() + &apply(&format!("FilterCard f = {made}; f.add(new SizePredicate(1));"))))));
+    assert_eq!(["filter", "filter.copy()"].map(|made| asks(made).contains("shared1 = ")), [true, false]);
     // A copy has what the first one was given, or not, as the Java has it.
     let own = "private int n;".to_string() + &apply("game.say(\"n\" + n);");
-    assert_eq!(plays(&own, "this.n = 5;", "this.n = effect.n;"), [["n5", "n5"], ["n5", "n5"]]);
-    assert_eq!(plays(&own, "this.n = 5;", ""), [["n0", "n0"], ["n0", "n0"]]);
+    assert_eq!(plays(&own, "this.n = 5;", "this.n = effect.n;"), [["n5", "n5", "n5", "n5"], ["n5", "n5", "n5", "n5"]]);
+    assert_eq!(plays(&own, "this.n = 5;", ""), [["n0", "n0", "n0", "n0"], ["n0", "n0", "n0", "n0"]]);
     // What a field gets from another has to be there by then.
     let own = "private String text;".to_string() + &apply("game.say(text);");
-    assert_eq!(plays(&own, "staticText = \"first\"; this.text = staticText; staticText = \"then\";", "this.text = effect.text;"), [["first", "first"], ["first", "first"]]);
+    assert_eq!(plays(&own, "staticText = \"first\"; this.text = staticText; staticText = \"then\";", "this.text = effect.text;"), [["first", "first", "first", "first"], ["first", "first", "first", "first"]]);
+    // A function that is given in the constructor has what was done to a filter by then.
+    let own = "private static final FilterCard filter = new FilterCard(\"x\"); static { filter.add(new SizePredicate(1)); } private java.util.function.Supplier<FilterCard> of;".to_string() + &apply("game.say(\"f\" + of.get().all.size());");
+    assert_eq!(plays(&own, "this.of = () -> filter;", "this.of = effect.of;"), [["f1", "f1", "f1", "f1"], ["f1", "f1", "f1", "f1"]]);
     // And what looks at a field before it is set finds nothing there.
     let own = "private int n; private String text; private void note() { this.text = \"n\" + n; }".to_string() + &apply("game.say(text);");
-    assert_eq!(plays(&own, "this.note(); this.n = 5;", "this.text = effect.text;"), [["n0", "n0"], ["n0", "n0"]]);
-    assert_eq!(plays(&own, "this.n = 5; this.note();", "this.text = effect.text;"), [["n5", "n5"], ["n5", "n5"]]);
+    assert_eq!(plays(&own, "this.note(); this.n = 5;", "this.text = effect.text;"), [["n0", "n0", "n0", "n0"], ["n0", "n0", "n0", "n0"]]);
+    assert_eq!(plays(&own, "this.n = 5; this.note();", "this.text = effect.text;"), [["n5", "n5", "n5", "n5"], ["n5", "n5", "n5", "n5"]]);
 }
 
 #[test]
@@ -611,11 +667,7 @@ fn two_cards_are_told_apart_by_anything_that_they_consist_of() {
 
 #[test]
 fn a_card_is_played_from_its_definition_if_it_has_one() {
-    let files = Files::new(&[("Bear", card("Bear", "this.power = new MageInt(2);", ""))]);
-    // The words that come with the engine say more of a card than this small library knows.
-    files.put("mage/constants/SpellAbilityType", "public enum SpellAbilityType { BASE }");
-    let whole = RULES.iter().find(|r| r.0 == "mage/cards/CardImpl").unwrap().1;
-    files.put("mage/cards/CardImpl", &whole.replace("protected CardImpl(final", "protected CardImpl(UUID ownerId, CardSetInfo setInfo, CardType[] types, String costs, SpellAbilityType kind) { } protected CardImpl(final"));
+    let files = Files::whole(&[("Bear", card("Bear", "this.power = new MageInt(2);", ""))]);
     let power = |own: Definitions| {
         let prog = Program::with(&[files.0.clone()], own);
         prog.take_notes();
@@ -647,6 +699,8 @@ fn a_directory_of_definitions_is_read_or_refused() {
     std::fs::write(dir.join("xmage/README.md"), "about them").unwrap();
     let there = definitions_in(&dir.join("xmage")).unwrap();
     assert_eq!(there, Definitions::from_iter([(intern(&bear), "card([creature])\n".into())]));
+    // Nothing else is left beside it.
+    assert_eq!(std::fs::read_dir(dir.join("xmage/b")).unwrap().count(), 1);
     // The directory above has no definitions, and would play everything from XMage's Java without a word.
     assert_eq!(definitions_in(&dir).unwrap_err(), "there is something in it, but no definitions");
     // A card that is not converted any more has no definition any more either.
@@ -666,11 +720,91 @@ fn a_definition_that_fell_behind_is_named() {
 
 #[test]
 fn a_card_that_the_engine_mends_is_not_converted_without_that() {
-    let all = crate::vm::ours::PATCHES;
-    let p = all.iter().find(|p| p.class.starts_with("mage.cards.") && p.times == 1 && all.iter().filter(|o| o.class == p.class).count() == 1).unwrap();
-    assert_eq!(tool::mended(p.class, format!("a {} b", p.from)), Ok(format!("a {} b", p.to)));
-    assert!(tool::mended(p.class, "XMage wrote it another way".into()).unwrap_err().contains("is there 0 times, not 1"));
-    assert_eq!(tool::mended("mage.cards.b.Bear", "as it is".into()), Ok("as it is".into()));
+    let name = "VaporousDjinn";
+    let p = crate::vm::ours::PATCHES.iter().find(|p| p.class == class(name)).unwrap();
+    let java = |asks: &str| card(name, &format!("this.addAbility(new EntersAbility(new {name}Effect()));"), &effect(name, "", &format!("public boolean apply(Game game, Ability source) {{ Object controller = game; Object permanent = source; {asks} game.say(\"both\"); }} return true; }}")));
+    let def = text_of(name, &java(p.from));
+    assert!(def.contains("if a != nothing and b != nothing"), "{def}");
+    // Nor does it get words then, that nothing would use.
+    let other = converted(&[(name, java("if (null != controller && game.getTurn() > 3) {"))], "");
+    assert!(other.cards[0].clone().unwrap_err().contains("is there 0 times, not 1"));
+    assert_eq!(tool::rows_of(&other.more).collect::<Vec<_>>(), Vec::<&str>::new());
+    // It says so, and what was written before that, or before the engine mended something else, is not played.
+    let (rest, last) = def.trim_end().rsplit_once("\n\n").unwrap();
+    assert_eq!(Some(last), crate::vm::ours::mark(p.class).map(|m| format!("mended = \"{m}\"")).as_deref());
+    let old = |c: &str, def: &str| stale(&Definitions::from_iter([(intern(&class(c)), def.to_string().into())])).len();
+    assert_eq!([old(name, &def), old(name, rest), old(name, &format!("{rest}\n\nmended = \"0123\"\n"))], [0, 1, 1]);
+    assert_eq!([old("Bear", BEARS_TEXT), old("Bear", &format!("{BEARS_TEXT}\n{last}\n"))], [0, 1]);
+}
+
+#[test]
+fn a_definition_that_nobody_can_read_is_no_way_to_start() {
+    let all = |defs: &[(&str, &'static str)]| Definitions::from_iter(defs.iter().map(|(c, d)| (intern(&class(c)), (*d).into())));
+    let good = ("Bear", "card([creature], {1}{G})\n  power(3)\n");
+    assert_eq!(readable(&all(&[good])), Ok(()));
+    let why = readable(&all(&[good, ("Elf", "card([creature], {G})\n  strength(3)\n"), ("Ant", " \n"), ("Boar", "shared1 = draw(1)\n")])).unwrap_err();
+    assert!(why.starts_with("3 of its definitions cannot be read, such as mage.cards.a.Ant: there is nothing in it; mage.cards.b.Boar: line 1: there is no card"), "{why}");
+    assert!(why.contains("mage.cards.e.Elf: line 2:") && why.contains("strength") && !why.contains("Bear"), "{why}");
+}
+
+#[test]
+fn what_does_something_to_a_filter_is_told_by_its_java() {
+    let files = Files::new(&[]);
+    files.put("mage/filter/FilterNamed", "public class FilterNamed extends FilterCard { int asked; public FilterNamed() { super(\"n\"); } public FilterNamed called(String name) { rename(name); return this; } private void rename(String name) { this.setMessage(name); } public boolean isAsked() { asked++; return asked > 1; } public void tell(List<String> all) { String text = message; text = text + 1; all.contains(text); } public void both(FilterPair pair) { pair.getOne(); this.getThis().setMessage(message); } FilterNamed getThis() { return this; } }");
+    let lib = Lib::new(&Program::with(&[files.0.clone()], Default::default()));
+    let all = ["add", "setMessage", "called", "rename", "putAll", "both", "isAsked", "tell", "match", "getMessage", "getOne", "copy", "setText"];
+    // The last one is an effect's, of which there is never one for all.
+    assert_eq!(all.map(|n| lib.changes(n)), [true, true, true, true, true, true, false, false, false, false, false, false, false]);
+}
+
+#[test]
+fn nothing_that_is_done_to_something_gets_lost_on_the_way_to_java() {
+    let files = Files::new(&[]);
+    let prog = Program::with(&[files.0.clone()], Default::default());
+    let lib = Lib::new(&prog);
+    let words = tool::words(&lib, WORDS, "").unwrap();
+    let filter = X::With(Box::new(X::New("FilterCard".into(), vec![X::Str("x".into())])), vec![X::Call(Box::new(X::var("$")), "add".into(), vec![X::Null])]);
+    let java = |of: X, begin: Vec<St>| {
+        let part = Part { name: "card".into(), make: X::New("CardImpl".into(), vec![of]), begin, ..Default::default() };
+        java::file(&lib, &words, &class("Bear"), &Card { parts: vec![part], ..Default::default() })
+    };
+    let made = java(filter.clone(), vec![St::Do(X::Call(Box::new(X::var("this")), "size".into(), vec![filter.clone()]))]).unwrap();
+    assert_eq!(made.matches(".add(null);").count(), 2, "{made}");
+    let single = |mods: Vec<X>| {
+        let enum_ = Part { name: "part1".into(), make: X::New("Predicate".into(), vec![]), single: true, mods, ..Default::default() };
+        let card = Part { name: "card".into(), make: X::New("CardImpl".into(), vec![]), ..Default::default() };
+        java::file(&lib, &words, &class("Bear"), &Card { parts: vec![card, enum_], ..Default::default() }).map(|java| java.contains("enum BearPart1 implements Predicate {\n    instance;"))
+    };
+    assert_eq!(single(vec![]), Ok(true));
+    assert_eq!(single(vec![X::Set("=".into(), Box::new(X::var("my1")), Box::new(X::Int(3)))]).unwrap_err(), "part1 is one thing for all, and is told how each one is made");
+    // There is no way to say this one, and it is not said without what is done to it.
+    let label = St::Switch(X::Int(1), vec![(vec![filter], vec![St::Give(None)])]);
+    assert_eq!(java(X::Null, vec![label]).unwrap_err(), "something is done to what is made in the middle of an expression");
+}
+
+#[test]
+fn the_rules_find_a_filter_in_the_class_of_a_card_with_a_definition() {
+    // Where XMage has a constant the text has the filter itself, and for a word in it to change it is a constant again.
+    let own = "private static final FilterCard filter = new FilterCard(\"x\"); public boolean apply(Game game, Ability source) { return new CardsEffect(filter).apply(game, source); }";
+    let bear = card("Bear", "this.addAbility(new EntersAbility(new BearEffect()));", &effect("Bear", "", own));
+    let (def, java) = converted(&[("Bear", bear.clone())], "").cards.remove(0).unwrap();
+    assert!(def.contains("cards_effect(filter_card(\"x\"))"), "{def}");
+    assert!(java.contains("static final FilterCard k1 = new FilterCard(\"x\");") && java.contains("new CardsEffect(k1)"), "{java}");
+    let asked = |of: &str| {
+        let own = format!("private static final FilterCard one = new FilterCard(\"x\"); private static final FilterCard two = new FilterCard(\"y\"); public boolean apply(Game game, Ability source) {{ return {of}; }}");
+        converted(&[("Bear", card("Bear", "this.addAbility(new EntersAbility(new BearEffect()));", &effect("Bear", "", &own)))], "").cards.remove(0).unwrap().1
+    };
+    let java = asked("one.match(null)");
+    assert!(java.contains("k1.match(null)"), "{java}");
+    let java = asked("new CardsEffect(game.getTurn() > 1 ? one : two).apply(game, source)");
+    assert!(java.contains(" ? k1 : k2)"), "{java}");
+    // They ask for the card's class by the name of its file.
+    let files = Files::whole(&[("Bear", bear), ("Boar", card("Boar", "", &effect("Boar", "", "")))]);
+    let prog = Program::with(&[files.0.clone()], Definitions::from_iter([(intern(&class("Bear")), "card([creature], {1}{G})\n\npart1 = once(benefit)\n  on apply\n    give yes\n".into())]));
+    // A part of a definition is no class that another file could mean, as that of a card in Java is.
+    let near = |c: &str| prog.stray(intern("mage.cards.b"), intern(c)).is_some();
+    assert_eq!(["BearPart1", "BoarEffect"].map(near), [false, true]);
+    assert_eq!(["Bear", "Boar"].map(|c| prog.class(prog.find_str(&class(c)).unwrap()).file.path.clone()), ["Bear.java", "Boar.java"]);
 }
 
 #[test]
@@ -759,13 +893,14 @@ fn a_card_whose_class_another_one_uses_stays_as_it_is() {
 }
 
 #[test]
-fn the_definitions_that_come_with_the_engine_are_as_the_tool_writes_them() {
-    let shown = crate::vm::ours::definitions().iter().find(|d| d.0.ends_with(".Mulldrifter")).unwrap().1;
+fn the_definitions_that_come_with_the_engine_are_written_in_the_one_way() {
+    // Whether they are what the tool writes now, only `convert --check` can tell, which needs XMage's Java.
+    let all = crate::vm::ours::definitions();
+    let shown = all.iter().find(|d| d.0.ends_with(".Mulldrifter")).unwrap().1;
     assert!(include_str!("../../cards/xmage/README.md").contains(&format!("```\n{shown}```")));
-    let all = super::definitions();
-    assert!(all.len() > 30);
+    assert!(all.len() >= 36, "{}", all.len());
     for (class, def) in all {
-        let card = text::read(table(), &def).unwrap_or_else(|e| panic!("{class}: {e}"));
+        let card = text::read(table(), def).unwrap_or_else(|e| panic!("{class}: {e}"));
         assert_eq!(text::write(table(), &card), *def, "{class}");
     }
 }
@@ -786,7 +921,9 @@ fn no_word_can_be_taken_for_something_else() {
     assert_eq!(free.iter().filter(wrong).collect::<Vec<_>>(), Vec::<&&String>::new());
     // Nor may a new one be what a line can begin with, or what stands between two values. `static` comes only
     // after a type, where no word can be.
-    let said: Vec<&str> = include_str!("text.rs").split(".eat(\"").skip(1).filter_map(|s| s.split('"').next()).filter(|s| s.starts_with(|c: char| c.is_ascii_lowercase())).collect();
-    assert!(said.contains(&"own_copy") && said.len() > 20, "{said:?}");
+    let source = include_str!("text.rs");
+    let after = |how: &'static str| source.split(how).skip(1).filter_map(|s| s.split('"').next());
+    let said: Vec<&str> = [".eat(\"", ".need(\"", ".word(\"", "op == \""].into_iter().flat_map(after).chain(text::OPS.iter().map(|o| o.1)).filter(|s| s.starts_with(|c: char| c.is_ascii_lowercase())).collect();
+    assert!(["own_copy", "then", "with", "is", "and"].iter().all(|w| said.contains(w)) && said.len() > 30, "{said:?}");
     assert_eq!(said.into_iter().filter(|s| *s != "static" && !propose::unfit(s)).collect::<Vec<_>>(), Vec::<&str>::new());
 }

@@ -352,17 +352,9 @@ impl Words {
     }
     /// Our words for a piece of Java. Whatever has none is an error, never a guess.
     pub fn say(&self, x: X) -> R<X> {
-        if let X::New(n, v) = x {
-            if own(&n) {
-                return Ok(X::Word(n, self.all(v)?));
-            }
-            return self.put(X::New(n, v));
-        }
-        self.put(x)
-    }
-    fn put(&self, x: X) -> R<X> {
-        // Methods and fields of the card's own go by their names.
+        // What is the card's own goes by its name.
         let x = match x {
+            X::New(n, v) if own(&n) => return Ok(X::Word(n, self.all(v)?)),
             X::Call(on, n, v) if mine(&n) => return Ok(X::Dot(Box::new(self.of(*on)?), n, self.all(v)?)),
             X::Get(on, n) if mine(&n) => return Ok(X::Dot(Box::new(self.of(*on)?), n, vec![])),
             x => x,

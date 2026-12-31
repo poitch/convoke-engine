@@ -110,12 +110,12 @@ impl X {
     }
     /// Does `f` to this and everything inside it, in the order it is written.
     pub fn walk(&self, f: &mut dyn FnMut(&X)) {
-        f(self);
+        fn go(x: X, f: &mut dyn FnMut(&X)) -> R<X> {
+            f(&x);
+            x.each(&mut |x| go(x, f))
+        }
         // Taking it apart by hand would say every kind of statement twice.
-        let _ = self.clone().each(&mut |x| {
-            x.walk(f);
-            Ok(x)
-        });
+        let _ = go(self.clone(), f);
     }
 }
 pub type R<T> = Result<T, String>;

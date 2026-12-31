@@ -26,8 +26,9 @@ or mends can be taken over by running it again.
 - One table, `cards/words.txt` and `cards/more-words.txt`, has every word with the Java it stands for. The tool
   goes from the Java to the word, and the engine from the word to the Java, so the two cannot disagree. When
   something is written in Rust, its word can stand for that, and the cards stay as they are.
-- The same card has to give the same text, however XMage writes it. So names, comments and helpers are gone,
-  constructors are written out to the one that says the most, and what can be in any order has one order.
+- The same card should give the same text, however XMage writes it. So comments and the names of locals, fields
+  and classes are gone, constructors are written out to the one that says the most, and what a card has besides
+  its abilities has one order. A method that only this card has stays one, by XMage's name.
 - A word stays once it is there. When XMage gives a constructor more to say, and the old one calls the new
   one, the old word goes on standing for the same.
 - A card is converted only if there is a word for all of it, and if its definition, read back, is the same card.

@@ -7,7 +7,7 @@ use crate::own::tree::R;
 use std::path::Path;
 use std::sync::Mutex;
 
-/// Gives something the class and the Java of every card, one after another or many at once.
+/// Gives something the class and XMage's Java of every card, one after another or many at once.
 pub type Cards<'a> = dyn Fn(&(dyn Fn(&str, &str) + Sync)) + 'a;
 
 /// These two files of words, to find words for the cards of this library.
@@ -25,8 +25,10 @@ pub fn add(lib: &Lib, first: &str, more: &str, cards: &Cards) -> R<(String, Vec<
         let mut table = words(lib, first, &more)?;
         table.lacks = Some(Default::default());
         let needs = Mutex::new(propose::Needs::default());
-        cards(&|_, src| {
-            let lacks = card::lacks(lib, &table, src).0;
+        cards(&|class, src| {
+            // One that cannot be mended needs no words.
+            let Ok(src) = mended(class, src) else { return };
+            let lacks = card::lacks(lib, &table, &src).0;
             let mut needs = needs.lock().unwrap();
             lacks.iter().for_each(|x| needs.add(lib, x));
         });
@@ -47,22 +49,29 @@ pub fn rows_of(words: &str) -> impl Iterator<Item = &str> {
 }
 
 /// A card's Java with what the engine mends in it, which a definition has from the start.
-pub fn mended(class: &str, java: String) -> R<String> {
-    match crate::vm::ours::patched(class, java) {
+fn mended(class: &str, java: &str) -> R<String> {
+    match crate::vm::ours::patched(class, java.into()) {
         (java, lost) if lost.is_empty() => Ok(java),
         (_, lost) => Err(format!("what the engine mends in it is another now: {}", lost.join(", "))),
     }
 }
 /// Puts a card's definition where it belongs in a directory of them. If there is none, one from before goes, or
-/// it would still be played. Says whether there was one to go.
+/// it would still be played. Says whether there was one to go. Whoever reads it meanwhile finds all of the old
+/// one or all of the new.
 pub fn keep(dir: &Path, class: &str, definition: Option<&str>) -> R<bool> {
     let to = dir.join(class.trim_start_matches("mage.cards.").replace('.', "/") + ".card");
     let done = match definition {
-        Some(d) => std::fs::create_dir_all(to.parent().unwrap()).and_then(|_| std::fs::write(&to, d)).map(|_| false),
+        Some(d) => std::fs::create_dir_all(to.parent().unwrap()).and_then(|_| replace(&to, d)).map(|_| false),
         None if to.exists() => std::fs::remove_file(&to).map(|_| true),
         None => Ok(false),
     };
     done.map_err(|e| format!("{}: {e}", to.display()))
+}
+/// Writes a file so that it is never there in part.
+pub fn replace(to: &Path, text: &str) -> std::io::Result<()> {
+    let new = to.with_extension("new");
+    std::fs::write(&new, text)?;
+    std::fs::rename(&new, to)
 }
 /// Which of the definitions that are played are not what the tool writes now.
 pub fn behind(played: &Definitions, now: &Definitions) -> Vec<String> {
@@ -71,9 +80,11 @@ pub fn behind(played: &Definitions, now: &Definitions) -> Vec<String> {
     out
 }
 
-/// A card's definition, and the Java that this stands for. It has been read back by then, and was the same.
+/// The definition of a card by XMage's Java, and the Java that this stands for. It has been read back by then,
+/// and was the same.
 pub fn one(lib: &Lib, w: &Words, class: &str, src: &str) -> R<(String, String)> {
-    let card = card::convert(lib, w, src)?;
+    let mut card = card::convert(lib, w, &mended(class, src)?)?;
+    card.mended = crate::vm::ours::mark(class);
     let out = text::write(w, &card);
     let again = text::read(w, &out).map_err(|e| format!("cannot be read back: {e}"))?;
     if again != card {
