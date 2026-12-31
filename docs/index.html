@@ -115,7 +115,7 @@
 <main>
   <h1>convoke-engine</h1>
   <p>An open-source rules engine for Magic: The Gathering.</p>
-  <p>It runs the turns, the stack and the cards. It asks each player their questions, says which answers the rules allow, and tells everybody what changed. Other programs connect to it over a socket, and one server carries many games at once.</p>
+  <p>It runs the turns, the stack and the cards. It asks each player what they do, holds them to the rules, and tells everybody what changed. Other programs connect to it over a socket, and one server carries many games at once.</p>
   <p>The project is young. It plays whole games, but the protocol can still change, and even the name is a working title.</p>
 
   <figure>
@@ -138,7 +138,7 @@ cargo run --release -- serve</pre>
   <p>There’s a <code>Dockerfile</code> too. The <a href="https://github.com/poitch/convoke-engine/blob/main/README.md">manual</a> covers that, and keys, recovery after a crash, and running several engines behind one address.</p>
 
   <h2 id="wire">The protocol</h2>
-  <p>It’s in Protocol Buffers. A player gets the whole table once, and after that only what changed. With each question come the choices there are, so nobody can break a rule, and each player is sent only what they may see. These are the main messages of a game in progress:</p>
+  <p>It’s in Protocol Buffers. A player gets the whole table once, and after that only what changed. Most questions come with the choices there are, and the engine refuses an answer that the rules don’t allow. Each player is sent only what they may see. These are the main messages of a game in progress:</p>
   <div class="proto">
     <details><summary><code>Follow</code> To take a seat, or to watch</summary>
 <pre>message Follow {
