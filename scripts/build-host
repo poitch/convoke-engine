@@ -5,9 +5,10 @@
 #
 # It runs here, with the cards that scripts/setup got or those at XMAGE_SRC, unless CONVOKE_BUILD_HOST or
 # the file .local/host names a machine that ssh reaches without a password. Then the tree is copied to
-# ~/convoke-engine/src there, but for the cards: `scripts/build-host scripts/setup` gets those, as it does
-# here. There it runs at low priority and builds on CONVOKE_BUILD_JOBS cores (8), so that the machine can do
-# something else as well.
+# ~/convoke-engine/src there, but for XMage's cards: `scripts/build-host scripts/setup` gets those, as
+# scripts/setup does here. They go to ~/convoke-engine/cards, which `xmage` is a link to, so that no copy can
+# delete them. There it runs at low priority and builds on CONVOKE_BUILD_JOBS cores (8), so that the machine
+# can do something else as well.
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 HOST="${CONVOKE_BUILD_HOST:-$(cat "$ROOT/.local/host" 2>/dev/null || true)}"
@@ -23,5 +24,5 @@ if [ -z "$HOST" ]; then
     exec bash -c "$CMD"
 fi
 CARDS="xmage/$(cat "$ROOT/xmage.version")"
-rsync -a --delete --exclude /target --exclude /xmage --exclude /.git --exclude /.local/run --exclude /.local/host -e 'ssh -o BatchMode=yes' "$ROOT/" "$HOST:convoke-engine/src/" 2> >(grep -v Pseudo-terminal >&2)
-ssh -o BatchMode=yes "$HOST" "cd ~/convoke-engine/src && { [ -d $CARDS ] || echo 'there are no cards on $HOST yet. scripts/build-host scripts/setup gets them' >&2; } && export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TARGET_DIR=\$HOME/convoke-engine/target CARGO_BUILD_JOBS=${CONVOKE_BUILD_JOBS:-8} CARGO_TERM_COLOR=never ENGINE=\$HOME/convoke-engine/target/release/convoke-engine && nice -n 10 bash -c $(printf %q "$CMD")" 2> >(grep -v Pseudo-terminal >&2)
+rsync -a --delete --rsync-path 'mkdir -p convoke-engine/src convoke-engine/cards && rsync' --exclude /target --exclude /xmage --exclude /.git --exclude /.local/run --exclude /.local/host -e 'ssh -o BatchMode=yes' "$ROOT/" "$HOST:convoke-engine/src/" 2> >(grep -v Pseudo-terminal >&2)
+ssh -o BatchMode=yes "$HOST" "cd ~/convoke-engine/src && { [ -e xmage ] || ln -sfn ../cards xmage; } && { [ -d $CARDS ] || echo 'there are no cards on $HOST yet. scripts/build-host scripts/setup gets them' >&2; } && export PATH=\$HOME/.cargo/bin:\$PATH CARGO_TARGET_DIR=\$HOME/convoke-engine/target CARGO_BUILD_JOBS=${CONVOKE_BUILD_JOBS:-8} CARGO_TERM_COLOR=never ENGINE=\$HOME/convoke-engine/target/release/convoke-engine && nice -n 10 bash -c $(printf %q "$CMD")" 2> >(grep -v Pseudo-terminal >&2)
