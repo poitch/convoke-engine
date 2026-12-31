@@ -4,202 +4,401 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>convoke-engine</title>
-<meta name="description" content="An open-source rules server for Magic: The Gathering, with no user interface.">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'%3E%3Cpath fill='%23fff' d='M0 0h8v8H0z'/%3E%3Cpath d='M0 0h2v8H0zM4 0h2v8H4z'/%3E%3C/svg%3E">
+<meta name="description" content="An open-source rules engine for Magic: The Gathering.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath stroke='%23888' stroke-width='.8' d='M0 2.5h16M0 6.2h16M0 9.8h16M0 13.5h16'/%3E%3Ccircle cx='3.5' cy='6.2' r='2.3' fill='%23c2410c'/%3E%3Ccircle cx='8.2' cy='13.5' r='2.3' fill='%239333a8'/%3E%3Ccircle cx='12.6' cy='2.5' r='2.3' fill='%231f6feb'/%3E%3C/svg%3E">
 <style>
   :root {
-    color-scheme: light;
-    --felt: #1d6a50;
-    --felt-deep: #134a38;
-    --chalk: #dcefe6;
-    --marker: #ffd23f;
-    --stripes: repeating-linear-gradient(90deg, #000 0 14px, #fff 14px 28px);
-    --jersey: "Avenir Next Condensed", "Bahnschrift SemiCondensed", "Roboto Condensed", "Arial Narrow", "Liberation Sans Narrow", sans-serif;
-    --text: Charter, "Bitstream Charter", "Sitka Text", Cambria, "Noto Serif", serif;
+    color-scheme: light dark;
+    --page: #fff; --ink: #000; --soft: #55595e; --line: #c9cdd2; --sunk: #f1f3f5; --link: #0b4fb3;
+    --p1: #1f6feb; --p2: #c2410c; --p3: #0f7b55; --p4: #9333a8;
+    --body: Optima, Candara, "Noto Sans", "Segoe UI", sans-serif;
+    --code: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #1d2125; --ink: #eceef0; --soft: #a5abb2; --line: #454b52; --sunk: #272c31; --link: #8db9ff;
+      --p1: #4a90ff; --p2: #e8703a; --p3: #1fa37a; --p4: #d65ad1;
+    }
   }
   * { box-sizing: border-box; margin: 0; }
-  body { font: 1.125rem/1.6 var(--text); color: #000; background: #fff; }
-  a { color: inherit; text-underline-offset: 0.18em; }
-  a:focus-visible, button:focus-visible { outline: 3px solid #000; outline-offset: 3px; }
-  .hero a:focus-visible { outline-color: var(--marker); }
-  .wrap { width: min(72rem, 100% - 2.5rem); margin-inline: auto; }
+  html { -webkit-text-size-adjust: 100%; }
+  body { font: 1.125rem/1.55 var(--body); color: var(--ink); background: var(--page); }
+  a { color: var(--link); text-underline-offset: 0.15em; text-decoration-thickness: 1px; }
+  a:hover { text-decoration-thickness: 2px; }
+  :focus-visible { outline: 2px solid var(--link); outline-offset: 3px; border-radius: 2px; }
 
-  .hero { color: #fff; background: var(--felt); padding-block: 1.5rem 4.5rem; }
-  .bar { display: flex; justify-content: space-between; align-items: baseline; font: 600 1.25rem var(--jersey); margin-bottom: 4rem; }
-  .split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 27rem); gap: 4rem; align-items: center; }
-  h1 { font: 700 clamp(2.75rem, 6.4vw, 5.25rem)/0.98 var(--jersey); letter-spacing: -0.01em; text-wrap: balance; }
-  .hero p.lead { margin-top: 1.75rem; max-width: 34rem; font-size: 1.3rem; line-height: 1.5; color: var(--chalk); }
+  .sheet { display: grid; grid-template-columns: 11.5rem minmax(0, 62rem); column-gap: 4rem; max-width: 83rem; margin-inline: auto; padding: 3rem 2rem 4rem; }
+  nav { position: sticky; top: 3rem; align-self: start; font-size: 1rem; line-height: 1.4; }
+  nav ul { list-style: none; padding: 0; }
+  nav li + li { margin-top: 0.4rem; }
+  nav ul + ul { margin-top: 1.4rem; padding-top: 1.4rem; border-top: 1px solid var(--line); }
+  nav a { text-decoration: none; }
+  nav a:hover { text-decoration: underline; }
 
-  .table { background: var(--felt-deep); border-radius: 14px; padding: 1.25rem; }
-  .table h2 { font: 600 1.05rem var(--jersey); color: var(--chalk); margin-bottom: 0.6rem; }
-  .bear { display: flex; justify-content: space-between; border: 2px solid var(--chalk); border-radius: 8px; padding: 0.45rem 0.8rem; margin-bottom: 1.25rem; }
-  .bear.gone { border-style: dashed; opacity: 0.65; }
-  .bear b { font-family: var(--jersey); font-size: 1.15rem; }
-  .pile { list-style: none; padding: 0; min-height: 10.4rem; display: flex; flex-direction: column; justify-content: flex-end; }
-  .pile li { background: #fff; color: #000; border: 5px solid #000; border-radius: 10px; padding: 0.4rem 0.75rem 0.7rem; }
-  .pile li + li { margin-top: -0.65rem; }
-  .pile li:last-child { padding-bottom: 0.55rem; }
-  .pile strong { display: block; font: 700 1.2rem/1.3 var(--jersey); }
-  .pile span { font-size: 0.95rem; line-height: 1.35; display: block; }
-  .pile .none { background: none; border: 2px dashed var(--chalk); color: var(--chalk); text-align: center; }
-  .asks { margin-top: 1rem; background: #fff; color: #000; border-radius: 10px; overflow: hidden; }
-  .asks::before { content: ""; display: block; height: 16px; background: var(--stripes); border-bottom: 2px solid #000; }
-  .asks > div { padding: 0.8rem 1rem 1rem; }
-  .asks p { font: 700 1.3rem var(--jersey); }
-  .choices { display: grid; gap: 0.5rem; margin-top: 0.6rem; }
-  button { font: 600 1.1rem var(--jersey); text-align: left; padding: 0.5rem 0.8rem; border: 2px solid #000; border-radius: 6px; background: #fff; color: #000; cursor: pointer; }
-  button:hover { background: var(--marker); }
-  .log { list-style: none; padding: 0; margin-top: 1rem; min-height: 6.4rem; font-size: 0.98rem; line-height: 1.45; color: var(--chalk); }
-  .log li:last-child { color: #fff; }
+  h1 { font-size: 2.5rem; line-height: 1.1; font-weight: 700; }
+  h2 { font-size: 1.6rem; line-height: 1.2; font-weight: 700; margin-top: 3.75rem; scroll-margin-top: 2rem; }
+  p, table { max-width: 41rem; }
+  p { margin-top: 0.9rem; }
+  h1 + p { font-size: 1.35rem; line-height: 1.45; margin-top: 0.6rem; }
+  code, pre { font-family: var(--code); font-size: 0.86em; }
+  pre { background: var(--sunk); padding: 1rem 1.2rem; margin-top: 1.1rem; overflow-x: auto; line-height: 1.55; font-size: 0.92rem; max-width: 52rem; }
 
-  main { padding-block: 5rem; }
-  h2.plain { font: 700 2.1rem/1.1 var(--jersey); margin-bottom: 1.5rem; }
-  .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr)); gap: 2.25rem 4rem; }
-  .facts h3 { font: 700 1.4rem/1.25 var(--jersey); margin-bottom: 0.3rem; }
-  .facts p { max-width: 34rem; }
-  .status::before { content: ""; grid-column: 1 / -1; height: 20px; background: var(--stripes); border-block: 2px solid #000; margin-bottom: 1.25rem; }
-  .status { margin-top: 5rem; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1rem 4rem; }
-  .status p + p { margin-top: 0.9rem; }
-  footer { background: #ecf3ef; padding-block: 2rem; font-size: 1rem; }
-  footer p { max-width: 46rem; }
-  footer p + p { margin-top: 0.6rem; }
+  .proto { margin-top: 1.1rem; border-bottom: 1px solid var(--line); }
+  details { border-top: 1px solid var(--line); }
+  summary { padding: 0.55rem 0; cursor: pointer; line-height: 1.45; }
+  summary code { display: inline-block; min-width: 5.5rem; font-weight: 700; }
+  summary:hover code { text-decoration: underline; text-underline-offset: 0.2em; }
+  .proto pre { margin: 0 0 1rem; max-width: none; font-size: 0.82rem; }
+  .proto i { font-style: normal; color: var(--soft); }
 
-  @media (max-width: 860px) {
-    .bar { margin-bottom: 2.5rem; }
-    .split, .status { grid-template-columns: minmax(0, 1fr); gap: 2.5rem; }
-    .status { gap: 0; }
+  figure { margin-top: 2.5rem; }
+  .score { overflow-x: auto; }
+  .score svg { display: block; width: 100%; min-width: 44rem; height: auto; touch-action: manipulation; cursor: crosshair; }
+  .staff { stroke: var(--line); stroke-width: 1; }
+  .turn { stroke-width: 10; opacity: 0.17; }
+  .bar { stroke: var(--soft); stroke-width: 1; }
+  .score text { font: 15px var(--body); fill: var(--soft); }
+  .s0 { fill: var(--p1); stroke: var(--p1); } .s1 { fill: var(--p2); stroke: var(--p2); }
+  .s2 { fill: var(--p3); stroke: var(--p3); } .s3 { fill: var(--p4); stroke: var(--p4); }
+  .note { stroke: none; }
+  #here { fill: none; stroke: var(--ink); stroke-width: 1.6; }
+  .read { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.3rem 1.2rem; align-items: center; max-width: none; margin-top: 0.9rem; min-height: 4.6rem; }
+  .read input { width: 13rem; accent-color: var(--soft); }
+  .read output { display: block; line-height: 1.4; }
+  .read b { font-weight: 700; }
+  figcaption { max-width: 41rem; margin-top: 0.9rem; color: var(--soft); font-size: 1rem; line-height: 1.5; }
+
+  table { border-collapse: collapse; margin-top: 1.1rem; width: 100%; line-height: 1.45; }
+  th, td { text-align: left; vertical-align: top; padding: 0.55rem 0; border-top: 1px solid var(--line); font-weight: 400; }
+  th { padding-right: 1.5rem; white-space: nowrap; }
+  tr:last-child > * { border-bottom: 1px solid var(--line); }
+  .there th { font-weight: 700; }
+  footer { margin-top: 4rem; font-size: 1rem; color: var(--soft); }
+
+  @media (max-width: 60rem) {
+    .sheet { grid-template-columns: minmax(0, 1fr); padding: 1.5rem 1.25rem 3rem; }
+    nav { position: static; margin-bottom: 2rem; }
+    nav ul { display: flex; flex-wrap: wrap; gap: 0.2rem 1.1rem; }
+    nav li + li { margin-top: 0; }
+    nav ul + ul { margin-top: 0.5rem; padding-top: 0; border-top: 0; }
+    h1 { font-size: 2.1rem; }
+    h1 + p { font-size: 1.2rem; }
   }
-  @media (prefers-reduced-motion: no-preference) {
-    .pile li.new { animation: lands 220ms ease-out; }
-    @keyframes lands { from { transform: translateY(0.9rem); opacity: 0; } }
+  @media (max-width: 40rem) {
+    .read { grid-template-columns: minmax(0, 1fr); min-height: 8.5rem; align-content: start; }
+    .read input { width: 100%; }
+    .where th { white-space: normal; }
   }
 </style>
+<noscript><style>.read, figcaption { display: none; }</style></noscript>
 </head>
 <body>
-<header class="hero">
-  <div class="wrap">
-    <div class="bar"><span>convoke-engine</span><a href="https://github.com/poitch/convoke-engine">GitHub</a></div>
-    <div class="split">
-      <div>
-        <h1>It knows the rules of Magic and asks what you want to do</h1>
-        <p class="lead">convoke-engine is an open-source rules server for Magic: The Gathering. It runs the turns, the stack and the cards. It draws nothing: the table is yours to build.</p>
-      </div>
-      <section class="table" aria-label="A small example game">
-        <h2>Your opponent’s creature</h2>
-        <div class="bear" id="bear"><b>Grizzly Bears</b><span id="size">2/2</span></div>
-        <h2>The stack</h2>
-        <ol class="pile" id="pile">
-          <li><strong>Lightning Bolt</strong><span>Yours. 3 damage to Grizzly Bears.</span></li>
-          <li><strong>Giant Growth</strong><span>Your opponent’s. +3/+3 for Grizzly Bears.</span></li>
-        </ol>
-        <div class="asks"><div>
-          <p id="question">You have priority.</p>
-          <div class="choices" id="choices"><noscript>You could counter a spell, or pass and let the top one resolve.</noscript></div>
-        </div></div>
-        <ul class="log" id="log" aria-live="polite">
-          <li>You cast Lightning Bolt.</li>
-          <li>Your opponent answers with Giant Growth and passes.</li>
-        </ul>
-      </section>
-    </div>
-  </div>
-</header>
+<div class="sheet">
+<nav aria-label="Contents and links">
+  <ul>
+    <li><a href="https://github.com/poitch/convoke-engine">Source code</a></li>
+    <li><a href="https://github.com/poitch/convoke-engine/blob/main/README.md">Manual</a></li>
+    <li><a href="https://github.com/poitch/convoke-engine/blob/main/proto/convoke.proto">Protocol</a></li>
+    <li><a href="https://github.com/poitch/convoke-engine/blob/main/docs/design.md">Design notes</a></li>
+    <li><a href="https://github.com/poitch/convoke-engine/issues">Issues</a></li>
+  </ul>
+  <ul>
+    <li><a href="#run">Run it</a></li>
+    <li><a href="#wire">The protocol</a></li>
+    <li><a href="#how">How it works</a></li>
+    <li><a href="#state">What works so far</a></li>
+    <li><a href="#code">Where things are</a></li>
+    <li><a href="#license">License</a></li>
+  </ul>
+</nav>
 
-<main class="wrap">
-  <h2 class="plain">What it does</h2>
-  <div class="facts">
-    <div><h3>Plays nearly every card</h3><p>It runs the card scripts of <a href="https://github.com/magefree/mage">XMage</a>, some 32,900 cards, and passes 99% of XMage’s own tests. It adds 178 that XMage lacks, such as those with stickers.</p></div>
-    <div><h3>Asks, and says what is allowed</h3><p>A client never has to know the rules. Each question comes with the choices there are, wise or not.</p></div>
-    <div><h3>Sends only what changed</h3><p>A client gets the table once and then the differences, as Protocol Buffers. Players see what their seat may see, and others can watch.</p></div>
-    <div><h3>Picks up where it stopped</h3><p>It can write down every move before it is made. If the server then goes down, its games come back as they were, down to the open question.</p></div>
-    <div><h3>Carries many games</h3><p>A Mac mini should hold about a thousand at once. That is reckoned from a test with 500. Spreading more over several machines is on its way.</p></div>
-    <div><h3>Runs at home or on a server</h3><p>It is one program, written in Rust. It needs a copy of XMage’s source to read, and no Java.</p></div>
-  </div>
+<main>
+  <h1>convoke-engine</h1>
+  <p>An open-source rules engine for Magic: The Gathering.</p>
+  <p>It runs the turns, the stack and the cards. It asks each player what they do, holds them to the rules, and tells everybody what changed. Other programs connect to it over a socket, and one server carries many games at once.</p>
+  <p>The project is young. It plays whole games, but the protocol can still change, and even the name is a working title.</p>
 
-  <section class="status">
-    <h2 class="plain">Where it stands</h2>
-    <div>
-      <p>It plays whole games. The code is in <a href="https://github.com/poitch/convoke-engine">the repository</a>, under the MIT or Apache 2.0 licence, whichever you prefer.</p>
-      <p>Still missing: matches of more than one game, and computer players that are cheap to run.</p>
+  <figure>
+    <div class="score" id="score"><noscript>The picture of a game that belongs here is drawn with JavaScript.</noscript></div>
+    <div class="read">
+      <input type="range" id="at" min="1" max="700" value="368" aria-label="Decision">
+      <output id="said" for="at" aria-live="off"></output>
     </div>
-  </section>
+    <figcaption>The first 700 decisions of a game between four random decks, played by bots. The four lines are players 1 to 4, and each dot is something that player had to decide. Some of them the engine answered itself, because there was nothing to choose. The band shows whose turn it is. Small dots are players who passed or said no, 541 of them. The recording is <a href="https://github.com/poitch/convoke-engine/blob/2442e652485cd1e78d80d7fe72bdc1c932e4fea2/tests/games/random.jsonl">in the repository</a> and is one of those played again to test a change.</figcaption>
+  </figure>
+
+  <h2 id="run">Run it</h2>
+  <p>You need Rust and git. The setup script gets the cards, about 35 MB, once.</p>
+<pre>git clone https://github.com/poitch/convoke-engine
+cd convoke-engine
+scripts/setup
+cargo run --release -- serve</pre>
+  <p>It listens on 127.0.0.1, port 17200. To see a game, let it play four random decks against each other and print the log:</p>
+<pre>cargo run --release -- play --random</pre>
+  <p>There’s a <code>Dockerfile</code> too. The <a href="https://github.com/poitch/convoke-engine/blob/main/README.md">manual</a> covers that, and keys, recovery after a crash, and running several engines behind one address.</p>
+
+  <h2 id="wire">The protocol</h2>
+  <p>It’s in Protocol Buffers. A player gets the whole table once, and after that only what changed. Most questions come with the choices there are, and the engine refuses an answer that the rules don’t allow. Each player is sent only what they may see. These are the main messages of a game in progress:</p>
+  <div class="proto">
+    <details><summary><code>Follow</code> To take a seat, or to watch</summary>
+<pre>message Follow {
+  <i>// Yours to choose, not 0. Everything about this game has this number from now on. Following another</i>
+  <i>// game by a number in use ends the first, once you may follow that one.</i>
+  uint32 as = 1;
+  string game = 2;
+  <i>// From Started.</i>
+  string key = 3;
+  <i>// With the server's own key, a seat from 1, or 0 to watch.</i>
+  optional uint32 seat = 4;
+  <i>// What you still have, if you were cut off: the last Update's `stream` and `n`. If the server can</i>
+  <i>// go on from there it does, and otherwise begins again with all of the state.</i>
+  uint32 stream = 5;
+  uint32 n = 6;
+}</pre></details>
+    <details><summary><code>Update</code> What changed since the last one</summary>
+<pre>message Update {
+  <i>// The number you gave in Follow.</i>
+  uint32 game = 1;
+  <i>// Which run of updates this is, and its place in it. `n` goes up by one each time. After following</i>
+  <i>// again without having been cut off, the first can be some you had already; leave those out.</i>
+  uint32 stream = 2;
+  uint32 n = 3;
+  <i>// What is different from the last update, or everything.</i>
+  State state = 4;
+  <i>// What was said since, or with all of the state the last of the log.</i>
+  repeated Event events = 5;
+  <i>// A question for you. It is open until an update has another or `no_ask`.</i>
+  Ask ask = 6;
+  bool no_ask = 7;
+  <i>// The game has ended. More updates can still come.</i>
+  Over over = 8;
+  <i>// Until when the server passes for you, as you said in an Answer. Set when that has changed.</i>
+  optional Until passing = 9;
+}</pre></details>
+    <details open><summary><code>Ask</code> A question, and what kind of answer it wants</summary>
+<pre>message Ask {
+  <i>// Goes up with every question. An answer to an older one is refused.</i>
+  uint32 q = 1;
+  Kind kind = 2;
+  string text = 3;
+  <i>// What asks: a spell, an ability or a permanent. 0 if it is the game.</i>
+  uint32 object = 4;
+  <i>// Whose decision it is, when you play someone else's turn. 0 if it is yours.</i>
+  uint32 player = 5;
+  <i>// Left to pay, for PAY.</i>
+  string cost = 6;
+  <i>// How many to pick, or for NUMBER and SPLIT the number itself or the sum of them.</i>
+  sint32 min = 7;
+  sint32 max = 8;
+  <i>// An answer without picks is allowed. What it means depends on `kind`.</i>
+  bool may_pass = 9;
+  repeated Choice choices = 10;
+  <i>// For PRIORITY: somebody goes round a loop, and this often still, with the round that is on. Pass</i>
+  <i>// with `times` in the Answer to let that many go by. If it gives you something, such as a card, you</i>
+  <i>// are asked again; say `times` then, and you are not asked any more. To do something ends the loop.</i>
+  uint32 repeats = 11;
+
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    <i>// You have priority. Pick one thing to do; without a pick you pass.</i>
+    KIND_PRIORITY = 1;
+    <i>// Pick every creature that is to attack, each with whom it attacks in `to`.</i>
+    KIND_ATTACK = 2;
+    <i>// Pick every creature that is to block, each with what it blocks in `to`.</i>
+    KIND_BLOCK = 3;
+    <i>// Pick from `min` to `max`. Without a pick you choose none, or take back what led to this.</i>
+    KIND_CHOOSE = 4;
+    <i>// Pick what to pay with. You can pick several; they are used in order for as long as something is</i>
+    <i>// left to pay. Without a pick you take back what you were paying for.</i>
+    KIND_PAY = 5;
+    <i>// Send one pick, whose `number` is the answer.</i>
+    KIND_NUMBER = 6;
+    <i>// Give each choice a `number`, within its own `min` and `max`.</i>
+    KIND_SPLIT = 7;
+    <i>// Pick all in the order you want. The first goes on the stack first, so it resolves last.</i>
+    KIND_ORDER = 8;
+    <i>// Send one pick, whose `text` is the answer. There are too many to list, such as every card name.</i>
+    KIND_WORD = 9;
+  }
+}</pre></details>
+    <details><summary><code>Choice</code> One of the things that can be picked</summary>
+<pre>message Choice {
+  <i>// From 1 in every question.</i>
+  uint32 id = 1;
+  Act act = 2;
+  <i>// The card, player or ability it is about.</i>
+  uint32 object = 3;
+  <i>// What it says, where the object does not tell enough.</i>
+  string text = 4;
+  <i>// What it will cost, with everything that changes that. X is still X.</i>
+  string cost = 5;
+  <i>// What it can attack, or block.</i>
+  repeated uint32 to = 6;
+  <i>// The cards in it, if you choose between piles.</i>
+  repeated uint32 pile = 7;
+  <i>// Picked already. Leave it out of the answer to take it back. For ATTACK and BLOCK, what it</i>
+  <i>// attacks or blocks is in the objects.</i>
+  bool chosen = 8;
+  <i>// For SPLIT, and what it is if you do not say. For CHOOSE and PAY, `max` is how</i>
+  <i>// often it can be picked, if that is more than once.</i>
+  sint32 min = 9;
+  sint32 max = 10;
+  sint32 number = 11;
+  <i>// You have picked this before this turn, and what you answered from then to now can be repeated:</i>
+  <i>// so many answers. For that, pick it with `times` in the Answer.</i>
+  uint32 round = 12;
+
+  enum Act {
+    ACT_UNSPECIFIED = 0;
+    ACT_CAST = 1;
+    ACT_PLAY_LAND = 2;
+    ACT_ACTIVATE = 3;
+    <i>// A mana ability, or mana that you have.</i>
+    ACT_MANA = 4;
+    <i>// Something that is neither, such as unlocking a door or paying with delve.</i>
+    ACT_SPECIAL = 5;
+    ACT_YES = 6;
+    ACT_NO = 7;
+    <i>// Undoes the last thing you did, such as making mana, for as long as nobody can have acted on it.</i>
+    ACT_TAKE_BACK = 8;
+  }
+}</pre></details>
+    <details><summary><code>Answer</code> What a player picked, and when to ask them again</summary>
+<pre>message Answer {
+  <i>// The number you gave in Follow.</i>
+  uint32 game = 1;
+  uint32 q = 2;
+  repeated Pick picks = 3;
+  <i>// Once this is done, pass for me. Most spells are cast with UNTIL_RESOLVED, which gives the others</i>
+  <i>// the chance to respond without your having to pass as well. Everything but priority is still asked,</i>
+  <i>// apart from whom to attack. To answer what comes up by passing goes on with it, and to do something</i>
+  <i>// ends it, unless you say it again.</i>
+  Until until = 4;
+  <i>// Pass whenever the ability that is now on top of the stack is there again. For PRIORITY.</i>
+  Always always = 5;
+  <i>// How often to go round a loop, with this time: up to 1000. You go round it once by hand, and when it</i>
+  <i>// comes to its beginning again, say this. The rest is played without asking you, until it is done, a</i>
+  <i>// question comes that none of those answers fits, somebody does something about it, or it has taken 60</i>
+  <i>// seconds, after which you can say it again. If you are asked about a loop of somebody else, how many</i>
+  <i>// rounds to let go by.</i>
+  uint32 times = 6;
+  <i>// The `stream` of the Update that you read the question in. After a crash the same question comes again</i>
+  <i>// in another one, with other ids and maybe another order, and this answer is too late. Without `stream`</i>
+  <i>// that is not noticed.</i>
+  uint32 stream = 7;
+}</pre></details>
+    <details><summary><code>Pick</code> One thing in an answer</summary>
+<pre>message Pick {
+  uint32 choice = 1;
+  <i>// For ATTACK and BLOCK. A creature that blocks several is picked once for each.</i>
+  uint32 to = 2;
+  sint32 number = 3;
+  string text = 4;
+}</pre></details>
+  </div>
+  <p>How to start a game, and what a table consists of, is in the same file: <a href="https://github.com/poitch/convoke-engine/blob/main/proto/convoke.proto">convoke.proto</a>. The <a href="https://github.com/poitch/convoke-engine/blob/main/docs/protocol-2.md">notes on it</a> say why it looks like this.</p>
+
+  <h2 id="how">How it works</h2>
+  <p>The cards and their rules come from <a href="https://github.com/magefree/mage">XMage</a>, which has some 33,000 of them. The engine reads their source code and runs it in a small virtual machine of its own. There is no Java to install.</p>
+  <p>A game doesn’t hold a thread while it waits for somebody. It’s put away until the answer comes, and after a while packed into about a megabyte. That is how one machine can carry many games.</p>
+  <p>Every move can be written down before it’s made. After a crash, the engine plays those moves again and each game goes on from the question that was open.</p>
+
+  <h2 id="state">What works so far</h2>
+  <table class="there">
+    <tr><th scope="row">Cards</th><td>It builds all 32,891 that XMage had on December 26, 2026, and 178 that XMage lacks, such as those with stickers and Attractions</td></tr>
+    <tr><th scope="row">Rules</th><td>99% of XMage’s own tests pass. What fails is <a href="https://github.com/poitch/convoke-engine/blob/main/failing.txt">listed</a></td></tr>
+    <tr><th scope="row">Games at once</th><td>About a thousand on a Mac mini, reckoned from a test with 500. A router spreads more over several machines</td></tr>
+    <tr><th scope="row">Not there yet</th><td>Matches of more than one game, computer players that are cheap to run, and encryption: for now it belongs on a network you trust</td></tr>
+  </table>
+
+  <h2 id="code">Where things are</h2>
+  <table class="where">
+    <tr><th scope="row"><a href="https://github.com/poitch/convoke-engine/tree/main/src"><code>src/</code></a></th><td>The server, the router and the commands that test them. <code>src/java</code> reads Java and <code>src/vm</code> runs it</td></tr>
+    <tr><th scope="row"><a href="https://github.com/poitch/convoke-engine/tree/main/cards"><code>cards/</code></a></th><td>The 178 cards of its own, written the way XMage writes its cards</td></tr>
+    <tr><th scope="row"><a href="https://github.com/poitch/convoke-engine/blob/main/proto/convoke.proto"><code>proto/</code></a></th><td>The protocol, with comments</td></tr>
+    <tr><th scope="row"><a href="https://github.com/poitch/convoke-engine/tree/main/docs"><code>docs/</code></a></th><td>Why it is built this way, and why the protocol looks as it does</td></tr>
+    <tr><th scope="row"><a href="https://github.com/poitch/convoke-engine/tree/main/tests"><code>tests/</code></a></th><td>Tests written like XMage’s, recorded games to play again, and a test of this page</td></tr>
+  </table>
+  <p>If a card does the wrong thing, open an <a href="https://github.com/poitch/convoke-engine/issues">issue</a> that says which card it was and what else was on the table.</p>
+
+  <h2 id="license">License</h2>
+  <p>MIT or Apache 2.0, whichever you prefer. The XMage source it runs is MIT.</p>
+
+  <footer>
+    <p>convoke-engine is unofficial fan software. It is not produced by, endorsed by or affiliated with Wizards of the Coast or the XMage project. It comes without card images.</p>
+  </footer>
 </main>
-
-<footer><div class="wrap">
-  <p>convoke-engine is unofficial fan software. It is not produced by, endorsed by or affiliated with Wizards of the Coast or the XMage project.</p>
-  <p>It comes without card images. Clients bring their own.</p>
-</div></footer>
+</div>
 
 <script>
-// The example at the top: a few moves with a Bolt, a Growth and a Counterspell in your hand.
-const $ = (id) => document.getElementById(id);
-const says = {
-  bolt: ["Lightning Bolt", "Yours. 3 damage to Grizzly Bears."],
-  growth: ["Giant Growth", "Your opponent’s. +3/+3 for Grizzly Bears."],
-  counterGrowth: ["Counterspell", "Yours. Counters Giant Growth."],
-  counterBolt: ["Counterspell", "Yours. Counters your own Lightning Bolt."],
-};
-let game, said;
+// tests/games/random.jsonl as it was at 2442e65. The caption links to that one, since scripts/record can
+// replace the file. Players are numbered in the order of their turns: P1 1, P3 3, P4 4 and P2 2 there.
+// For each turn its round, whose turn it is (-1 before the first), and three numbers for each decision:
+// twice the player whose it was, plus one if they passed or said no; what the question was; and the
+// answer. The last two are places in `texts`.
+const game = {"texts":["Select a starting player","Player 1","Mulligan for free, draw another 7 cards?","No","Play spells and abilities","Island","Passes","Play instants and activated abilities","Forest","Chronomaton","Pay {1} for Chronomaton","Taps Forest","Plains","Mountain","Rakdos Riteknife","Pay {2} for Rakdos Riteknife","Taps Plains","Pay {1} for Rakdos Riteknife","Select a card to discard","Sith Ravager","Llanowar Visionary","Terrasymbiosis","Pay {2}{G} for Terrasymbiosis","Pay {2} for Terrasymbiosis","Pay {1} for Terrasymbiosis","Select attackers","Select a player, planeswalker, or battle to attack","Player 2","That is all","Emergency Medical Hologram","Pay {W} for Emergency Medical Hologram","Select a creature","Taps Island","Guardians of Oboro","Pay {2}{U} for Guardians of Oboro","Pay {2} for Guardians of Oboro","Taps Mountain","Pay {1} for Guardians of Oboro","Seedpod Caretaker","Pay {2}{W} for Seedpod Caretaker","Pay {2} for Seedpod Caretaker","Pay {1} for Seedpod Caretaker","Choose mode (selected 0 of 1, min 1): Seedpod Caretaker","Picks one","Serrated Biskelion","Pay {3} for Serrated Biskelion","Pay {2} for Serrated Biskelion","Pay {1} for Serrated Biskelion","Swamp","Taps Swamp","Whenever you put one or more +1/+1 counters on a creature you control, you may draw that many cards. Do this only once each turn.","Yes","Choose spell or ability to play: Emergency Medical Hologram","Picks one of its abilities","Select a creature (to sacrifice)","Fleetfeather Sandals","Pay {2} for Fleetfeather Sandals","Pay {1} for Fleetfeather Sandals","Sandbar Serpent","Pay {2} for Sandbar Serpent","Pay {1} for Sandbar Serpent","Blizzard Brawl","Select a creature you don't control","Pay {G} for Blizzard Brawl","Select blockers","Dirtcowl Wurm","Pay {4}{G} for Dirtcowl Wurm","Pay {3}{G} for Dirtcowl Wurm","Pay {2}{G} for Dirtcowl Wurm","Pay {2} for Dirtcowl Wurm","Pay {1} for Dirtcowl Wurm","Spider-Woman, Secret Agent","Pay {3}{W/U} for Spider-Woman, Secret Agent","Pay {3} for Spider-Woman, Secret Agent","Pay {2} for Spider-Woman, Secret Agent","Pay {1} for Spider-Woman, Secret Agent","Select a creature an opponent controls","Rodeo Pyromancers","Pay {3}{R} for Rodeo Pyromancers","Pay {2}{R} for Rodeo Pyromancers","Pay {1}{R} for Rodeo Pyromancers","Pay {1} for Rodeo Pyromancers","Timely Ward","Pay {2}{W} for Timely Ward","Pay {2} for Timely Ward","Pay {1} for Timely Ward","Gravewaker","Pay {4}{B}{B} for Gravewaker","Pay {4}{B} for Gravewaker","Pay {4} for Gravewaker","Pay {3} for Gravewaker","Pay {2} for Gravewaker","Pay {1} for Gravewaker","Choose spell or ability to play: Spider-Woman, Secret Agent","Move Spider-Woman, Secret Agent to the command zone or leave it in current zone (GRAVEYARD)?","Spark Spray","Choose spell or ability to play: Spark Spray","Pay {R} for Spark Spray","Flaring Flame-Kin","Pay {2}{R} for Flaring Flame-Kin","Pay {1}{R} for Flaring Flame-Kin","Pay {R} for Flaring Flame-Kin","You still have mana in your mana pool and it will be lost. Pass anyway?","Player 4","Wanted Griffin","Pay {3}{W} for Wanted Griffin","Pay {3} for Wanted Griffin","Pay {2} for Wanted Griffin","Pay {1} for Wanted Griffin","Atlas, Sizable Stooge","Pay {2}{B/G}{B/G} for Atlas, Sizable Stooge","Pay {2}{B/G} for Atlas, Sizable Stooge","Pay {2} for Atlas, Sizable Stooge","Pay {1} for Atlas, Sizable Stooge","Sword of the Animist","Pay {2} for Sword of the Animist","Pay {1} for Sword of the Animist"],"turns":[[0,-1,[6,0,1,1,2,3,3,2,3,5,2,3,7,2,3]],[1,0,[0,4,5,1,4,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,4,6,3,7,6,5,7,6,7,7,6]],[1,1,[2,4,8,3,4,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,4,6,5,7,6,7,7,6,1,7,6]],[1,2,[4,4,8,4,4,9,4,10,11,5,7,6,7,7,6,1,7,6,3,7,6,5,4,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,4,6,7,7,6,1,7,6,3,7,6]],[1,3,[6,4,12,7,4,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,4,6,1,7,6,3,7,6,5,7,6]],[2,0,[0,4,13,1,4,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,4,6,3,7,6,5,7,6,7,7,6]],[2,1,[2,4,12,3,4,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,4,6,5,7,6,7,7,6,1,7,6]],[2,2,[4,4,8,4,4,9,4,10,11,5,7,6,7,7,6,1,7,6,3,7,6,5,4,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,4,6,7,7,6,1,7,6,3,7,6]],[2,3,[6,4,12,6,4,14,6,15,16,6,17,16,7,7,6,1,7,6,3,7,6,5,7,6,7,4,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,4,6,1,7,6,3,7,6,5,7,6]],[3,0,[1,4,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,4,6,3,7,6,5,7,6,7,7,6,0,18,19]],[3,1,[3,4,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,4,6,5,7,6,7,7,6,1,7,6,2,18,20]],[3,2,[4,4,8,4,4,21,4,22,11,4,23,11,4,24,11,5,7,6,7,7,6,1,7,6,3,7,6,5,4,6,7,7,6,1,7,6,3,7,6,4,25,9,4,26,27,4,25,28,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,4,6,7,7,6,1,7,6,3,7,6]],[3,3,[6,4,5,6,4,29,6,30,16,7,7,6,1,7,6,3,7,6,5,7,6,6,31,29,7,7,6,1,7,6,3,7,6,5,7,6,6,4,14,6,15,32,6,17,16,7,7,6,1,7,6,3,7,6,5,7,6,7,4,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,4,6,1,7,6,3,7,6,5,7,6]],[4,0,[0,4,13,0,4,33,0,34,32,0,35,36,0,37,36,1,7,6,3,7,6,5,7,6,7,7,6,1,4,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,4,6,3,7,6,5,7,6,7,7,6]],[4,1,[2,4,12,2,4,38,2,39,16,2,40,16,2,41,11,3,7,6,5,7,6,7,7,6,1,7,6,2,42,43,3,7,6,5,7,6,7,7,6,1,7,6,3,4,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,4,6,5,7,6,7,7,6,1,7,6]],[4,2,[4,4,44,4,45,11,4,46,11,4,47,11,5,7,6,7,7,6,1,7,6,3,7,6,4,4,48,4,4,9,4,10,49,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,4,50,51,5,4,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,4,6,7,7,6,1,7,6,3,7,6]],[4,3,[6,4,12,6,4,14,6,15,16,6,17,16,6,7,29,6,52,53,6,54,29,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,6,4,55,6,56,32,6,57,16,7,7,6,1,7,6,3,7,6,5,7,6,7,4,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,4,6,1,7,6,3,7,6,5,7,6]],[5,0,[0,4,58,0,59,32,0,60,36,1,7,6,3,7,6,5,7,6,7,7,6,1,4,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,4,6,3,7,6,5,7,6,7,7,6]],[5,1,[2,4,61,2,62,44,2,63,11,3,7,6,5,7,6,7,7,6,1,7,6,3,4,6,5,7,6,7,7,6,1,7,6,2,25,38,2,26,1,2,25,28,3,7,6,5,7,6,7,7,6,1,7,6,0,64,33,0,64,28,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,4,6,5,7,6,7,7,6,1,7,6]],[5,2,[4,4,48,4,4,65,4,66,49,4,67,49,4,68,11,4,69,11,4,70,11,5,7,6,7,7,6,1,7,6,3,7,6,5,4,6,7,7,6,1,7,6,3,7,6,4,25,9,4,26,27,4,25,28,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,4,6,7,7,6,1,7,6,3,7,6]],[5,3,[6,4,71,6,72,16,6,73,32,6,74,16,6,75,16,7,7,6,1,7,6,3,7,6,5,7,6,6,76,33,7,7,6,1,7,6,3,7,6,5,7,6,6,4,5,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,4,50,51,7,4,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,4,6,1,7,6,3,7,6,5,7,6]],[6,0,[0,4,5,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,4,50,51,0,4,77,0,78,32,0,79,32,0,80,36,0,81,36,1,7,6,3,7,6,5,7,6,7,7,6,1,4,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,4,6,3,7,6,5,7,6,7,7,6]],[6,1,[2,4,82,2,31,77,2,83,16,2,84,11,2,85,16,3,7,6,5,7,6,7,7,6,1,7,6,3,4,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,4,6,5,7,6,7,7,6,1,7,6]],[6,2,[4,4,8,4,4,86,4,87,49,4,88,49,4,89,11,4,90,11,4,91,11,4,92,11,5,7,6,7,7,6,1,7,6,3,7,6,5,4,6,7,7,6,1,7,6,3,7,6,4,25,9,4,26,27,4,25,28,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,4,6,7,7,6,1,7,6,3,7,6]],[6,3,[6,4,5,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,5,50,3,6,4,14,6,15,32,6,17,16,7,7,6,1,7,6,3,7,6,5,7,6,6,4,14,6,15,32,6,17,16,6,7,71,6,93,53,6,54,71,6,94,51,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,4,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,4,6,1,7,6,3,7,6,5,7,6]],[7,0,[0,4,95,0,96,53,0,97,36,1,7,6,3,7,6,5,7,6,7,7,6,0,4,98,0,99,32,0,100,32,0,101,36,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,4,6,0,102,51,3,7,6,5,7,6,7,7,6,0,25,77,0,26,103,0,25,28,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,4,6,3,7,6,5,7,6,7,7,6]],[7,1,[2,4,12,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,5,50,3,2,4,104,2,105,16,2,106,16,2,107,16,2,108,11,3,7,6,5,7,6,7,7,6,1,7,6,3,4,6,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,4,6,5,7,6,7,7,6,1,7,6]],[7,2,[4,4,48,4,4,109,4,110,49,4,111,11,4,112,49,4,113,11,4,7,9,4,10,49,5,7,6,7,7,6,1,7,6,3,7,6,5,7,6,7,7,6,1,7,6,3,7,6,4,50,51,5,7,6,7,7,6,1,7,6,3,7,6,4,4,114,4,115,11,4,116,11,5,7,6,7,7,6,1,7,6,3,7,6,5,4,6,7,7,6,1,7,6,3,7,6,4,25,86,4,26,27,4,25,28,5,7,6,7,7,6,1,7,6,3,7,6,2,64,104,2,64,28,5,7,6,7,7,6,1,7,6]]]};
 
-function start() {
-  $("log").replaceChildren();
-  said = 0;
-  game = { stack: ["bolt", "growth"], hand: true, size: 2, damage: 0, dead: false, log: ["You cast Lightning Bolt.", "Your opponent answers with Giant Growth and passes."] };
-}
-function counter(what) {
-  game.stack.push(what === "growth" ? "counterGrowth" : "counterBolt");
-  game.hand = false;
-  game.log.push(`You cast Counterspell on ${what === "growth" ? "Giant Growth" : "your own Lightning Bolt"}.`);
-}
-function pass() {
-  const top = game.stack.pop();
-  const lose = (what) => (game.stack = game.stack.filter((x) => x !== what));
-  if (top === "growth") {
-    game.size = 5;
-    game.log.push("Everybody passes. Giant Growth resolves, and Grizzly Bears is 5/5 this turn.");
-  } else if (top === "bolt") {
-    game.damage = 3;
-    game.dead = game.size <= 3;
-    game.log.push(game.dead ? "Lightning Bolt resolves. Grizzly Bears has 3 damage and dies." : "Lightning Bolt resolves. Grizzly Bears has 3 damage and lives.");
-  } else {
-    lose(top === "counterGrowth" ? "growth" : "bolt");
-    game.log.push(top === "counterGrowth" ? "Counterspell resolves. Giant Growth is countered." : "Counterspell resolves. Your Lightning Bolt is countered.");
+const PITCH = 8, GAP = 14, LINE = 11, ROUND = 68, LEFT = 74, TOP = 12;
+const notes = [], rows = new Map();
+const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+const add = (kind, at, text) => {
+  const e = document.createElementNS(svg.namespaceURI, kind);
+  for (const [k, v] of Object.entries(at)) e.setAttribute(k, v);
+  if (text) e.textContent = text;
+  return svg.appendChild(e);
+};
+for (const [round, active, asked] of game.turns) {
+  // What comes before the first turn stands in front of the first round.
+  const row = Math.max(round, 1);
+  const y = TOP + (row - 1) * ROUND, x = rows.get(row) ?? LEFT, end = x + (asked.length / 3) * PITCH;
+  for (let p = 0; p < 4; p++) add("line", { class: "staff", x1: x, x2: end + GAP, y1: y + p * LINE, y2: y + p * LINE });
+  if (active >= 0) add("line", { class: `turn s${active}`, x1: x, x2: end, y1: y + active * LINE, y2: y + active * LINE });
+  add("line", { class: "bar", x1: end + GAP / 2, x2: end + GAP / 2, y1: y, y2: y + 3 * LINE });
+  for (let i = 0; i < asked.length; i += 3) {
+    const player = asked[i] >> 1, passed = asked[i] & 1;
+    const at = { cx: x + (i / 3 + 0.5) * PITCH, cy: y + player * LINE };
+    add("circle", { class: `note s${player}`, ...at, r: passed ? 1.8 : 4 });
+    notes.push({ ...at, round, active, player, asked: game.texts[asked[i + 1]], said: game.texts[asked[i + 2]] });
   }
+  rows.set(row, end + GAP);
 }
-function draw(moved, grew) {
-  $("bear").className = game.dead ? "bear gone" : "bear";
-  $("size").textContent = game.dead ? "in the graveyard" : `${game.size}/${game.size}${game.damage ? ", 3 damage" : ""}`;
-  $("pile").replaceChildren(...(game.stack.length ? game.stack : [null]).map((x, i, all) => {
-    const li = document.createElement("li");
-    if (!x) { li.className = "none"; li.textContent = "Empty"; return li; }
-    const name = document.createElement("strong"), text = document.createElement("span");
-    [name.textContent, text.textContent] = says[x];
-    li.append(name, text);
-    if (grew && i === all.length - 1) li.className = "new";
-    return li;
-  }));
-  // Only what is new is added, or a screen reader would read the old lines out again.
-  $("log").append(...game.log.slice(said).map((t) => Object.assign(document.createElement("li"), { textContent: t })));
-  said = game.log.length;
-  while ($("log").children.length > 3) $("log").firstElementChild.remove();
-  const choices = [];
-  const offer = (label, act) => choices.push([label, act]);
-  if (game.stack.length) {
-    if (game.hand && game.stack.includes("growth")) offer("Cast Counterspell on Giant Growth", () => counter("growth"));
-    if (game.hand && game.stack.includes("bolt")) offer("Cast Counterspell on your own Lightning Bolt", () => counter("bolt"));
-    offer("Pass priority", pass);
-  } else offer("Play it again", start);
-  $("question").textContent = game.stack.length ? "You have priority." : "The stack is empty.";
-  $("choices").replaceChildren(...choices.map(([label, act]) => {
-    const b = Object.assign(document.createElement("button"), { type: "button", textContent: label });
-    b.onclick = () => { const before = game.stack.length; act(); draw(true, game.stack.length > before); };
-    return b;
-  }));
-  // The button that was pressed is gone; whoever uses a keyboard goes on from the next question.
-  if (moved) $("choices").lastElementChild.focus({ preventScroll: true });
+for (const row of rows.keys()) add("text", { x: 0, y: TOP + (row - 1) * ROUND + 1.5 * LINE + 5 }, `Round ${row}`);
+const here = add("circle", { id: "here", r: 6.5 });
+const width = Math.max(...rows.values()), height = TOP + (rows.size - 1) * ROUND + 3 * LINE + 10;
+svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+svg.setAttribute("role", "img");
+svg.setAttribute("aria-label", "The start of a game as four lines of dots, one line for each player. The slider below goes through the decisions one by one.");
+const score = document.getElementById("score");
+score.append(svg);
+
+const at = document.getElementById("at"), said = document.getElementById("said");
+function show(i) {
+  const n = notes[i], b = document.createElement("b");
+  here.setAttribute("cx", n.cx);
+  here.setAttribute("cy", n.cy);
+  at.value = i + 1;
+  b.textContent = n.said;
+  const when = n.round ? `Round ${n.round}, player ${n.active + 1}’s turn.` : "Before the first turn.";
+  said.replaceChildren(`${when} For player ${n.player + 1}: “${n.asked}”`, document.createElement("br"), b);
+  at.setAttribute("aria-valuetext", `${i + 1}. ${when} For player ${n.player + 1}: “${n.asked}” ${n.said}`);
 }
-start();
-draw(false, false);
+at.addEventListener("input", () => {
+  show(at.value - 1);
+  // On a narrow screen the figure is wider than the page.
+  const x = (notes[at.value - 1].cx / width) * svg.clientWidth - score.scrollLeft;
+  if (x < 20 || x > score.clientWidth - 20) score.scrollLeft += x - score.clientWidth / 2;
+});
+function near(e) {
+  const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM().inverse());
+  // Up and down counts for more, since the lines lie further apart than the dots.
+  const far = (n) => Math.abs(n.cx - p.x) + 2 * Math.abs(n.cy - p.y);
+  let best = 0;
+  for (let i = 1; i < notes.length; i++) if (far(notes[i]) < far(notes[best])) best = i;
+  if (far(notes[best]) < 60) show(best);
+}
+svg.addEventListener("pointermove", near);
+svg.addEventListener("pointerdown", near);
+show(367);
 </script>
 </body>
 </html>
