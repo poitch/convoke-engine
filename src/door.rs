@@ -241,7 +241,7 @@ impl Client {
         if !h.client.is_empty() {
             eprintln!("[engine] {} has connected", said(&h.client));
         }
-        Ok(proto::Welcome { version: VERSION.min(h.version), engine: c.name.clone(), cards: include_str!("../xmage.version").trim().into(), host: self.host, ..Default::default() })
+        Ok(proto::Welcome { version: VERSION.min(h.version), engine: c.name.clone(), cards: crate::game::XMAGE.into(), host: self.host, ..Default::default() })
     }
 
     fn handle(&self, what: Option<What>, a: Answer) {

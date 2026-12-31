@@ -42,11 +42,21 @@ fn walk(d: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn checkout() -> PathBuf {
-    flags::path("XMAGE_SRC").unwrap_or_else(|| "xmage".into())
+/// Where the cards are: where `scripts/setup` puts them, unless the environment names another place.
+fn sources() -> Result<PathBuf, String> {
+    let at = flags::path("XMAGE_SRC").unwrap_or_else(game::checkout);
+    if disk::is_dir(&at.join(game::ITS_CARDS)) { Ok(at) } else { Err(missing("cards", &at)) }
+}
+/// What to say if what the cards consist of is not there, or not all of it.
+fn missing(what: &str, at: &Path) -> String {
+    let at = std::path::absolute(at).unwrap_or(at.into());
+    match flags::path("XMAGE_SRC") {
+        Some(_) => format!("there are no {what} at {}, where XMAGE_SRC says they are", at.display()),
+        None => format!("there are no {what} at {}. scripts/setup gets them. Started from elsewhere, the engine needs XMAGE_SRC to say where they are", at.display()),
+    }
 }
 fn roots() -> Vec<PathBuf> {
-    game::roots(&checkout())
+    game::roots(&sources().unwrap_or_else(|e| stop(&e)))
 }
 
 /// Runs this where Java calls can nest deeply, which they do on the machine's own stack.
@@ -182,12 +192,14 @@ fn serve(args: &[String]) -> Result<(), String> {
     }
     let place = place(&f)?;
     let start = std::time::Instant::now();
-    let prog = Program::new(&roots());
+    let from = sources()?;
+    let prog = Program::new(&game::roots(&from));
     // All that every game reads, while there is nothing else to do.
     prog.data.facts();
     let cards = prog.data.cards().by_name.len();
-    if cards == 0 || prog.data.tokens().all.is_empty() {
-        return Err(format!("no {} found; set XMAGE_SRC to a checkout of XMage's sources", if cards == 0 { "cards" } else { "tokens" }));
+    // Without XMage's list of them there would still be those few that its code names.
+    if cards == 0 || prog.data.tokens().by_class.is_empty() {
+        return Err(missing(if cards == 0 { "cards" } else { "tokens" }, &from));
     }
     let (on, at) = listen("engine", place, config.key.is_some())?;
     let (name, threads) = (config.name.clone(), config.threads);
@@ -1035,7 +1047,7 @@ fn test(args: &[String]) {
     let until = start + Duration::from_secs(f.num("--secs", 55));
     let known = f.text("--known").map(|p| read(&p));
     let out = f.text("--out").inspect(|p| writable(p));
-    let prog = Program::new(&game::test_roots(&checkout()));
+    let prog = Program::new(&game::test_roots(&sources().unwrap_or_else(|e| stop(&e))));
     prog.take_notes();
     let (mut cases, unread) = deep(|| suite::cases(&prog, |n| f.names.is_empty() || f.names.iter().any(|p| n.contains(p.as_str()))));
     let found = cases.len();

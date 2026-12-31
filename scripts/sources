@@ -2,8 +2,10 @@
 # Fetch the parts of XMage this engine reads, at one version, into a directory of its own.
 #   scripts/sources <directory> <tag or whole commit>
 # An engine reads a card when a game first needs it, for as long as it runs. So a directory keeps its
-# version, and another one goes beside it.
+# version, and another one goes beside it. What was edited in it is put back as XMage has it.
 set -e
+# A hook of git's is told which repository it is for, and that is not this one.
+unset $(git rev-parse --local-env-vars)
 AT="${1:?where to}" WHICH="${2:?which version}"
 git init -q "$AT"
 cd "$AT"
@@ -18,6 +20,9 @@ if [ -n "$HAS" ] && [ "$HAS" != "$WANT" ]; then
     echo "$AT has another version, $HAS, which an engine may be reading. Take another directory" >&2
     exit 1
 fi
+# Stopped before it was done, it left an index that nothing goes with, and maybe half a file.
+[ -n "$HAS" ] || rm -f .git/index .git/index.lock
+# Whoever adds to these has to delete what was fetched before: scripts/setup takes that to be all there is.
 git sparse-checkout set --no-cone \
     /LICENSE.txt \
     /Mage/src/main/ \
@@ -26,4 +31,4 @@ git sparse-checkout set --no-cone \
     /Mage.Server.Plugins/ \
     /Mage.Sets/src/ \
     /Mage.Tests/src/ /Mage.Tests/piperDecks/ '/Mage.Tests/*.dck'
-git checkout -q --detach "$WANT"
+git checkout -q --force --detach "$WANT"

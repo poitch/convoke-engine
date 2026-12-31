@@ -1,0 +1,44 @@
+#!/bin/sh
+# Get the cards that the engine plays with: the parts of XMage that it reads, at the version in
+# `xmage.version`, into xmage/<version> here, where the engine looks for them. XMAGE_DIR is the
+# whole path of another directory for them than xmage, as scripts/build-host has it.
+#
+# Run it once, and again whenever xmage.version has changed. Each version has a directory of its own, so an
+# engine that is running keeps what it reads. What is no longer used can be deleted. A directory that is not
+# all there, such as one that was being deleted, is replaced, with whatever was edited in it.
+set -e
+# A hook of git's is told which repository it is for, and that is not XMage's.
+unset $(git rev-parse --local-env-vars)
+cd "$(dirname "$0")/.."
+WHICH="$(cat xmage.version)"
+AT="${XMAGE_DIR:-xmage}/$WHICH"
+# Whether all of it is there. Without a network, git still knows which files there should be. It is told
+# where to look, or it would answer for the repository around this one if .git is damaged.
+whole() {
+    [ -f "$AT/.git/index" ] && git -C "$AT" --git-dir=.git rev-parse -q --verify 'HEAD^{commit}' > /dev/null 2>&1 &&
+        GONE="$(git -C "$AT" --git-dir=.git ls-files --deleted 2> /dev/null)" && [ -z "$GONE" ]
+}
+# Two runs can be at it at once, so what each is working on has its process in the name. What is left of one
+# that was killed is thrown away, now or by a later run for this version: its git may go on for a while. `kill`
+# does not answer for the processes of others, and a small system may have no `ps`.
+for LEFT in "$AT".part-[0-9]* "$AT".old-[0-9]*; do
+    RUN="${LEFT##*-}"
+    kill -0 "$RUN" 2> /dev/null || ps -p "$RUN" > /dev/null 2>&1 || rm -rf "$LEFT" 2> /dev/null || true
+done
+if whole; then
+    echo "the cards are in $AT already"
+else
+    echo "getting the cards into $AT"
+    mkdir -p "$(dirname "$AT")"
+    PART="$AT.part-$$"
+    OLD="$AT.old-$$"
+    scripts/sources "$PART" "$WHICH"
+    # It gets its name once all of it is there, unless another run was first. If that one is only just ahead,
+    # this one takes its place, or lands inside it, and for a moment nothing may be there.
+    whole || { mv "$AT" "$OLD" 2> /dev/null || true; mv "$PART" "$AT" 2> /dev/null || true; }
+    rm -rf "$PART" "$OLD" "$AT/$(basename "$PART")"
+    whole || { sleep 2; whole; } || { echo "not all of the cards are in $AT. Delete it and run this again" >&2; exit 1; }
+    echo "done: $(find "$AT/Mage.Sets/src/mage/cards" -name '*.java' | wc -l | tr -d ' ') cards"
+fi
+LOOKS="${XMAGE_SRC:-xmage/$WHICH}"
+[ "$LOOKS" -ef "$AT" ] || echo "but the engine looks in $LOOKS. XMAGE_SRC=$(cd "$AT" && pwd) tells it where these are"
