@@ -1,5 +1,5 @@
 //! From Java's syntax to the tree, with the names of locals and fields taken away.
-use super::lib::Names;
+use super::lib::{Lib, Names};
 use super::tree::*;
 use super::words::camel;
 use crate::java::ast::*;
@@ -7,30 +7,45 @@ use crate::java::sym::{intern, Sym};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+/// What a class of the card's own goes by here. No class of XMage's or Java's ends in this, so that none is ever
+/// taken for one that is called the same.
+pub const OWN: &str = "\u{2032}";
+pub fn own_name(class: &str) -> String {
+    format!("{class}{OWN}")
+}
+
 /// What names mean in some place of a file.
 #[derive(Clone)]
-pub struct Scope {
+pub struct Scope<'a> {
     names: Arc<Names>,
+    /// XMage's classes, to tell one inside another from a value.
+    lib: Option<&'a Lib>,
     locals: Vec<(Sym, String)>,
     /// How many locals have had a name so far.
     given: usize,
     /// The class's own fields, and its constants with the class they are in.
     pub fields: HashMap<Sym, String>,
     pub consts: HashMap<Sym, String>,
-    /// Classes inside those that this one is built on, which it can name by themselves.
-    pub near: HashMap<String, String>,
+    /// Classes inside this one, what it is built on and what it is inside of, which it can name by themselves.
+    pub near: Inner,
+    /// For each of the card's own classes, those that can be named with it in front.
+    pub inner: Arc<HashMap<String, Inner>>,
+    /// What the file brings in from classes by its name alone, and those classes.
+    pub statics: HashMap<Sym, String>,
     /// The locals around a class that is made in the middle of an expression.
     pub around: HashSet<Sym>,
     /// Those classes, with what was around them. They have no names of their own, so they get one here.
     pub made: Arc<Mutex<Vec<Made>>>,
 }
+/// Classes by what they are called in some place.
+pub type Inner = HashMap<String, String>;
 pub struct Made {
     pub decl: Arc<ClassDecl>,
     pub around: HashSet<Sym>,
 }
-impl Scope {
-    pub fn new(names: Arc<Names>) -> Scope {
-        Scope { names, locals: vec![], given: 0, fields: Default::default(), consts: Default::default(), near: Default::default(), around: Default::default(), made: Default::default() }
+impl<'a> Scope<'a> {
+    pub fn new(names: Arc<Names>, lib: Option<&'a Lib>) -> Scope<'a> {
+        Scope { statics: names.statics.clone(), names, lib, locals: vec![], given: 0, fields: Default::default(), consts: Default::default(), near: Default::default(), inner: Default::default(), around: Default::default(), made: Default::default() }
     }
     pub fn bind(&mut self, n: Sym, to: &str) {
         self.locals.push((n, to.into()));
@@ -42,9 +57,38 @@ impl Scope {
         self.bind(n, &to);
         to
     }
+    /// The one name that a class goes by, whatever it is called here. One of the card's own has no other in front.
     pub fn class(&self, n: Sym) -> String {
-        let n = self.names.class(n.str());
-        self.near.get(&n).cloned().unwrap_or(n)
+        let n = n.str();
+        let two = |n: &str| n.split_once('.').map_or((n.to_string(), String::new()), |(a, b)| (a.to_string(), b.to_string()));
+        // By its whole name. With the package of this file that is one of its own, if it has one called so.
+        if n.contains('.') && n.starts_with(|c: char| c.is_ascii_lowercase()) {
+            // None of them is in a file of XMage's.
+            let own = self.names.here(n).map(|(c, rest)| (own_name(&c), rest)).filter(|c| self.inner.contains_key(&c.0));
+            return own.map_or_else(|| self.names.class(n), |(c, rest)| self.further(c, &rest));
+        }
+        let (first, rest) = two(n);
+        match self.near.get(&first) {
+            Some(c) => self.further(c.clone(), &rest),
+            None if rest.is_empty() => self.names.class(n),
+            None => self.further(self.names.class(&first), &rest),
+        }
+    }
+    /// The one that `rest` is inside of a class.
+    fn further(&self, class: String, rest: &str) -> String {
+        rest.split('.').filter(|n| !n.is_empty()).fold(class, |c, n| self.inside(&c, n).unwrap_or(format!("{c}.{n}")))
+    }
+    /// The name of `Outer.Inner`, if there is such a class.
+    fn inside(&self, class: &str, n: &str) -> Option<String> {
+        if let Some(its) = self.inner.get(class) {
+            return its.get(n).cloned();
+        }
+        let lib = self.lib?;
+        match lib.class(class) {
+            Some(_) => lib.inside(class).get(n).cloned(),
+            // Of Java's own classes there is only the name to go by.
+            None => camel(n).then(|| format!("{class}.{n}")),
+        }
     }
     pub fn ty(&self, t: &Ty) -> String {
         self.class(t.name) + &"[]".repeat(t.dims as usize)
@@ -56,7 +100,7 @@ impl Scope {
         if let Some(to) = self.fields.get(&n) {
             return X::Var(to.clone());
         }
-        if let Some(c) = self.consts.get(&n).or_else(|| self.names.statics.get(&n)) {
+        if let Some(c) = self.consts.get(&n).or_else(|| self.statics.get(&n)) {
             return X::Get(Box::new(X::Class(c.clone())), n.to_string());
         }
         match self.names.own.contains(&n) || n.str().starts_with(|c: char| c.is_ascii_uppercase()) {
@@ -73,12 +117,8 @@ pub fn letter(n: usize) -> String {
 pub const SETS: &str = "something sets a constant of a class";
 /// What is set. A constant of a class is what it is from the start, wherever it is used.
 fn set(e: &Expr, sc: &mut Scope) -> R<X> {
-    // `Outer.Inner` is one too.
-    fn class(x: &X) -> bool {
-        matches!(x, X::Class(_)) || matches!(x, X::Get(on, n) if camel(n) && class(on))
-    }
     match expr(e, sc)? {
-        X::Get(on, _) if class(&on) => Err(SETS.into()),
+        X::Get(on, _) if matches!(*on, X::Class(_)) => Err(SETS.into()),
         x => Ok(x),
     }
 }
@@ -104,14 +144,19 @@ pub fn expr(e: &Expr, sc: &mut Scope) -> R<X> {
                 None if sc.consts.contains_key(n) => X::Get(bx(X::Class(sc.consts[n].clone())), n.to_string()),
                 None => X::Get(bx(X::var("this")), n.to_string()),
             },
-            // A class by its whole name.
-            o if n.str().starts_with(|c: char| c.is_ascii_uppercase()) && package(&o) => X::Class(n.to_string()),
-            o => X::Get(bx(o), n.to_string()),
+            o => {
+                // A class by its whole name, or by the one it is inside of.
+                let whole = package(&o).filter(|_| n.str().starts_with(|c: char| c.is_ascii_uppercase())).map(|p| sc.class(intern(&format!("{p}.{n}"))));
+                match whole.or_else(|| if let X::Class(c) = &o { sc.inside(c, n.str()) } else { None }) {
+                    Some(c) => X::Class(c),
+                    None => X::Get(bx(o), n.to_string()),
+                }
+            }
         },
         E::Call(on, n, v) => {
             let on = match on {
                 Some(o) => expr(o, sc)?,
-                None => match sc.names.statics.get(n) {
+                None => match sc.statics.get(n) {
                     Some(c) => X::Class(c.clone()),
                     None => X::var("this"),
                 },
@@ -122,7 +167,7 @@ pub fn expr(e: &Expr, sc: &mut Scope) -> R<X> {
         E::New(None, _, v, Some(c)) if v.is_empty() => {
             let mut decl = (**c).clone();
             let mut made = sc.made.lock().unwrap();
-            decl.name = intern(&format!("Made{}", made.len() + 1));
+            decl.name = intern(&own_name(&format!("Made {}", made.len() + 1)));
             let n = decl.name.to_string();
             made.push(Made { decl: Arc::new(decl), around: sc.around.iter().copied().chain(sc.locals.iter().map(|l| l.0)).collect() });
             X::New(n, vec![])
@@ -165,12 +210,12 @@ pub fn expr(e: &Expr, sc: &mut Scope) -> R<X> {
         E::ClassLit(t) => X::Of(sc.ty(t)),
     })
 }
-/// Whether this is `mage.abilities` or the like.
-fn package(x: &X) -> bool {
+/// The package, if this is `mage.abilities` or the like.
+fn package(x: &X) -> Option<String> {
     match x {
-        X::Get(on, n) if **on == X::var("this") => ["mage", "java", "convoke"].contains(&n.as_str()),
-        X::Get(on, _) => package(on),
-        _ => false,
+        X::Get(on, n) if **on == X::var("this") => ["mage", "java", "convoke"].contains(&n.as_str()).then(|| n.clone()),
+        X::Get(on, n) => Some(format!("{}.{n}", package(on)?)),
+        _ => None,
     }
 }
 fn exprs(v: &[Expr], sc: &mut Scope) -> R<Vec<X>> {

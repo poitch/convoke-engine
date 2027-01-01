@@ -1,6 +1,7 @@
 //! From the tree back to Java, for as long as the rules are in Java.
 use super::card::{Card, Copy, Part};
 use super::lib::Lib;
+use super::read::Inner;
 use super::tree::*;
 use super::words::{java_name, own, shared, Words};
 use std::collections::BTreeSet;
@@ -53,6 +54,8 @@ struct Java<'a> {
     cards: BTreeSet<String>,
     lib: Option<&'a Lib>,
     parts: &'a [Part],
+    /// What the class that is written has from what it is built on, where a name by itself means that.
+    near: Inner,
     /// What could not be said, the last of it.
     wrong: Option<String>,
 }
@@ -66,7 +69,7 @@ const ELSEWHERE: &[&str] = &["org.apache.log4j.Logger", "java.io.Serializable", 
 
 impl<'a> Java<'a> {
     fn of(card: &'a str, parts: &'a [Part]) -> Java<'a> {
-        Java { card, spare: vec![], n: 0, used: BTreeSet::new(), cards: BTreeSet::new(), lib: None, parts, wrong: None }
+        Java { card, spare: vec![], n: 0, used: BTreeSet::new(), cards: BTreeSet::new(), lib: None, parts, near: Inner::new(), wrong: None }
     }
     fn name(&mut self, c: &str) -> String {
         if let Some(rest) = c.strip_prefix("part0") {
@@ -76,6 +79,12 @@ impl<'a> Java<'a> {
             return format!("{}{}", self.card, c.replacen('p', "P", 1));
         }
         let outer = c.split(['.', '[']).next().unwrap_or(c);
+        if self.near.contains_key(outer) {
+            match self.lib.and_then(|l| l.full(outer)) {
+                Some(full) => return c.replacen(outer, &full, 1),
+                None => self.wrong = Some(format!("{outer} is something else in a class that is built on one with a {outer}")),
+            }
+        }
         if outer.starts_with(|c: char| c.is_ascii_uppercase()) {
             self.used.insert(outer.into());
         }
@@ -91,6 +100,9 @@ impl<'a> Java<'a> {
         }
         let on = if known.as_ref().is_some_and(|k| k.0.kind == crate::java::ast::Kind::Interface) { "implements" } else { "extends" };
         let copied = lib.copies(base, &p.also);
+        // What it is built on is said outside of it, where what it has from there is not known.
+        self.near.clear();
+        let near = std::iter::once(base).chain(&p.also).flat_map(|c| lib.left(c)).collect();
         let base = self.name(base);
         let also: Vec<String> = p.also.iter().map(|a| self.name(a)).collect();
         let base = match (on, also.is_empty()) {
@@ -98,6 +110,7 @@ impl<'a> Java<'a> {
             ("extends", _) => format!("{base} implements {}", also.join(", ")),
             _ => format!("{base}, {}", also.join(", ")),
         };
+        self.near = near;
         let mut body = String::new();
         writeln!(out, "{} {name} {on} {base} {{", if p.single { "enum" } else if is_card { "public final class" } else { "class" }).unwrap();
         if p.single {
@@ -198,7 +211,7 @@ impl<'a> Java<'a> {
     /// that are called there: with `any`, all that they have, since XMage's classes call some of them too.
     fn needs(&self, x: &X, any: bool) -> BTreeSet<String> {
         let (mut all, mut left) = (BTreeSet::new(), vec![x.clone()]);
-        let body = |m: &super::card::Method| X::Fn(vec![], m.body.clone());
+        let body = |b: &Vec<St>| X::Fn(vec![], b.clone());
         while let Some(x) = left.pop() {
             x.walk(&mut |x| {
                 let (X::New(n, _) | X::Var(n) | X::Call(_, n, _)) = x else { return };
@@ -206,14 +219,17 @@ impl<'a> Java<'a> {
                     return;
                 }
                 if let X::Call(..) = x {
-                    return left.extend(self.parts.iter().flat_map(|p| &p.methods).filter(|m| m.own.is_some() && m.word == *n).map(body));
+                    return left.extend(self.parts.iter().flat_map(|p| &p.methods).filter(|m| m.own.is_some() && m.word == *n).map(|m| body(&m.body)));
                 }
                 // Not the card itself, which is not made for this.
                 if let Some(p) = self.parts.iter().find(|p| p.name == *n) {
                     if any {
-                        left.extend(p.methods.iter().map(body));
+                        left.extend(p.methods.iter().map(|m| body(&m.body)));
+                        if let Copy::From(b) | Copy::Own(b) = &p.copy {
+                            left.push(body(b));
+                        }
                     }
-                    left.extend(p.fields.iter().filter_map(|f| f.first.clone()).chain([p.make.clone(), X::Fn(vec![], p.begin.clone())]));
+                    left.extend(p.fields.iter().filter_map(|f| f.first.clone()).chain([p.make.clone(), body(&p.begin)]));
                     left.extend(p.lets.iter().map(|l| l.1.clone()).chain(p.mods.iter().cloned()));
                 }
             });

@@ -10,6 +10,7 @@ pub mod m {
     pub const FINAL: u16 = 16;
     pub const TRANSIENT: u16 = 32;
     pub const PUBLIC: u16 = 64;
+    pub const PROTECTED: u16 = 128;
 }
 
 /// A type name with its generic arguments dropped. `name` may be dotted.

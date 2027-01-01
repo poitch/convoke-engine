@@ -731,8 +731,11 @@ fn convert(args: &[String]) -> Result<(), String> {
     // Before all the work, and not when half of it is written.
     out.iter().chain(f.has("--add").then_some(&dir)).try_for_each(|d| has_room(d))?;
     // Every card is looked at by itself.
-    let each = |to: &(dyn Fn(&str, &str) + Sync)| {
+    let each = |wants: &(dyn Fn(&str) -> bool + Sync), to: &(dyn Fn(&str, &str) + Sync)| {
         on_threads(&files, &|(c, p)| {
+            if !wants(c) {
+                return;
+            }
             if talk().trace {
                 eprintln!("{c}");
             }
@@ -747,7 +750,7 @@ fn convert(args: &[String]) -> Result<(), String> {
     }
     let table = words::keep(tool::words(&lib, &first, &more)?);
     let done = std::sync::Mutex::new(BTreeMap::new());
-    each(&|c, src| {
+    each(&|_| true, &|c, src| {
         let one = tool::one(&lib, table, c, src);
         done.lock().unwrap().insert(c.to_string(), one);
     });

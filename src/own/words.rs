@@ -3,7 +3,7 @@ use super::lib::{Lib, Names};
 use super::read;
 use super::tree::*;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sort {
@@ -62,11 +62,22 @@ pub struct Words {
     pub types: Vec<(String, String)>,
     pub ons: Vec<On>,
     lib: Option<Arc<Lib>>,
-    /// If anything is to go on without its word: what had none.
-    pub lacks: Option<Mutex<Vec<X>>>,
+    /// Whether anything is to go on without its word. What had none is in `LACKS` then.
+    pub lacks: bool,
     text: String,
 }
 
+thread_local! {
+    /// What the card that this thread looks at has no word for.
+    static LACKS: std::cell::RefCell<Vec<X>> = Default::default();
+}
+pub fn lacks(x: X) {
+    LACKS.with_borrow_mut(|all| all.push(x));
+}
+/// All of that, and from then on it is about another card.
+pub fn lacked() -> Vec<X> {
+    LACKS.take()
+}
 static TABLE: OnceLock<Words> = OnceLock::new();
 /// Makes these the table, if nothing has asked for it so far.
 pub fn keep(w: Words) -> &'static Words {
@@ -161,7 +172,7 @@ impl Words {
                         _ => return Err(wrong("no such kind of row")),
                     };
                     let (word, params) = signature(left).map_err(|e| wrong(&e))?;
-                    let java = read::expr(&crate::java::parse::single(right).map_err(|e| wrong(&e))?, &mut read::Scope::new(Arc::new(Names::default()))).map_err(|e| wrong(&e))?;
+                    let java = read::expr(&crate::java::parse::single(right).map_err(|e| wrong(&e))?, &mut read::Scope::new(Arc::new(Names::default()), None)).map_err(|e| wrong(&e))?;
                     let java = w.holes(java).map_err(|e| wrong(&e))?;
                     let i = w.rows.len();
                     let space = match sort {
@@ -230,8 +241,10 @@ impl Words {
     }
     /// Notes that there is no word for this, if it goes on without one.
     fn missing(&self, x: &X) -> R<()> {
-        let Some(all) = &self.lacks else { return Err(format!("no word for {}", super::java::brief(x))) };
-        all.lock().unwrap().push(x.clone());
+        if !self.lacks {
+            return Err(format!("no word for {}", super::java::brief(x)));
+        }
+        lacks(x.clone());
         Ok(())
     }
     fn lack(&self, x: X) -> R<X> {

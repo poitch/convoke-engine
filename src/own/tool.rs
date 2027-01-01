@@ -4,11 +4,12 @@ use super::words::Words;
 use super::{card, java, propose, text};
 use super::Definitions;
 use crate::own::tree::R;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// Gives something the class and XMage's Java of every card, one after another or many at once.
-pub type Cards<'a> = dyn Fn(&(dyn Fn(&str, &str) + Sync)) + 'a;
+/// Gives something the class and XMage's Java of every card that it wants, one after another or many at once.
+pub type Cards<'a> = dyn Fn(&(dyn Fn(&str) -> bool + Sync), &(dyn Fn(&str, &str) + Sync)) + 'a;
 
 /// These two files of words, to find words for the cards of this library.
 pub fn words(lib: &Arc<Lib>, first: &str, more: &str) -> R<Words> {
@@ -20,18 +21,27 @@ pub fn add(lib: &Arc<Lib>, first: &str, more: &str, cards: &Cards) -> R<(String,
     let mut more = more.to_string();
     // New words are said with more of them, but that soon ends.
     let mut last = vec![];
+    // A card that had a word for everything still has it with more of them.
+    let mut left: Option<HashSet<String>> = None;
     for _ in 0..9 {
         let mut table = words(lib, first, &more)?;
-        table.lacks = Some(Default::default());
-        let needs = Mutex::new(propose::Needs::default());
-        cards(&|class, src| {
+        table.lacks = true;
+        let needs = Mutex::new((propose::Needs::default(), HashSet::new()));
+        cards(&|class| left.as_ref().is_none_or(|l| l.contains(class)), &|class, src| {
             // One that cannot be mended needs no words.
             let Ok(src) = mended(class, src) else { return };
+            let (lacks, all) = card::lacks(lib, &table, &src);
+            if all && lacks.is_empty() {
+                return;
+            }
             let mut its = propose::Needs::default();
-            card::lacks(lib, &table, &src).iter().for_each(|x| its.add(lib, x));
-            needs.lock().unwrap().join(its);
+            lacks.iter().for_each(|x| its.add(lib, x));
+            let mut needs = needs.lock().unwrap();
+            needs.0.join(its);
+            needs.1.insert(class.to_string());
         });
-        let needs = needs.into_inner().unwrap();
+        let (needs, again) = needs.into_inner().unwrap();
+        left = Some(again);
         let not = needs.not.iter().cloned().collect();
         let rows = needs.rows(lib, &table);
         if rows.is_empty() {

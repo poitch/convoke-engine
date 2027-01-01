@@ -200,10 +200,11 @@ impl P {
                 s::abstract_ => m::ABSTRACT,
                 s::public => m::PUBLIC,
                 s::private => m::PRIVATE,
+                s::protected => m::PROTECTED,
                 s::final_ => m::FINAL,
                 s::transient => m::TRANSIENT,
                 s::default if !self.isn(1, ":") => m::DEFAULT,
-                s::protected | s::synchronized | s::volatile | s::native | s::strictfp => 0,
+                s::synchronized | s::volatile | s::native | s::strictfp => 0,
                 _ => return Ok(out),
             };
             if n == s::synchronized && self.isn(1, "(") {
