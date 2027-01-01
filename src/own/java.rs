@@ -60,7 +60,8 @@ const JAVAS_CLASSES: &[&str] = &["Object", "String", "Integer", "Boolean", "Math
     "Iterator", "LinkedHashMap", "LinkedList", "TreeMap", "TreeSet", "EnumSet", "EnumMap", "Comparator", "Locale", "Queue", "Deque", "ArrayDeque", "Random", "Function", "BiFunction", "Predicate", "BiPredicate",
     "Supplier", "Consumer", "BiConsumer", "UnaryOperator", "BinaryOperator", "ToIntFunction", "StringBuilder", "Character", "Long", "Double", "Number", "Iterable", "Comparable", "Enum", "Class", "Void", "System", "AbstractMap", "IntSummaryStatistics", "StringTokenizer", "Exception", "RuntimeException", "IllegalStateException", "IllegalArgumentException", "UnsupportedOperationException",
 ];
-/// Classes that are neither Java's own nor XMage's.
+/// Classes that are not XMage's and have to be imported, one by one. Those above need no import: `java.lang` and
+/// the packages that every file brings in whole have them.
 const ELSEWHERE: &[&str] = &["org.apache.log4j.Logger", "java.io.Serializable", "java.util.concurrent.atomic.AtomicInteger", "java.util.concurrent.atomic.AtomicBoolean", "java.util.regex.Pattern", "java.util.regex.Matcher", "java.time.LocalTime", "java.awt.Color", "com.google.common.base.Functions"];
 
 impl<'a> Java<'a> {

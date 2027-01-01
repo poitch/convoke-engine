@@ -25,7 +25,7 @@ use convoke_engine::vm::host;
 use convoke_engine::vm::program::Program;
 use convoke_engine::vm::run::{Exc, Vm};
 use convoke_engine::vm::value::V;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -699,7 +699,7 @@ fn parse_all(dirs: &[String]) {
 /// Writes our definitions of XMage's cards, or says what they still need a word for. Nothing is written
 /// before all of it is there and, with `--check`, found to be the same cards.
 fn convert(args: &[String]) -> Result<(), String> {
-    use convoke_engine::own::{as_written, definitions_in, lib::Lib, tool, words, Definitions};
+    use convoke_engine::own::{as_written, definitions_in, lib::{on_threads, Lib}, tool, words, Definitions};
     let f = Flags::new(args, &["--words", "--out"], &["--add", "--again", "--java", "--check", "--quiet"]);
     let out = f.text("--out").map(PathBuf::from);
     // Those that are there already, for `--again`.
@@ -751,29 +751,34 @@ fn convert(args: &[String]) -> Result<(), String> {
         let one = tool::one(&lib, table, c, src);
         done.lock().unwrap().insert(c.to_string(), one);
     });
-    let mut good = Definitions::default();
+    let (mut good, mut constants) = (Definitions::default(), HashMap::new());
     let done = done.into_inner().unwrap();
     for (c, r) in &done {
         match r {
             Err(e) => println!("! {c}: {e}"),
-            Ok((def, java)) => {
+            Ok(one) => {
                 if !f.has("--quiet") {
-                    println!("== {c}\n{def}");
+                    println!("== {c}\n{}", one.definition);
                 }
                 if f.has("--java") {
-                    println!("{java}");
+                    println!("{}", one.java);
                 }
-                good.insert(intern(c), def.clone().into());
+                good.insert(intern(c), one.definition.clone().into());
+                constants.insert(c.as_str(), one.constants.as_slice());
             }
         }
     }
     println!("{} of {} cards", good.len(), files.len());
+    let writes = out.is_some() || f.has("--add");
+    // Whoever asked for one by its name has to hear that it is not there.
+    if let Some((c, _)) = done.iter().find(|(c, r)| r.is_err() && f.names.iter().any(|n| is(c, n))) {
+        return Err(format!("{c} cannot be converted{}", if writes { ", so nothing was written" } else { "" }));
+    }
     if good.is_empty() {
         return Err("there is nothing to show for it".into());
     }
-    let writes = out.is_some() || f.has("--add");
     if f.has("--check") && writes {
-        compare(&prog, good.clone()).map_err(|e| format!("{e}, so nothing was written"))?;
+        compare(&prog, good.clone(), &constants).map_err(|e| format!("{e}, so nothing was written"))?;
     }
     // The words first: with more of them than are used nothing is wrong.
     if more != was {
@@ -781,7 +786,7 @@ fn convert(args: &[String]) -> Result<(), String> {
     }
     if let Some(out) = &out {
         let none = gone.into_iter().inspect(|c| println!("XMage has no {c} any more")).map(|c| (c, None));
-        for (c, def) in done.iter().map(|(c, r)| (c, r.as_ref().ok().map(|r| r.0.as_str()))).chain(none) {
+        for (c, def) in done.iter().map(|(c, r)| (c, r.as_ref().ok().map(|r| r.definition.as_str()))).chain(none) {
             if tool::keep(out, c, def)? {
                 println!("the definition of {c} is gone from {}", out.display());
             }
@@ -794,46 +799,38 @@ fn convert(args: &[String]) -> Result<(), String> {
     played.retain(|c, _| f.names.is_empty() || f.names.iter().any(|n| is(c.str(), n)));
     let behind = tool::behind(&played, &good);
     behind.iter().for_each(|b| println!("! {b}"));
-    let same = if writes { Ok(()) } else { compare(&prog, good) };
+    let same = if writes { Ok(()) } else { compare(&prog, good, &constants) };
     if behind.is_empty() {
         return same;
     }
     same.err().iter().for_each(|e| println!("{e}"));
     Err(format!("{} of the definitions that are played have to be written again", behind.len()))
 }
-/// Does this with each of them, several at a time.
-fn on_threads<T: Sync>(all: &[T], to: &(dyn Fn(&T) + Sync)) {
-    let next = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..4 {
-            let work = || while let Some(x) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
-                to(x);
-            };
-            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, work).unwrap();
-        }
-    });
-}
-/// Builds cards from XMage's Java and from our definitions, and looks whether anything about them differs.
-fn compare(theirs: &Arc<Program>, own: convoke_engine::own::Definitions) -> Result<(), String> {
-    use convoke_engine::own::same::look;
+/// Builds cards from XMage's Java and from our definitions, and looks whether anything about them differs, or
+/// about the constants that they share. Those are at `constants` in XMage's.
+fn compare(theirs: &Arc<Program>, own: convoke_engine::own::Definitions, constants: &HashMap<&str, &[(String, String)]>) -> Result<(), String> {
+    use convoke_engine::own::{lib::on_threads, same};
     let mut names: Vec<_> = own.keys().map(|k| k.str()).collect();
     names.sort();
     let ours = Program::with(&roots(), own);
     let bad = std::sync::Mutex::new(vec![]);
     on_threads(&names, &|name| {
         // Each begins with nothing there, or a long run would fill the memory.
-        let one = |prog: &Arc<Program>| {
+        let one = |prog: &Arc<Program>, constants: &[(String, String)]| {
             let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut vm = builder(prog);
                 let card = made(&mut vm, name).map_err(|e| vm.describe(&e))?;
-                look(&mut vm, name, &card)
+                same::look(&mut vm, name, &card, constants)
             }));
             made.unwrap_or_else(|e| Err(panicked(e)))
         };
-        let how = match (one(theirs), one(&ours)) {
-            (Ok(a), Ok(b)) => a.differs(&b).map(|how| {
+        let package = name.rsplit_once('.').map_or("", |n| n.0);
+        let there: Vec<_> = constants[name].iter().map(|(c, n)| (format!("{package}.{c}"), n.clone())).collect();
+        let here: Vec<_> = (1..=there.len()).map(|i| (name.to_string(), format!("shared{i}"))).collect();
+        let how = match (one(theirs, &there), one(&ours, &here)) {
+            (Ok(a), Ok(b)) => same::differs(&a, &b).map(|how| {
                 if talk().trace {
-                    eprintln!("== {name}, XMage's\n{}\n== {name}, ours\n{}", a.text, b.text);
+                    eprintln!("== {name}, XMage's\n{a}\n== {name}, ours\n{b}");
                 }
                 format!("is another card. XMage's and ours: {how}")
             }),

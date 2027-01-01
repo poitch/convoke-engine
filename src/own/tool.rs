@@ -80,10 +80,18 @@ pub fn behind(played: &Definitions, now: &Definitions) -> Vec<String> {
     out
 }
 
-/// The definition of a card by XMage's Java, and the Java that this stands for. It has been read back by then,
-/// and was the same.
-pub fn one(lib: &Lib, w: &Words, class: &str, src: &str) -> R<(String, String)> {
-    let mut card = card::convert(lib, w, &mended(class, src)?)?;
+/// What comes of a card of XMage's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct One {
+    pub definition: String,
+    /// The Java that this stands for.
+    pub java: String,
+    /// Where XMage's Java has `shared1`, `shared2`...
+    pub constants: card::Constants,
+}
+/// The definition of a card by XMage's Java. It has been read back by then, and was the same.
+pub fn one(lib: &Lib, w: &Words, class: &str, src: &str) -> R<One> {
+    let (mut card, constants) = card::convert(lib, w, &mended(class, src)?)?;
     card.mended = crate::vm::ours::mark(class);
     let out = text::write(w, &card);
     let again = text::read(w, &out).map_err(|e| format!("cannot be read back: {e}"))?;
@@ -91,5 +99,5 @@ pub fn one(lib: &Lib, w: &Words, class: &str, src: &str) -> R<(String, String)> 
         return Err(format!("read back it is another card: {}", card::differs(&card, &again)));
     }
     let java = java::file(lib, w, class, &card.java(w)?)?;
-    Ok((out, java))
+    Ok(One { definition: out, java, constants })
 }

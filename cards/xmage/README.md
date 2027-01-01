@@ -23,8 +23,9 @@ card([creature], {4}{U})
   `on apply` and the like are what the rules call.
 - In those, names are `a`, `b`, `c` in the order they come up, whatever XMage calls them. `my1`, `my2` are what a
   part remembers, in the order XMage has them. A method that only the card has keeps XMage's name: `my_twice`.
-- `shared1` is there once for all copies of the card, as in XMage's Java: a filter that the card's own code looks
-  for something with, or an id by which two of its lines know each other.
+- `shared1` is there once for all copies of the card, as in XMage's Java: a filter, for instance, or an id by which
+  two of its lines know each other.
+- `making` stands over lines that are carried out one after the other, as where one asks what came of another.
 - `itself` is the thing that the line is about.
 - `mended` at the end stands for what the engine changes in XMage's Java of the card, and the definition has that.
   Once the engine changes something else there, it plays XMage's Java until the definition is written again.
@@ -44,8 +45,8 @@ scripts/convert MyrBattlesphere                # keep it here: the next build pl
 scripts/convert                                # write all that are here again
 ```
 
-`scripts/convert` compares every card with XMage's before it writes anything. If one is another card, all of them
-stay as they were.
+`scripts/convert` compares every card with XMage's before it writes anything. If one is another card, or one that
+you name cannot be converted, all of them stay as they were.
 
 After a move to another version of XMage, or another word, the ones here have to be written again. Until then
 `scripts/run convert --check --quiet` names those that fell behind. A game that was going on may not come back
@@ -58,7 +59,7 @@ give the same text. A method of the card's own by another name does not, nor do 
 word, once there, stays. From XMage of November 17 to that of December 26, 2026, 574 cards had other Java and 568
 definitions changed, 3 of them since something that the card is made of did.
 
-It converts 32,807 of XMage's 32,891 cards, and says of each of the other 84 why not. Often that is an enum
+It converts 32,802 of XMage's 32,891 cards, and says of each of the other 89 why not. Often that is an enum
 with more than one value; others have several constructors, or share a class with another card.
 
 To play the definitions in some other directory, name it in `OWN_CARDS`. An empty directory plays all

@@ -5,9 +5,9 @@
 #   scripts/convert MyrBattlesphere     and this one
 #
 # It makes up the words that are missing, and compares each card with XMage's. If one is another card, all of
-# them stay as they were, and so they do if none can be converted. If only some cannot be any more, or XMage
-# has no such card any more, their definitions go, and the engine plays XMage's Java. In the end it builds the
-# engine with the new ones.
+# them stay as they were, and so they do if one that is named cannot be converted, or none at all. If some that
+# were there cannot be any more, or XMage has no such card any more, their definitions go, and the engine plays
+# XMage's Java. In the end it builds the engine with the new ones.
 #
 # The new ones are made from a copy of cards/ in a directory of its own, where no other script that copies a
 # tree to the build host touches them, and come here only once all of them are there.

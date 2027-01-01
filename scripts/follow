@@ -77,7 +77,12 @@ export XMAGE_SRC="$NEXT"
 # one is played from XMage's Java.
 rm -rf "${OUT:?}/words"
 cp -R cards "$OUT/words"
-"$E" convert --again --quiet --out "$OUT/words/xmage" > "$OUT/again.txt" 2>&1 || cat "$OUT/again.txt" >&2
+# If there are no new ones, all cards are, and none from a definition that was made for the other version.
+"$E" convert --again --quiet --out "$OUT/words/xmage" > "$OUT/again.txt" 2>&1 || {
+    cat "$OUT/again.txt" >&2
+    rm -rf "${OUT:?}/words/xmage"
+    mkdir "$OUT/words/xmage"
+}
 # Each has its own process, so a crash in one is a line in the report and not the end of it.
 OWN_CARDS="$OUT/words/xmage" "$E" cards > "$OUT/build.txt" 2>&1 &
 { "$E" natives --against natives.txt; } > "$OUT/natives.txt" 2>&1 &

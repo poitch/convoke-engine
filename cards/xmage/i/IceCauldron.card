@@ -1,5 +1,5 @@
 card([artifact], {4})
-  ability(activated_if(part1(), pay({X}), has_counters(charge, equal_to, 0)))
+  ability(activated_if(part1(), pay({X}), shared1))
     cost(tap)
     effect(put_counters(one_counter(charge)))
     effect(part2())
@@ -14,7 +14,7 @@ part1 = once(benefit)
     if a != nothing and b != nothing
       if a.hand().is_empty()
         give yes
-      c: card_target = target_card(zone: hand, what: shared1)
+      c: card_target = target_card(zone: hand, what: shared2)
       c.no_target()
       d: card = nothing
       if a.choose(benefit, c, source, game)
@@ -89,5 +89,7 @@ part6(a: card) = condition
       give a != nothing and a.same_as(my1)
     give no
 
-shared1 = cards_called("nonland card")
+shared1 = has_counters(charge, equal_to, 0)
+
+shared2 = cards_called("nonland card")
   has(not_that(of_type(land)))

@@ -5,7 +5,7 @@ use crate::java::sym::{intern, Sym};
 use crate::vm::program::Class;
 use crate::vm::run::Vm;
 use crate::vm::value::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write;
 
 struct Look<'a> {
@@ -13,25 +13,14 @@ struct Look<'a> {
     /// What the name of the card's class and of those it brings along begin with.
     card: String,
     own: Vec<Cls>,
-    ids: HashMap<u32, usize>,
-    path: Vec<H>,
-    times: BTreeMap<H, usize>,
+    ids: HashMap<String, usize>,
+    /// What was seen already, by when it was.
+    seen: HashMap<H, usize>,
     text: String,
 }
-/// A text that has the number of something in it is the same with another number.
-fn without_ids(mut s: String) -> String {
-    const LONG: usize = 36;
-    let id = |t: &str| t.bytes().enumerate().all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() });
-    let mut i = 0;
-    while i + LONG <= s.len() {
-        if s.get(i..i + LONG).is_some_and(id) {
-            s.replace_range(i..i + LONG, "ID");
-        }
-        i += 1;
-    }
-    // Something without a text of its own is told by where it is in memory: `Value@12`.
-    let mut out = String::new();
-    let mut left = s.as_str();
+/// Something without a text of its own is told by where it is in memory: `Value@12`.
+fn without_places(s: &str) -> String {
+    let (mut out, mut left) = (String::new(), s);
     while let Some(at) = left.find('@') {
         out += &left[..=at];
         left = left[at + 1..].trim_start_matches(|c: char| c.is_ascii_digit());
@@ -40,7 +29,7 @@ fn without_ids(mut s: String) -> String {
 }
 impl<'a> Look<'a> {
     fn new(vm: &'a Vm, class: &str) -> Look<'a> {
-        Look { vm, card: class.rsplit_once('.').map_or(class, |c| c.0).to_string() + ".", own: vec![], ids: HashMap::new(), path: vec![], times: BTreeMap::new(), text: String::new() }
+        Look { vm, card: class.rsplit_once('.').map_or(class, |c| c.0).to_string() + ".", own: vec![], ids: HashMap::new(), seen: HashMap::new(), text: String::new() }
     }
     fn class(&mut self, c: Cls) -> String {
         let full = self.vm.prog.name(c);
@@ -53,12 +42,34 @@ impl<'a> Look<'a> {
         });
         format!("own{i}")
     }
+    /// An id is another one each time. What can be told is where it comes up again.
+    fn id(&mut self, text: &str) -> String {
+        let n = self.ids.len();
+        format!("id{}", self.ids.entry(text.into()).or_insert(n))
+    }
+    /// The same for those in a text.
+    fn with_ids(&mut self, s: &str) -> String {
+        const LONG: usize = 36;
+        let is = |t: &str| t.bytes().enumerate().all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() });
+        let (mut out, mut from, mut i) = (String::new(), 0, 0);
+        while i + LONG <= s.len() {
+            match s.get(i..i + LONG).filter(|t| is(t)) {
+                Some(t) => {
+                    out += &s[from..i];
+                    out += &self.id(t);
+                    i += LONG;
+                    from = i;
+                }
+                None => i += 1,
+            }
+        }
+        without_places(&(out + &s[from..]))
+    }
     fn see(&mut self, v: &V, deep: usize) {
         match v {
             V::Id(i) => {
-                let n = self.ids.len();
-                let n = *self.ids.entry(*i).or_insert(n);
-                write!(self.text, "id{n}").unwrap();
+                let id = self.id(&self.vm.id_text(*i));
+                self.text += &id;
             }
             V::Obj(h) => self.object(*h, deep),
             V::Fun(f) => {
@@ -78,17 +89,19 @@ impl<'a> Look<'a> {
                 self.text += &c;
             }
             V::Dbl(d) => write!(self.text, "{d:?}").unwrap(),
-            v => self.text += &without_ids(format!("{v:?}")),
+            v => {
+                let said = self.with_ids(&format!("{v:?}"));
+                self.text += &said;
+            }
         }
     }
     fn object(&mut self, h: H, deep: usize) {
-        *self.times.entry(h).or_default() += 1;
-        // What holds itself is told by how far up it is.
-        if let Some(at) = self.path.iter().rposition(|p| *p == h) {
-            write!(self.text, "up{}", self.path.len() - at).unwrap();
+        // One thing in several places is not as many that are alike.
+        if let Some(n) = self.seen.get(&h) {
+            write!(self.text, "the same as {n}").unwrap();
             return;
         }
-        self.path.push(h);
+        self.seen.insert(h, self.seen.len());
         let o = self.vm.heap.get(h).clone();
         let k: &Class = self.vm.prog.class(o.cls);
         let name = self.class(o.cls);
@@ -121,51 +134,38 @@ impl<'a> Look<'a> {
             self.text += "\n";
         });
         if let Base::Sb(s) = &o.base {
-            writeln!(self.text, "{pad}{s:?}").unwrap();
+            let s = self.with_ids(&format!("{s:?}"));
+            writeln!(self.text, "{pad}{s}").unwrap();
         }
         write!(self.text, "{}}}", "  ".repeat(deep)).unwrap();
-        self.path.pop();
-    }
-    /// What is there once and held in several places, by class, and which classes the constants of the
-    /// card's own are of. Our definitions say what those are wherever they are used.
-    fn shared(&mut self) -> [BTreeSet<String>; 2] {
-        let (mut constant, mut open): (HashSet<H>, Vec<H>) = Default::default();
-        for c in &self.own {
-            if let Some(Some(all)) = self.vm.heap.statics.get(self.vm.prog.class(*c).place as usize) {
-                all.iter().for_each(|v| v.refs(&mut |h| open.push(h)));
-            }
-        }
-        while let Some(h) = open.pop() {
-            if constant.insert(h) {
-                self.vm.heap.get(h).refs(&mut |h| open.push(h));
-            }
-        }
-        let held: Vec<H> = self.times.iter().filter(|(_, n)| **n > 1).map(|(h, _)| *h).collect();
-        [held, constant.into_iter().collect()].map(|v| v.into_iter().map(|h| self.class(self.vm.heap.get(h).cls)).collect())
     }
 }
-pub struct Seen {
-    pub text: String,
-    shared: [BTreeSet<String>; 2],
-}
-impl Seen {
-    /// Where another one differs first, if it does.
-    pub fn differs(&self, o: &Seen) -> Option<String> {
-        if let Some((a, b)) = self.text.lines().zip(o.text.lines()).find(|(a, b)| a != b) {
-            return Some(format!("{} and {}", a.trim(), b.trim()));
+/// Where two cards differ first, if they do.
+pub fn differs(a: &str, b: &str) -> Option<String> {
+    let (mut a, mut b) = (a.lines(), b.lines());
+    loop {
+        match (a.next(), b.next()) {
+            (None, None) => return None,
+            (a, b) if a != b => return Some(format!("{} and {}", a.unwrap_or("nothing").trim(), b.unwrap_or("nothing").trim())),
+            _ => {}
         }
-        let held = |s: &Seen| -> BTreeSet<String> { s.shared[0].iter().filter(|c| !self.shared[1].contains(*c) && !o.shared[1].contains(*c)).cloned().collect() };
-        let (a, b) = (held(self), held(o));
-        (a != b).then(|| format!("held in several places: {:?} and {:?}", &a - &b, &b - &a))
     }
 }
-/// A card and its copy, taken apart.
-pub fn look(vm: &mut Vm, class: &str, card: &V) -> Result<Seen, String> {
+/// A card, its copy, and the constants of its classes, each by its class and its name: all of it taken apart.
+/// What only happens in a game is not in there: what a function or a method does, and what is made there.
+pub fn look(vm: &mut Vm, class: &str, card: &V, constants: &[(String, String)]) -> Result<String, String> {
     let copy = vm.call(card, intern("copy"), &[]).map_err(|e| vm.describe(&e))?;
+    let mut all = vec![("".to_string(), card.clone()), ("copy: ".into(), copy)];
+    for (i, (class, name)) in constants.iter().enumerate() {
+        let c = vm.prog.find_str(class).ok_or(format!("there is no class {class}"))?;
+        let at = vm.class(c).statics.get(&intern(name)).ok_or(format!("{class} has no {name}"))?.0;
+        all.push((format!("constant {}: ", i + 1), vm.get_static(c, at).map_err(|e| vm.describe(&e))?));
+    }
     let mut l = Look::new(vm, class);
-    l.see(card, 0);
-    l.text += "\ncopy: ";
-    l.see(&copy, 0);
-    let shared = l.shared();
-    Ok(Seen { text: l.text, shared })
+    for (what, v) in &all {
+        l.text += what;
+        l.see(v, 0);
+        l.text += "\n";
+    }
+    Ok(l.text)
 }

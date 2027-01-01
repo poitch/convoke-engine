@@ -10,6 +10,18 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// Does this with each of them, several at a time.
+pub fn on_threads<T: Sync>(all: &[T], to: &(dyn Fn(&T) + Sync)) {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let work = || while let Some(x) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+                to(x);
+            };
+            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, work).unwrap();
+        }
+    });
+}
 /// Which names a file knows from elsewhere.
 #[derive(Default, Debug)]
 pub struct Names {
@@ -108,8 +120,6 @@ pub struct Lib {
     /// Methods that give back what they were called on, by name and number.
     fluent: OnceLock<HashSet<(String, usize)>>,
 }
-/// Kinds of constants of which nobody can tell one from another like it.
-pub const ALIKE: &[&str] = &["Filter", "Condition", "DynamicValue", "Hint", "Predicate"];
 /// Where a method that is called on something unknown is looked for first.
 const PLACES: &[&str] = &["Player", "Game", "Ability", "Card", "Permanent", "MageObject", "GameEvent", "Effect", "Target", "Filter", "FilterPermanent", "FilterCard", "Cards", "Library", "Mana", "Spell", "GameState", "Combat", "TargetPointer", "Mode", "Modes", "Counters", "Cost", "Costs", "Watcher"];
 /// Whether a constructor makes a copy of another one of its class.
@@ -117,7 +127,8 @@ fn copies(class: &ClassDecl, m: &Method) -> bool {
     matches!(&m.params[..], [(_, t)] if t.name == class.name)
 }
 impl Lib {
-    /// Everything but the cards: those are read one at a time and know nothing of each other.
+    /// The cards are kept apart from the other classes, and nothing finds them among those: most of them are known
+    /// to no one else, and one that is not stays with XMage's Java (`lends`).
     pub fn new(p: &Program) -> Lib {
         let mut files: HashMap<String, Vec<(String, PathBuf)>> = HashMap::new();
         let mut cards = BTreeMap::new();
@@ -159,18 +170,10 @@ impl Lib {
     pub fn lends(&self, card: &str) -> bool {
         self.lent.get_or_init(|| {
             let cards: Vec<(&String, &PathBuf)> = self.cards.iter().map(|(n, c)| (n, &c.1)).collect();
-            let next = AtomicUsize::new(0);
             let seen = Mutex::new(vec![]);
-            let work = || {
-                while let Some((name, path)) = cards.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let one = Speaks::of(&disk::there(path));
-                    seen.lock().unwrap().extend(one.map(|s| (*name, path.parent(), s)));
-                }
-            };
-            std::thread::scope(|s| {
-                for _ in 0..4 {
-                    s.spawn(&work);
-                }
+            on_threads(&cards, &|(name, path)| {
+                let one = Speaks::of(&disk::there(path));
+                seen.lock().unwrap().extend(one.map(|s| (*name, path.parent(), s)));
             });
             let seen = seen.into_inner().unwrap();
             let letter = |p: &Option<&std::path::Path>| p.and_then(|p| p.file_name()).and_then(|n| n.to_str()).map(intern).unwrap_or(intern(""));
@@ -212,7 +215,7 @@ impl Lib {
         self.seen.lock().unwrap().insert(name.into(), found.clone());
         found
     }
-    /// What a class is, besides itself: what it extends and implements, and those in turn.
+    /// What a class extends and implements itself. What those do in turn is for whoever asks to go on to.
     fn supers(&self, name: &str) -> Vec<String> {
         let Some(k) = self.class(name) else { return vec![] };
         k.0.ext.iter().chain(&k.0.imps).map(|t| k.1.class(t.name.str())).collect()
@@ -403,7 +406,14 @@ impl Lib {
     }
     /// The constructor that `new class(args)` calls, if there is no doubt about it.
     fn constructor<'a>(&self, k: &'a Known, args: &[X], own: &BTreeMap<String, String>) -> Option<&'a Method> {
-        let kinds: Vec<Option<String>> = args.iter().map(|a| self.type_of(a, own)).collect();
+        // What a class of the card's own is built on can be told from others, and the class itself cannot.
+        let known = |mut t: String| {
+            while let Some(on) = own.get(&format!("@{t}")).filter(|on| **on != t) {
+                t = on.clone();
+            }
+            t
+        };
+        let kinds: Vec<Option<String>> = args.iter().map(|a| self.type_of(a, own).map(known)).collect();
         let mut can: Vec<(&Method, bool)> = vec![];
         // What a word is given is never what the class makes a copy of.
         let copies = |m: &Method| matches!(args, [X::Hole(_)]) && copies(&k.0, m);
