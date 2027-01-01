@@ -51,7 +51,7 @@ impl Seen {
                 let X::Class(c) = &**c else { unreachable!() };
                 self.enums.insert(c.clone());
             }
-            X::Call(c, n, v) if **c == X::Class("StaticValue".into()) && n == "get" && matches!(v.as_slice(), [X::Int(_)]) => self.value = true,
+            x if x.number().is_some() => self.value = true,
             X::Int(_) => (self.int, self.other) = (true, true),
             X::New(..) | X::Str(_) | X::Bool(_) => self.other = true,
             _ => {}
@@ -158,6 +158,29 @@ impl Needs {
         to.args.iter().for_each(|(i, a)| seen[*i].see(a));
     }
 
+    /// Takes in what others need.
+    pub fn join(&mut self, o: Needs) {
+        for (key, need) in o.rows {
+            let params = match self.rows.get_mut(&key) {
+                Some(there) => &mut there.params,
+                None => {
+                    self.rows.insert(key, need);
+                    continue;
+                }
+            };
+            for (names, (times, seen)) in need.params {
+                let there = params.entry(names).or_default();
+                there.0 += times;
+                there.1.resize_with(seen.len(), Seen::default);
+                there.1.iter_mut().zip(&seen).for_each(|(a, b)| *a = std::mem::take(a).with(b));
+            }
+        }
+        self.enums.extend(o.enums);
+        self.types.extend(o.types);
+        self.ons.extend(o.ons);
+        self.not.extend(o.not);
+    }
+
     /// The rows, each with a name that nothing else has.
     pub fn rows(self, lib: &Lib, w: &Words) -> Vec<String> {
         let mut names = Taken { w, new: Default::default() };
@@ -252,10 +275,9 @@ impl Needs {
                         k if list && !k.is_empty() => format!("[{k}]"),
                         k => k.into(),
                     };
-                    let usual = all.zip(usual.get(i).cloned().flatten()).and_then(|(w, x)| match x {
-                        X::Call(_, n, v) if kind == "value" && n == "get" => Some(text::say(w, &v[0], "", 0)),
-                        X::Int(_) if kind == "value" => None,
-                        x => Some(text::say(w, &w.say(x).ok()?, &kind, 0)),
+                    let usual = all.zip(usual.get(i).cloned().flatten()).and_then(|(w, x)| match x.number() {
+                        Some(n) if kind == "value" => Some(text::say(w, n, "", 0)),
+                        _ => Some(text::say(w, &w.say(x).ok()?, &kind, 0)),
                     });
                     let kind = if kind.is_empty() { kind } else { format!(": {kind}") };
                     format!("{}{kind}{}", called[i], usual.map_or(String::new(), |u| format!(" = {u}")))

@@ -34,8 +34,6 @@ pub struct Row {
     pub java: X,
     /// The same with a constructor that has more to say, if `java` has one that calls it.
     pub long: Option<X>,
-    /// The same with constructors that have less to say, and what those leave out.
-    pub short: Vec<(X, BTreeMap<String, X>)>,
 }
 #[derive(Clone, Debug)]
 pub struct Enum {
@@ -116,15 +114,14 @@ impl Words {
                 continue;
             }
             let (sort, rest) = line.split_once(' ').ok_or(wrong("one word is no row"))?;
-            let (sort, rest) = match sort {
+            let (at, rest) = match sort {
                 "mod" | "sub" => {
                     let (n, rest) = rest.split_once(' ').ok_or(wrong("no number"))?;
-                    let n = if n == "-" { STAYS } else { n.parse().map_err(|_| wrong("no number"))? };
-                    (if sort == "mod" { "mod" } else { "sub" }, (n, rest))
+                    (if n == "-" { STAYS } else { n.parse().map_err(|_| wrong("no number"))? }, rest)
                 }
-                s => (s, (0, rest)),
+                _ => (0, rest),
             };
-            let (left, right) = halves(rest.1).ok_or(wrong("nothing it stands for"))?;
+            let (left, right) = halves(rest).ok_or(wrong("nothing it stands for"))?;
             match sort {
                 "enum" => {
                     let (java, all) = right.split_once(':').ok_or(wrong("no values"))?;
@@ -159,8 +156,8 @@ impl Words {
                         "make" => Sort::Make,
                         "word" => Sort::Word,
                         "dot" => Sort::Dot,
-                        "mod" => Sort::Mod(rest.0),
-                        "sub" => Sort::Sub(rest.0),
+                        "mod" => Sort::Mod(at),
+                        "sub" => Sort::Sub(at),
                         _ => return Err(wrong("no such kind of row")),
                     };
                     let (word, params) = signature(left).map_err(|e| wrong(&e))?;
@@ -177,7 +174,7 @@ impl Words {
                     }
                     w.by_head.entry(head(&java)).or_default().push(i);
                     let ps = params.iter().map(|(name, kind, _)| Param { name: name.clone(), kind: kind.clone(), usual: None }).collect();
-                    w.rows.push(Row { sort, word, params: ps, java, long: None, short: vec![] });
+                    w.rows.push(Row { sort, word, params: ps, java, long: None });
                     later.extend(params.into_iter().enumerate().filter_map(|(p, (_, _, usual))| usual.map(|u| (i, p, u, n + 1))));
                 }
             }
@@ -202,11 +199,8 @@ impl Words {
                 k => self.java_ty(k).ok(),
             };
             let kinds = self.rows[i].params.iter().filter_map(|p| Some((format!("${}", p.name), kind(p)?))).collect();
-            let long = lib.whole(c, v.clone(), &kinds).ok().filter(|all| all != v).map(|all| X::New(c.clone(), all));
-            let most = if let Some(X::New(_, all)) = &long { all.len() } else { v.len() };
-            let c = c.clone();
+            let long = Some(lib.whole(c, v.clone(), &kinds)).filter(|all| all != v).map(|all| X::New(c.clone(), all));
             self.rows[i].long = long;
-            self.rows[i].short = lib.shorter(&c, most).into_iter().filter_map(|(n, all)| self.shortened(&self.rows[i], &c, n, all)).collect();
         }
         self.lib = Some(lib.clone());
         self
@@ -288,38 +282,23 @@ impl Words {
     pub fn has(&self, x: &X) -> bool {
         self.near(x).any(|r| r.sort == Sort::Word && self.stands(r, x).is_some())
     }
-    /// What a row says with a constructor that takes `n` things and gives `all` to the longest.
-    fn shortened(&self, row: &Row, class: &str, n: usize, all: Vec<X>) -> Option<(X, BTreeMap<String, X>)> {
-        let mut got = self.stands(row, &X::New(class.into(), all))?;
-        let mut args = vec![];
-        for i in 0..n {
-            let of = got.iter().find(|g| *g.1 == X::Hole(format!("#{i}")))?.0.clone();
-            got.remove(&of);
-            args.push(X::Hole(of));
-        }
-        let mut rest = true;
-        got.values().for_each(|x| x.walk(&mut |x| rest &= !matches!(x, X::Hole(_))));
-        rest.then(|| (X::New(class.into(), args), got))
-    }
     /// What a row's word is given if it stands for this.
     fn stands(&self, row: &Row, x: &X) -> Option<BTreeMap<String, X>> {
-        [Some(&row.java), row.long.as_ref()].into_iter().flatten().find_map(|java| {
+        let fits = |java: &X| {
             let mut got = BTreeMap::new();
-            (self.fit(row, java, x, &mut got) && self.means(row, &got)).then_some(got)
-        }).or_else(|| {
-            row.short.iter().find_map(|(java, rest)| {
-                let mut got = BTreeMap::new();
-                self.fit(row, java, x, &mut got).then(|| got.into_iter().chain(rest.clone()).collect())
-            })
-        })
+            self.fit(row, java, x, &mut got).then_some(got)
+        };
+        fits(&row.java).or_else(|| fits(row.long.as_ref()?).filter(|got| self.means(row, got)))
     }
-    /// Whether a row's constructor hands on to the longest one with this: that can be given more than the other takes,
-    /// or what another one of as many things is for.
+    /// Whether a row's constructor surely hands on to the longest one with this, which is what is there: that can be given
+    /// more than the other takes, or what another one of as many things is for.
     fn means(&self, row: &Row, got: &BTreeMap<String, X>) -> bool {
-        let (Some(lib), Some(long)) = (&self.lib, &row.long) else { return true };
+        let (Some(lib), Some(long)) = (&self.lib, &row.long) else { return false };
+        let none = BTreeMap::new();
         match (fill(row.java.clone(), got), fill(long.clone(), got)) {
-            // If nobody can say which one is meant, it is one that can take this.
-            (Ok(X::New(c, v)), Ok(X::New(_, all))) => lib.whole(&c, v.clone(), &BTreeMap::new()).is_ok_and(|on| on == all || on == v && lib.takes(&c, &v)),
+            // That one would be a copy of what could be of the same class.
+            (Ok(X::New(c, v)), _) if matches!(&v[..], [x] if lib.type_of(x, &none).is_none_or(|k| lib.is(&k, &c) != Some(false))) && lib.can_copy(&c, row.sort == Sort::Make) => false,
+            (Ok(X::New(c, v)), Ok(X::New(_, all))) => lib.whole(&c, v, &none) == all,
             _ => false,
         }
     }
@@ -327,8 +306,14 @@ impl Words {
     /// but for that is equal after this.
     pub fn long(&self, x: X) -> R<X> {
         let x = x.each(&mut |x| self.long(x))?;
-        let row = self.near(&x).filter(|_| matches!(x, X::New(..))).filter(|r| r.long.is_some() || !r.short.is_empty()).find_map(|r| Some((r.long.as_ref().unwrap_or(&r.java), self.stands(r, &x)?)));
-        row.map_or(Ok(x.clone()), |(long, got)| fill(long.clone(), &got))
+        if !matches!(x, X::New(..)) {
+            return Ok(x);
+        }
+        let row = self.near(&x).find_map(|r| Some((r.long.as_ref()?, self.stands(r, &x)?)));
+        match row {
+            Some((long, got)) => fill(long.clone(), &got),
+            None => Ok(x),
+        }
     }
 
     fn fit(&self, row: &Row, java: &X, x: &X, got: &mut BTreeMap<String, X>) -> bool {
@@ -429,11 +414,11 @@ impl Words {
             .iter()
             .map(|p| {
                 let x = got.remove(&p.name).ok_or(format!("{} does not say its {}", row.word, p.name))?;
-                match (p.kind.as_str(), x) {
-                    ("value", X::Call(c, n, v)) if *c == X::Class("StaticValue".into()) && n == "get" && matches!(v.as_slice(), [X::Int(_)]) => Ok(v[0].clone()),
+                match x.number().filter(|_| p.kind == "value") {
+                    Some(n) => Ok(n.clone()),
                     // A number where Java has no value made of it would come back as one.
-                    ("value", X::Int(_)) => Err(format!("{}: a bare number for its {}", row.word, p.name)),
-                    (_, x) => self.say(x),
+                    None if p.kind == "value" && matches!(x, X::Int(_)) => Err(format!("{}: a bare number for its {}", row.word, p.name)),
+                    None => self.say(x),
                 }
             })
             .collect()

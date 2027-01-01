@@ -133,7 +133,8 @@ pub fn expr(e: &Expr, sc: &mut Scope) -> R<X> {
         E::Index(a, i) => X::At(bx(expr(a, sc)?), bx(expr(i, sc)?)),
         E::Un(o, a) => match (*o, expr(a, sc)?) {
             ("-", X::Int(i)) => X::Int(-i),
-            ("+", a) => a,
+            ("+", a @ (X::Int(_) | X::Long(_) | X::Dbl(_))) => a,
+            ("+", _) => return Err("a plus in front of something".into()),
             (o, a) => X::Un(o.into(), bx(a)),
         },
         E::IncDec(o, new, a) => X::Step(o.to_string(), *new, bx(set(a, sc)?)),

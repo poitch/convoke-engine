@@ -27,9 +27,9 @@ pub fn add(lib: &Arc<Lib>, first: &str, more: &str, cards: &Cards) -> R<(String,
         cards(&|class, src| {
             // One that cannot be mended needs no words.
             let Ok(src) = mended(class, src) else { return };
-            let lacks = card::lacks(lib, &table, &src);
-            let mut needs = needs.lock().unwrap();
-            lacks.iter().for_each(|x| needs.add(lib, x));
+            let mut its = propose::Needs::default();
+            card::lacks(lib, &table, &src).iter().for_each(|x| its.add(lib, x));
+            needs.lock().unwrap().join(its);
         });
         let needs = needs.into_inner().unwrap();
         let not = needs.not.iter().cloned().collect();

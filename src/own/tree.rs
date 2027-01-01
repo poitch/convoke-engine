@@ -68,6 +68,13 @@ pub enum St {
 }
 
 impl X {
+    /// The number that a value is made of, if that is all there is to it.
+    pub fn number(&self) -> Option<&X> {
+        match self {
+            X::Call(c, n, v) if **c == X::Class("StaticValue".into()) && n == "get" => v.first().filter(|x| matches!(x, X::Int(_)) && v.len() == 1),
+            _ => None,
+        }
+    }
     pub fn var(s: &str) -> X {
         X::Var(s.into())
     }
