@@ -60,8 +60,9 @@ word, once there, stays, and is used before any that comes later. Each row serve
 so that no new `mod` takes the place of a `dot`. From XMage of November 17 to that of December 26,
 2026, 574 cards had other Java and 568 definitions changed, 3 of them since something that the card is made of did.
 
-It converts 32,806 of XMage's 32,891 cards, and says of each of the other 85 why not. Often that is an enum
-with more than one value; others have several constructors, or share a class with another card.
+It converts 32,804 of XMage's 32,891 cards, and says of each of the other 87 why not. Often that is an enum
+with more than one value, or with one that is not called `instance`; others have several constructors, or share a
+class with another card.
 
 To play the definitions in some other directory, name it in `OWN_CARDS`. An empty directory plays all
 cards from XMage's Java. If one of them cannot be read, the engine does not start, and says which. They have to

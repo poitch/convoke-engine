@@ -8,7 +8,7 @@ use crate::java::parse::parse;
 use crate::java::sym::{intern, Sym};
 use crate::vm::program::Program;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -160,6 +160,13 @@ pub struct Lib {
     ends: Mutex<HashMap<(Option<String>, String, usize, bool), Arc<Vec<Ends>>>>,
     /// What a constructor hands on to another one of its class, by that and where it is in its file.
     hands: Mutex<HashMap<(String, u32), Option<Arc<Hands>>>>,
+    /// The values of each enum, whatever that is called.
+    enums: OnceLock<Vec<HashSet<Sym>>>,
+}
+/// The values of this class, if it is an enum, and of those inside of it.
+fn values(c: &ClassDecl) -> Vec<HashSet<Sym>> {
+    let its = (c.kind == Kind::Enum).then(|| c.consts.iter().map(|v| v.name).collect());
+    its.into_iter().chain(c.inners.iter().flat_map(|c| values(c))).collect()
 }
 /// Between those that a class of the card's own is built on, where that is the kind of something.
 pub const ALSO: &str = " & ";
@@ -174,6 +181,11 @@ fn greater(kinds: &[String]) -> Option<String> {
 /// Whether a method or constructor can be given that many things.
 pub fn takes_as_many(m: &Method, n: usize) -> bool {
     m.params.len() == n || m.varargs && m.params.len() <= n + 1
+}
+/// The file of a class with this whole name, as the engine reads it.
+fn file(full: &str, path: &Path) -> Option<File> {
+    let src = crate::vm::ours::java(full).map(String::from).unwrap_or_else(|| disk::there(path));
+    parse(&src).ok()
 }
 /// What a constructor hands on to another one of its class, if that is all it does.
 pub fn handed(m: &Method) -> Option<Vec<Expr>> {
@@ -265,7 +277,7 @@ impl Lib {
                 v.retain(rules);
             }
         }
-        Lib { files, cards, lent: OnceLock::new(), seen: Default::default(), methods: OnceLock::new(), beside: Default::default(), inside: Default::default(), ends: Default::default(), hands: Default::default() }
+        Lib { files, cards, lent: OnceLock::new(), seen: Default::default(), methods: OnceLock::new(), beside: Default::default(), inside: Default::default(), ends: Default::default(), hands: Default::default(), enums: OnceLock::new() }
     }
     /// The whole name of a class, if only one is called so.
     pub fn full(&self, name: &str) -> Option<String> {
@@ -321,8 +333,7 @@ impl Lib {
             }),
             None => self.files.get(name).and_then(|v| match v.as_slice() {
                 [(full, path)] => {
-                    let src = crate::vm::ours::java(full).map(String::from).unwrap_or_else(|| disk::there(path));
-                    let f = parse(&src).ok()?;
+                    let f = file(full, path)?;
                     let names = Arc::new(Names::of(&f));
                     let (its, beside): (Vec<_>, Vec<_>) = f.classes.iter().map(|c| Arc::new((c.clone(), names.clone()))).partition(|k| k.0.name.str() == name);
                     self.beside.lock().unwrap().extend(beside);
@@ -509,6 +520,19 @@ impl Lib {
     /// Whether anything has a method called so that takes that many things.
     pub fn known_anywhere(&self, method: &str, n: usize) -> bool {
         self.anywhere(method).iter().any(|h| h.class.0.methods.iter().any(|m| m.name.str() == method && takes_as_many(m, n)))
+    }
+    /// Whether there is an enum that has all of these values. That reads every class, once.
+    pub fn are_values(&self, names: &[Sym]) -> bool {
+        let all = self.enums.get_or_init(|| {
+            let files: Vec<_> = self.files.values().flatten().collect();
+            let all = Mutex::new(vec![]);
+            on_threads(&files, &|(full, path)| {
+                let its = file(full, path).map_or(vec![], |f| f.classes.iter().flat_map(|c| values(c)).collect());
+                all.lock().unwrap().extend(its);
+            });
+            all.into_inner().unwrap()
+        });
+        all.iter().any(|e| names.iter().all(|n| e.contains(n)))
     }
     /// Reads every class, several at a time, for what has to look at them all.
     fn read_all(&self) {

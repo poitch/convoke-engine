@@ -344,6 +344,7 @@ impl<'a> Maker<'a> {
         sc.made = self.made.clone();
         sc.near = self.names.top.iter().map(|c| (c.to_string(), own_name(c.str()))).collect();
         sc.inner = self.inner.clone();
+        sc.own = self.classes.values().cloned().collect();
         sc
     }
     fn scope(&self, c: &ClassDecl) -> Scope<'a> {
@@ -455,9 +456,12 @@ impl<'a> Maker<'a> {
         }
         if c.kind == Kind::Enum {
             p.single = true;
-            // The value is always written as `instance`, and Java can ask for what it is called.
-            if c.consts.len() != 1 || c.consts[0].name.str() != "instance" || !c.consts[0].args.is_empty() || c.consts[0].body.is_some() || !makers.is_empty() {
+            if c.consts.len() != 1 || !c.consts[0].args.is_empty() || c.consts[0].body.is_some() || !makers.is_empty() {
                 return Err("an enum with more to it than one value".into());
+            }
+            // The value is always written as `instance`, and Java can ask for what it is called.
+            if c.consts[0].name.str() != "instance" {
+                return Err("an enum whose value is not called instance".into());
             }
         }
         let mut sc = self.scope(c);

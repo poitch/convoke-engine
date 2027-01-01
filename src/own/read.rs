@@ -32,6 +32,8 @@ pub struct Scope<'a> {
     pub inner: Arc<HashMap<String, Inner>>,
     /// What the file brings in from classes by its name alone, and those classes.
     pub statics: HashMap<Sym, String>,
+    /// All of the card's own classes.
+    pub own: Vec<Arc<ClassDecl>>,
     /// The locals around a class that is made in the middle of an expression.
     pub around: HashSet<Sym>,
     /// Those classes, with what was around them. They have no names of their own, so they get one here.
@@ -45,7 +47,7 @@ pub struct Made {
 }
 impl<'a> Scope<'a> {
     pub fn new(names: Arc<Names>, lib: Option<&'a Lib>) -> Scope<'a> {
-        Scope { statics: names.statics.clone(), names, lib, locals: vec![], given: 0, fields: Default::default(), consts: Default::default(), near: Default::default(), inner: Default::default(), around: Default::default(), made: Default::default() }
+        Scope { statics: names.statics.clone(), names, lib, locals: vec![], given: 0, fields: Default::default(), consts: Default::default(), near: Default::default(), inner: Default::default(), own: vec![], around: Default::default(), made: Default::default() }
     }
     pub fn bind(&mut self, n: Sym, to: &str) {
         self.locals.push((n, to.into()));
@@ -88,6 +90,16 @@ impl<'a> Scope<'a> {
     }
     pub fn ty(&self, t: &Ty) -> String {
         self.class(t.name) + &"[]".repeat(t.dims as usize)
+    }
+    /// Whether anything that can be named here is called so, or a field of any class of the card's own.
+    fn knows(&self, n: Sym) -> bool {
+        let field = self.own.iter().any(|c| c.fields.iter().any(|f| f.name == n));
+        field || self.around.contains(&n) || self.locals.iter().any(|l| l.0 == n) || self.consts.contains_key(&n) || self.statics.contains_key(&n)
+    }
+    /// Whether an enum has all of these values.
+    fn are_values(&self, names: &[Sym]) -> bool {
+        let own = |c: &Arc<ClassDecl>| names.iter().all(|n| c.consts.iter().any(|v| v.name == *n));
+        self.own.iter().any(own) || self.lib.is_none_or(|l| l.are_values(names))
     }
     fn look(&self, n: Sym) -> X {
         if let Some((_, to)) = self.locals.iter().rev().find(|l| l.0 == n) {
@@ -295,14 +307,19 @@ fn stmt(s: &Stmt, sc: &mut Scope, out: &mut Vec<St>) -> R<()> {
             let (mut on, mut others_on) = (HashSet::new(), None);
             // Before which one of the rest the one without a value stands.
             let mut others_at = None;
+            // Whether it is about an enum: then each case is only a name, and there is one that has them all.
+            let names: Option<Vec<Sym>> = arms.iter().flat_map(|a| a.0.iter().flatten()).map(|l| if let E::Name(n) = &l.k { Some(*n) } else { None }).collect();
+            let values = names.is_some_and(|n| sc.are_values(&n));
             for (i, (l, b)) in arms.iter().enumerate() {
                 open |= l.is_empty() || l.iter().any(|l| l.is_none());
                 let label = |l: &Expr| match &l.k {
-                    // One that the class has from XMage's may be called like a value of an enum.
-                    E::Name(n) if sc.consts.get(n).is_some_and(|c| !c.ends_with(OWN)) => Err(format!("{n}, a case that could be two things")),
-                    E::Name(n) if sc.consts.contains_key(n) => Ok(sc.look(*n)),
                     // A value goes by its name alone, since what is asked about says of which enum it is.
-                    E::Name(n) => Ok(X::Var(n.to_string())),
+                    E::Name(n) if values && !sc.knows(*n) => Ok(X::Var(n.to_string())),
+                    // And otherwise it is a constant of the card's own.
+                    E::Name(n) => match sc.look(*n) {
+                        x @ X::Get(..) if !values && sc.consts.get(n).is_some_and(|c| c.ends_with(OWN)) && !sc.around.contains(n) => Ok(x),
+                        _ => Err(format!("{n}, a case that could be two things")),
+                    },
                     _ => expr(l, sc),
                 };
                 labels.extend(l.iter().flatten().map(label).collect::<R<Vec<_>>>()?);

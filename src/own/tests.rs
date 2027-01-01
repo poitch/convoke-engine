@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const RULES: &[(&str, &str)] = &[
-    ("mage/MageInt", "public class MageInt { private static class FilterCard { } private int hidden; protected int n; public MageInt(int n) { this.n = n; } }"),
+    ("mage/MageInt", "public class MageInt { private static class FilterCard { } private enum Size { least, LARGE } private int hidden; protected int n; public MageInt(int n) { this.n = n; } }"),
     ("mage/constants/CardType", "public enum CardType { CREATURE, INSTANT }"),
     ("mage/constants/SubType", "public enum SubType { BEAR, ELF }"),
     ("mage/constants/Outcome", "public enum Outcome { Benefit, Damage }"),
@@ -2135,9 +2135,44 @@ fn what_cannot_be_said_is_left_to_xmage() {
         refused(&[("Bear", card("Bear", "this.addAbility(new EntersAbility(new BearEffect()));", &effect("Bear", "", &own)))])
     };
     assert_eq!([which("few"), which("least")], ["it was converted", "Mid: least, a case that could be two things"]);
+    // It is a value if an enum has all the cases that there are and nothing else here is called so, and a constant of
+    // the card's own if none has them all.
+    let which = |own: &str, first: &str, cases: &str| {
+        let own = format!("{own} public boolean apply(Game game, Ability source) {{ {first} switch (game.getTurn()) {{ {cases} return true; default: return false; }} }}");
+        card("Bear", "this.addAbility(new EntersAbility(new BearEffect()));", &effect("Bear", "", &own))
+    };
+    let fixed = "static final int BEAR = 1, ELF = 2, HARE = 3, LARGE = 4;";
+    let hare = which(fixed, "", "case HARE:");
+    let pet = "enum Pet { HARE, LYNX }";
+    for (java, case) in [
+        (which("", "", "case ELF: case BEAR:"), "case ELF, BEAR\n"),
+        (which("", "", "case LYNX:") + pet, "case LYNX\n"),
+        (hare.clone(), "case 3\n"),
+        (which(fixed, "", "case BEAR: case HARE:") + pet, "case 1, 3\n"),
+        (which(fixed, "", "case BEAR: case 7:"), "case 1, 7\n"),
+    ] {
+        let text = text_of("Bear", &java);
+        assert!(text.contains(case), "{java}\n{text}");
+    }
+    let asks = |case: &str| format!("Predicate<Card> p = new Predicate<Card>() {{ public boolean apply(Card c) {{ switch (c.size()) {{ case {case}: return true; default: return false; }} }} }};");
+    for (java, why) in [
+        (which(fixed, "", "case BEAR:"), "BearEffect: BEAR"),
+        (which(fixed, "", "case ELF: case BEAR:"), "BearEffect: ELF"),
+        (which(fixed, "", "case LARGE:"), "BearEffect: LARGE"),
+        (hare + pet, "BearEffect: HARE"),
+        (which("", "final int BEAR = 1;", "case BEAR:"), "BearEffect: BEAR"),
+        (which("final int BEAR = 1;", "", "case BEAR:"), "BearEffect: BEAR"),
+        (which("", "", "case BEAR:").replacen("import ", "import static mage.Pets.BEAR; import ", 1), "BearEffect: BEAR"),
+        (which("final int BEAR = 1;", &asks("BEAR"), "case 7:"), "Made 1: BEAR"),
+        (which("", &format!("final int BEAR = 4; {}", asks("BEAR")), "case 7:"), "Made 1: BEAR"),
+        (which(fixed, &format!("final int HARE = 4; {}", asks("HARE")), "case 7:"), "Made 1: HARE"),
+        (which("", "", "case HARE:"), "BearEffect: HARE"),
+    ] {
+        assert_eq!(refused(&[("Bear", java.clone())]), format!("{why}, a case that could be two things"), "{java}");
+    }
     // The one value of an enum is written as `instance`, so one that is called something else would change its name.
     let of = |value: &str| predicate(&format!("Small.{value}"), &format!("int of() {{ return 1; }} }} enum Small implements Predicate<Card> {{ {value}; public String called() {{ return name(); }} public boolean apply(Card c) {{ return false; }} int n;"));
-    assert_eq!([of("instance"), of("ONE")], ["it was converted", "Small: an enum with more to it than one value"]);
+    assert_eq!([of("instance"), of("ONE")], ["it was converted", "Small: an enum whose value is not called instance"]);
     // What one has from what it is built on comes before what is around it, here too.
     let first = |gives: &str| format!("AsksFirst a = new AsksFirst() {{ public Object first() {{ {gives} }} }}; return a.got == null;");
     let has = |gives: &str| calf("Calf", &first(gives)).replacen("{ int n;", "{ static final Object got = null; int n;", 1) + "class Inside { int n; Inside() { this.n = 1; } Inside(int n) { this.n = n; } }";
