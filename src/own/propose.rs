@@ -4,7 +4,7 @@ use super::java::text as java;
 use super::lib::{Lib, Params};
 use super::text;
 use super::tree::*;
-use super::words::Words;
+use super::words::{camel, Words};
 use crate::java::ast::Kind;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -32,6 +32,19 @@ struct Seen {
     other: bool,
 }
 impl Seen {
+    fn with(mut self, o: &Seen) -> Seen {
+        self.enums.extend(o.enums.iter().cloned());
+        (self.value, self.int, self.other) = (self.value || o.value, self.int || o.int, self.other || o.other);
+        self
+    }
+    /// What a word that is given this says that it takes.
+    fn kind(&self, kinds: &BTreeMap<String, String>) -> String {
+        match self.enums.iter().next().and_then(|e| kinds.get(e)) {
+            Some(e) if self.enums.len() == 1 && !self.other && !self.value => e.clone(),
+            _ if self.value && !self.int => "value".into(),
+            _ => String::new(),
+        }
+    }
     fn see(&mut self, x: &X) {
         match x {
             X::Get(c, _) if matches!(**c, X::Class(_)) => {
@@ -40,7 +53,7 @@ impl Seen {
             }
             X::Call(c, n, v) if **c == X::Class("StaticValue".into()) && n == "get" && matches!(v.as_slice(), [X::Int(_)]) => self.value = true,
             X::Int(_) => (self.int, self.other) = (true, true),
-            X::New(..) | X::Str(_) => self.other = true,
+            X::New(..) | X::Str(_) | X::Bool(_) => self.other = true,
             _ => {}
         }
     }
@@ -51,13 +64,18 @@ struct Need {
     java: X,
     /// What it could be called, the best first.
     names: Vec<String>,
-    /// What its parameters are called, each time that it was seen, since Java can have several methods for it.
-    params: BTreeMap<Vec<String>, usize>,
+    /// What its parameters are called, since Java can have several methods for it: how often, and what they were
+    /// given then.
+    params: BTreeMap<Vec<String>, (usize, Vec<Seen>)>,
     /// Which of them are a list of all that are left.
     lists: Vec<usize>,
-    /// What is usual for each, if XMage has a shorter way to say it.
-    usual: Vec<Option<X>>,
-    seen: Vec<Seen>,
+}
+impl Need {
+    /// Of several names for what it is given, those that were seen most.
+    fn called(&self) -> (&Vec<String>, &Vec<Seen>) {
+        let (names, (_, seen)) = self.params.iter().max_by_key(|(names, (n, _))| (*n, std::cmp::Reverse(*names))).unwrap();
+        (names, seen)
+    }
 }
 #[derive(Default)]
 pub struct Needs {
@@ -92,7 +110,8 @@ impl Needs {
             X::Get(c, n) if matches!(**c, X::Class(_)) => {
                 let X::Class(c) = &**c else { unreachable!() };
                 let of = lib.class(c);
-                if of.as_ref().is_some_and(|k| k.0.kind == Kind::Enum && k.0.consts.iter().any(|e| e.name.str() == n) && k.0.consts.len() > 1) {
+                // The only one is a thing like any other, unless it is called like a class.
+                if of.as_ref().is_some_and(|k| k.0.kind == Kind::Enum && k.0.consts.iter().any(|e| e.name.str() == n) && (k.0.consts.len() > 1 || camel(n))) {
                     self.enums.insert(c.clone());
                     return;
                 }
@@ -132,15 +151,11 @@ impl Needs {
             }
         };
         let key = (to.params.len(), format!("{sort} {}", self::java(&java)));
-        let need = self.rows.entry(key).or_insert_with(|| {
-            let usual = match x {
-                X::New(c, v) if to.lists.is_empty() => lib.usual(c, v.len()),
-                _ => vec![],
-            };
-            Need { sort, java, names, params: Default::default(), lists: to.lists, usual, seen: to.params.iter().map(|_| Seen::default()).collect() }
-        });
-        *need.params.entry(to.params).or_default() += 1;
-        to.args.iter().for_each(|(i, a)| need.seen[*i].see(a));
+        let need = self.rows.entry(key).or_insert_with(|| Need { sort, java, names, params: Default::default(), lists: to.lists });
+        let (n, (times, seen)) = (to.params.len(), need.params.entry(to.params).or_default());
+        *times += 1;
+        seen.resize_with(n, Seen::default);
+        to.args.iter().for_each(|(i, a)| seen[*i].see(a));
     }
 
     /// The rows, each with a name that nothing else has.
@@ -153,8 +168,11 @@ impl Needs {
             // One that has a row gets another one, with what has come since.
             let old = w.enums.iter().find(|e| e.java == c);
             let word = old.map_or_else(|| names.take(2, &[snake(c.rsplit('.').next().unwrap()), snake(&c)]), |e| e.word.clone());
-            let there = |v: &str| old.is_some_and(|e| e.values.iter().any(|(word, java)| java == v || *word == snake(v)));
-            let all: Vec<&str> = k.0.consts.iter().map(|e| e.name.str()).filter(|v| !old.is_some_and(|e| e.values.iter().any(|o| o.1 == *v))).collect();
+            let has = |is: &dyn Fn(&(String, String)) -> bool| old.is_some_and(|e| e.values.iter().any(is));
+            let there = |v: &str| has(&|o| o.0 == snake(v));
+            // One can have had a word of its own, from when it was the only one.
+            let word_for = |v: &str| w.has(&X::Get(Box::new(X::Class(c.clone())), v.into()));
+            let all: Vec<&str> = k.0.consts.iter().map(|e| e.name.str()).filter(|v| !has(&|o| o.1 == *v) && !word_for(v)).collect();
             let shapes: BTreeSet<String> = all.iter().map(|v| snake(v)).collect();
             let value = |v: &str| match (shapes.len() == all.len() && !there(v) && !NOT.contains(&snake(v).as_str()), snake(v)) {
                 (false, _) => format!("{v}={v}"),
@@ -196,25 +214,35 @@ impl Needs {
             out.push(format!("on {word}({}) = {m}", params.join(", ")));
         }
         let mut rows: Vec<(usize, Need)> = self.rows.into_iter().map(|((n, _), r)| (n, r)).collect();
-        rows.sort_by(|a, b| (&a.1.names, a.1.lists.len(), a.0).cmp(&(&b.1.names, b.1.lists.len(), b.0)));
+        // What is used by itself has its name before what a card's own classes are built on.
+        let order = |(n, r): &(usize, Need)| (r.names.clone(), r.lists.len(), *n, r.sort == "make");
+        rows.sort_by_cached_key(order);
         let mut done: Vec<(String, Need, Vec<String>)> = vec![];
         for (n, r) in rows {
-            let space = (r.sort == "dot" || r.sort.starts_with("mod")) as usize;
+            let space = match r.sort {
+                "dot" => 1,
+                "mod -" => 4,
+                _ => 0,
+            };
             let first = r.names[0].clone();
             let all = (!r.lists.is_empty()).then(|| format!("{first}_all"));
             let word = names.take(space, &[r.names.clone(), all.into_iter().collect(), vec![format!("{first}_{n}")]].concat());
-            let types = r.seen.iter().map(|s| match s.enums.iter().next().and_then(|e| kinds.get(e)) {
-                Some(e) if s.enums.len() == 1 && !s.other && !s.value => e.clone(),
-                _ if s.value && !s.int => "value".into(),
-                _ => String::new(),
+            // It has to go for all that it is given, and to be true of those that it has its names from.
+            let types = r.called().1.iter().enumerate().map(|(i, seen)| {
+                let all = r.params.values().fold(Seen::default(), |all, p| all.with(&p.1[i])).kind(&kinds);
+                if seen.enums.is_empty() && !seen.value { String::new() } else { all }
             });
             let types = types.collect();
             done.push((word, r, types));
         }
         // What is usual is said in words too, and those may be among the new ones.
         let row = |(word, r, kinds): &(String, Need, Vec<String>), all: Option<&Words>| {
-            // Of several names for the same, the one that was seen most.
-            let called = r.params.iter().max_by_key(|(names, n)| (**n, std::cmp::Reverse(*names))).unwrap().0;
+            let called = r.called().0;
+            // What is usual for each, if XMage has a shorter way to say it.
+            let usual = match &r.java {
+                X::New(c, _) if r.lists.is_empty() && all.is_some() => lib.usual(c, called),
+                _ => vec![],
+            };
             let params: Vec<String> = (0..called.len())
                 .map(|i| {
                     let list = r.lists.contains(&i);
@@ -224,7 +252,7 @@ impl Needs {
                         k if list && !k.is_empty() => format!("[{k}]"),
                         k => k.into(),
                     };
-                    let usual = all.zip(r.usual.get(i).cloned().flatten()).and_then(|(w, x)| match x {
+                    let usual = all.zip(usual.get(i).cloned().flatten()).and_then(|(w, x)| match x {
                         X::Call(_, n, v) if kind == "value" && n == "get" => Some(text::say(w, &v[0], "", 0)),
                         X::Int(_) if kind == "value" => None,
                         x => Some(text::say(w, &w.say(x).ok()?, &kind, 0)),
@@ -330,8 +358,9 @@ pub fn unfit(n: &str) -> bool {
 }
 struct Taken<'a> {
     w: &'a Words,
-    /// Free words, those said of something, enums and types, and what the rules call.
-    new: [BTreeSet<String>; 4],
+    /// Free words, those said of something, enums and types, what the rules call, and what is done to something
+    /// that is being made.
+    new: [BTreeSet<String>; 5],
 }
 impl Taken<'_> {
     fn has(&self, space: usize, n: &str) -> bool {
@@ -341,7 +370,8 @@ impl Taken<'_> {
             0 => w.free(n).is_some() || w.kind(n).is_some() || w.ons.iter().any(|o| o.params.iter().any(|p| p == n)) || self.new[2].contains(n),
             1 => w.said(n).is_some(),
             2 => w.kind(n).is_some() || w.types.iter().any(|t| t.0 == n) || w.free(n).is_some() || w.ons.iter().any(|o| o.params.iter().any(|p| p == n)),
-            _ => w.ons.iter().any(|o| o.word == n),
+            3 => w.ons.iter().any(|o| o.word == n),
+            _ => w.done(n).is_some(),
         };
         there || self.new[space].contains(n)
     }
@@ -361,7 +391,7 @@ pub fn sorted(mut rows: Vec<String>) -> String {
     const ORDER: &[(&str, &str)] = &[("enum", "Values"), ("type", "Types"), ("on", "What the rules ask of a card's own parts"), ("make", "What a card's own parts are built on"), ("mod", "What is done to something while it is made"), ("word", "Things"), ("dot", "What can be asked and done in a game")];
     let at = |r: &str| ORDER.iter().position(|o| r.starts_with(o.0)).unwrap_or(ORDER.len());
     rows.sort_by_key(|r| at(r));
-    let mut out = String::from("# Words that the tool made up, after what XMage calls these things. `convert --add` puts in what is missing,\n# and never changes what is here. Of two that stand for the same, the first is used, so keep them in this order.\n# Write a better one in words.txt and take the one here out.\n");
+    let mut out = String::from("# Words that the tool made up, after what XMage calls these things. `convert --add` puts in what is missing,\n# and never changes what is here. Where two that begin with the same word (`word`, `dot` and so on) stand for the\n# same, the first is used: keep their order.\n# Write a better one in words.txt and take the one here out.\n");
     let mut last = usize::MAX;
     for r in rows {
         if at(&r) != last {

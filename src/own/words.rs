@@ -56,12 +56,14 @@ pub struct On {
 #[derive(Default)]
 pub struct Words {
     pub rows: Vec<Row>,
-    /// The words by themselves, and those that are said of something.
-    by_word: [HashMap<String, usize>; 2],
+    /// The words by themselves, those that are said of something, and those for what is done to what is being made.
+    by_word: [HashMap<String, usize>; 3],
     by_head: HashMap<String, Vec<usize>>,
     pub enums: Vec<Enum>,
+    by_enum: HashMap<String, usize>,
     pub types: Vec<(String, String)>,
     pub ons: Vec<On>,
+    lib: Option<Arc<Lib>>,
     /// If anything is to go on without its word: what had none.
     pub lacks: Option<Mutex<Vec<X>>>,
     text: String,
@@ -131,6 +133,7 @@ impl Words {
                     let at = w.enums.iter().position(|e| e.java == java).unwrap_or(w.enums.len());
                     if at == w.enums.len() {
                         w.enums.push(Enum { word: left.into(), java: java.into(), values: vec![] });
+                        w.by_enum.entry(left.into()).or_insert(at);
                     }
                     let e = &mut w.enums[at];
                     for (word, java) in values {
@@ -164,7 +167,12 @@ impl Words {
                     let java = read::expr(&crate::java::parse::single(right).map_err(|e| wrong(&e))?, &mut read::Scope::new(Arc::new(Names::default()))).map_err(|e| wrong(&e))?;
                     let java = w.holes(java).map_err(|e| wrong(&e))?;
                     let i = w.rows.len();
-                    if w.by_word[!matches!(sort, Sort::Make | Sort::Word) as usize].insert(word.clone(), i).is_some() {
+                    let space = match sort {
+                        Sort::Make | Sort::Word => 0,
+                        Sort::Dot => 1,
+                        Sort::Mod(_) | Sort::Sub(_) => 2,
+                    };
+                    if w.by_word[space].insert(word.clone(), i).is_some() {
                         return Err(wrong(&format!("{word} is there already")));
                     }
                     w.by_head.entry(head(&java)).or_default().push(i);
@@ -184,7 +192,7 @@ impl Words {
     }
     /// The same words over this library, to find them for its cards. When XMage gives a constructor more to
     /// say and lets the old one call it, the words for the old one still stand for the same.
-    pub fn over(mut self, lib: &Lib) -> Words {
+    pub fn over(mut self, lib: &Arc<Lib>) -> Words {
         for i in 0..self.rows.len() {
             let X::New(c, v) = &self.rows[i].java else { continue };
             let kind = |p: &Param| match p.kind.as_str() {
@@ -200,6 +208,7 @@ impl Words {
             self.rows[i].long = long;
             self.rows[i].short = lib.shorter(&c, most).into_iter().filter_map(|(n, all)| self.shortened(&self.rows[i], &c, n, all)).collect();
         }
+        self.lib = Some(lib.clone());
         self
     }
     /// These words and more of them.
@@ -225,10 +234,14 @@ impl Words {
             },
         }
     }
-    /// Goes on without a word for this, if that is allowed.
-    fn lack(&self, x: X) -> R<X> {
-        let Some(all) = &self.lacks else { return Err(format!("no word for {}", super::java::brief(&x))) };
+    /// Notes that there is no word for this, if it goes on without one.
+    fn missing(&self, x: &X) -> R<()> {
+        let Some(all) = &self.lacks else { return Err(format!("no word for {}", super::java::brief(x))) };
         all.lock().unwrap().push(x.clone());
+        Ok(())
+    }
+    fn lack(&self, x: X) -> R<X> {
+        self.missing(&x)?;
         if matches!(x, X::Get(ref o, _) if matches!(**o, X::Class(_))) || matches!(x, X::Class(_)) {
             return Ok(x);
         }
@@ -254,17 +267,26 @@ impl Words {
     pub fn said(&self, word: &str) -> Option<&Row> {
         self.by_word[1].get(word).map(|i| &self.rows[*i])
     }
-    pub fn kind(&self, word: &str) -> Option<&Enum> {
-        self.enums.iter().find(|e| e.word == word)
+    /// A word for what is done to something while it is made.
+    pub fn done(&self, word: &str) -> Option<&Row> {
+        self.by_word[2].get(word).map(|i| &self.rows[*i])
     }
-    /// Rows that could stand for this. Of several that fit, the one that was there first is used, so that none
-    /// that comes later changes what was said before.
+    pub fn kind(&self, word: &str) -> Option<&Enum> {
+        self.by_enum.get(word).map(|i| &self.enums[*i])
+    }
+    /// Rows that could stand for this. Those for what is done to something being made are for nothing else, and nor
+    /// is any other for that. Of several that fit, the one that was there first is used, so that none that comes
+    /// later changes what was said before.
     fn near(&self, x: &X) -> impl Iterator<Item = &Row> {
         self.by_head.get(&head(x)).into_iter().flatten().map(|i| &self.rows[*i])
     }
-    /// The row that is said of `on`, or builds it, in this.
+    /// The row for something that is done to `$`, or a part of it.
     pub fn done_to(&self, x: &X) -> Option<&Row> {
         self.near(x).filter(|r| matches!(r.sort, Sort::Mod(_) | Sort::Sub(_))).find(|r| self.stands(r, x).is_some())
+    }
+    /// Whether there is a word for this that stands by itself.
+    pub fn has(&self, x: &X) -> bool {
+        self.near(x).any(|r| r.sort == Sort::Word && self.stands(r, x).is_some())
     }
     /// What a row says with a constructor that takes `n` things and gives `all` to the longest.
     fn shortened(&self, row: &Row, class: &str, n: usize, all: Vec<X>) -> Option<(X, BTreeMap<String, X>)> {
@@ -283,13 +305,23 @@ impl Words {
     fn stands(&self, row: &Row, x: &X) -> Option<BTreeMap<String, X>> {
         [Some(&row.java), row.long.as_ref()].into_iter().flatten().find_map(|java| {
             let mut got = BTreeMap::new();
-            self.fit(row, java, x, &mut got).then_some(got)
+            (self.fit(row, java, x, &mut got) && self.means(row, &got)).then_some(got)
         }).or_else(|| {
             row.short.iter().find_map(|(java, rest)| {
                 let mut got = BTreeMap::new();
                 self.fit(row, java, x, &mut got).then(|| got.into_iter().chain(rest.clone()).collect())
             })
         })
+    }
+    /// Whether a row's constructor hands on to the longest one with this: that can be given more than the other takes,
+    /// or what another one of as many things is for.
+    fn means(&self, row: &Row, got: &BTreeMap<String, X>) -> bool {
+        let (Some(lib), Some(long)) = (&self.lib, &row.long) else { return true };
+        match (fill(row.java.clone(), got), fill(long.clone(), got)) {
+            // If nobody can say which one is meant, it is one that can take this.
+            (Ok(X::New(c, v)), Ok(X::New(_, all))) => lib.whole(&c, v.clone(), &BTreeMap::new()).is_ok_and(|on| on == all || on == v && lib.takes(&c, &v)),
+            _ => false,
+        }
     }
     /// The same Java, with every constructor that has a word written out as long as it gets. What is the same
     /// but for that is equal after this.
@@ -339,7 +371,7 @@ impl Words {
         let Some(e) = self.kind(kind) else { return true };
         xs.iter().all(|x| match x {
             X::Get(c, _) => !matches!(&**c, X::Class(c) if *c != e.java),
-            X::New(..) | X::Str(_) | X::Int(_) => false,
+            X::New(..) | X::Str(_) | X::Int(_) | X::Bool(_) => false,
             _ => true,
         })
     }
@@ -367,10 +399,10 @@ impl Words {
             }
         }
         // Something being made has other words than something that is there.
-        let making = |r: &&Row| matches!(r.sort, Sort::Mod(_) | Sort::Sub(_));
         let made = said_of(&x) == Some(&X::var("$"));
-        for row in self.near(&x).filter(|r| making(r) == made).chain(self.near(&x).filter(|r| making(r) != made)) {
-            let Some(mut got) = Some(row).filter(|r| r.sort != Sort::Make).and_then(|r| self.stands(r, &x)) else { continue };
+        let sort = |r: &&Row| if made { matches!(r.sort, Sort::Mod(_) | Sort::Sub(_)) } else { matches!(r.sort, Sort::Word | Sort::Dot) };
+        for row in self.near(&x).filter(sort) {
+            let Some(mut got) = self.stands(row, &x) else { continue };
             let args = self.given(row, &mut got)?;
             return Ok(match got.remove("$") {
                 Some(on) => X::Dot(Box::new(self.of(on)?), row.word.clone(), args),
@@ -413,7 +445,9 @@ impl Words {
                 return Ok(X::Word(row.word.clone(), self.given(row, &mut got)?));
             }
         }
-        self.lack(X::With(Box::new(x), vec![])).map(|x| if let X::With(x, _) = x { *x } else { x })
+        // Only what it is given has words of the other sorts.
+        self.missing(&X::With(Box::new(x.clone()), vec![]))?;
+        x.each(&mut |x| self.say(x))
     }
     pub fn say_all(&self, v: Vec<St>) -> R<Vec<St>> {
         typed(each_in(v, &mut |x| self.say(x))?, &|t| self.ty(t))
@@ -459,12 +493,12 @@ impl Words {
             X::Word(w, args) if own(&w) => Ok(X::New(w, args.into_iter().map(|a| self.java(a)).collect::<R<_>>()?)),
             X::Word(w, args) => make(self.free(&w).ok_or(format!("no such word: {w}"))?, None, args),
             X::Dot(on, w, args) => {
-                let on = if *on == X::var("$") { *on } else { self.java(*on)? };
+                let (on, row) = if *on == X::var("$") { (*on, self.done(&w)) } else { (self.java(*on)?, self.said(&w)) };
                 if mine(&w) {
                     let on = Box::new(on);
                     return Ok(if w.starts_with("my_") { X::Call(on, w, self.java_each(args)?) } else { X::Get(on, w) });
                 }
-                make(self.said(&w).ok_or(format!("no such word: {w}"))?, Some(on), args)
+                make(row.ok_or(format!("no such word: {w}"))?, Some(on), args)
             }
             X::As(t, a) => Ok(X::As(self.java_ty(&t)?, Box::new(self.java(*a)?))),
             X::Is(a, t) => Ok(X::Is(Box::new(self.java(*a)?), self.java_ty(&t)?)),

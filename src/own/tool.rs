@@ -5,18 +5,18 @@ use super::{card, java, propose, text};
 use super::Definitions;
 use crate::own::tree::R;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Gives something the class and XMage's Java of every card, one after another or many at once.
 pub type Cards<'a> = dyn Fn(&(dyn Fn(&str, &str) + Sync)) + 'a;
 
 /// These two files of words, to find words for the cards of this library.
-pub fn words(lib: &Lib, first: &str, more: &str) -> R<Words> {
+pub fn words(lib: &Arc<Lib>, first: &str, more: &str) -> R<Words> {
     Ok(Words::read(&format!("{first}\n{more}"))?.over(lib))
 }
 /// What `more-words.txt` has to say for all cards to have their words, after `first`, which people wrote.
 /// It only ever gets longer. With it comes what there is no way to name.
-pub fn add(lib: &Lib, first: &str, more: &str, cards: &Cards) -> R<(String, Vec<String>)> {
+pub fn add(lib: &Arc<Lib>, first: &str, more: &str, cards: &Cards) -> R<(String, Vec<String>)> {
     let mut more = more.to_string();
     // New words are said with more of them, but that soon ends.
     let mut last = vec![];
@@ -27,7 +27,7 @@ pub fn add(lib: &Lib, first: &str, more: &str, cards: &Cards) -> R<(String, Vec<
         cards(&|class, src| {
             // One that cannot be mended needs no words.
             let Ok(src) = mended(class, src) else { return };
-            let lacks = card::lacks(lib, &table, &src).0;
+            let lacks = card::lacks(lib, &table, &src);
             let mut needs = needs.lock().unwrap();
             lacks.iter().for_each(|x| needs.add(lib, x));
         });

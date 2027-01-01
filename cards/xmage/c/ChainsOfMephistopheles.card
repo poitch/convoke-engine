@@ -18,7 +18,7 @@ part1 = instead(while_on_battlefield, benefit, yes)
     if a != nothing
       if a.hand().is_empty()
         b: effect = mill(1)
-        b.points_to(just(event.player_id()))
+        b.set_target_pointer(just(event.player_id()))
         b.do(game, source)
         give yes
       else

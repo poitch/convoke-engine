@@ -15,14 +15,14 @@ part1 = once(benefit)
       if a.hand().is_empty()
         give yes
       c: card_target = target_card(zone: hand, what: shared2)
-      c.no_target()
+      c.with_not_target(yes)
       d: card = nothing
       if a.choose(benefit, c, source, game)
         d = a.hand().find(c.first_target(), game)
       if d != nothing
         a.exile_openly(d, source.source_id(), b.name_and_id(), source, game, hand, yes)
         e: as_though = part4()
-        e.points_to(just_now(d.id(), game))
+        e.set_target_pointer(just_now(d.id(), game))
         game.begin_effect(e, source)
         game.state().set_value("IceCauldronCard" + source.source_id().as_text(), reference(d.id(), game))
         give yes

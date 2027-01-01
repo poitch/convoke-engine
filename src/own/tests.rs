@@ -154,7 +154,7 @@ fn converted(cards: &[(&str, String)], more: &str) -> Done {
 }
 fn converted_from(files: Files, cards: &[(&str, String)], more: &str) -> Done {
     let prog: Arc<Program> = Program::with(&[files.0.clone()], Default::default());
-    let lib = Lib::new(&prog);
+    let lib = Arc::new(Lib::new(&prog));
     let (more, not) = tool::add(&lib, WORDS, more, &|to| cards.iter().for_each(|(n, java)| to(&class(n), java))).unwrap();
     assert_eq!(not, Vec::<String>::new());
     let words = tool::words(&lib, WORDS, &more).unwrap();
@@ -501,6 +501,45 @@ fn a_word_that_comes_later_takes_the_place_of_none() {
     let then = over(&cards, &first.more);
     assert!(tool::rows_of(&then.more).any(|r| r == "dot tag_2(game, kind) = $.tag($game, $kind)"), "{}", then.more);
     assert_eq!(then.cards[0].clone().unwrap().0, bear);
+    // What is done while something is made has words of its own, so that no new one takes the place of another sort.
+    let made = |tags: &str| card("Calf", &format!("Tags t = new Tags(); t.tag({tags}); this.addAbility(new EntersAbility(new AsksEffect(t)));"), "");
+    let asks = |f: &Files| f.put("mage/abilities/effects/AsksEffect", "public class AsksEffect extends DrawEffect { public AsksEffect(mage.Tags of) { super(1); } }");
+    let over = |cards: &[(&str, String)], more: &str| {
+        let files = Files::new(cards);
+        asks(&files);
+        files.put("mage/Tags", "public class Tags { public void tag(SubType... kinds) { } public void tag(Effect one, Effect two) { } public String setText(String text) { return text; } }");
+        converted_from(files, cards, more)
+    };
+    let cards = [cards[0].clone(), ("Calf", made("SubType.BEAR, SubType.ELF")), ("Elf", made("new DrawEffect(1), new DrawEffect(2)").replace("Calf", "Elf").replace("cards.c;", "cards.e;"))];
+    let tags = |more: &str| tool::rows_of(more).filter(|r| r.contains(".tag(")).map(String::from).collect::<Vec<_>>();
+    let (made, said) = ("mod - tag(kinds: [subtype]) = $.tag($$kinds)", "dot tag(kinds: [subtype]) = $.tag($$kinds)");
+    for (i, row) in [said, made].into_iter().enumerate() {
+        let one = over(&cards[i..=i], "").more;
+        assert_eq!(tags(&one), [row]);
+        assert_eq!(tags(&over(&cards[..2], &one).more), [made, said]);
+    }
+    let first = over(&cards[..2], "");
+    let calf = first.cards[1].clone().unwrap().0;
+    assert!(calf.contains("tag([bear, elf])"), "{calf}");
+    let then = over(&cards, &first.more);
+    assert!(tool::rows_of(&then.more).any(|r| r == "mod - tag_2(one, two) = $.tag($one, $two)"), "{}", then.more);
+    assert_eq!(then.cards[1].clone().unwrap().0, calf);
+    // Nor does one make something done of what gives an answer that is used.
+    let uses = "List<Effect> all = new ArrayList<>(); this.addAbility(new EntersAbility(new DrawEffect(all.add(new DrawEffect(1)) ? 1 : 2)));";
+    for more in ["", "mod - adds(one) = $.add($one)\n"] {
+        let text = over(&[("Calf", card("Calf", uses, ""))], more).cards.remove(0).unwrap().0;
+        assert!(text.contains("enters(draw((if array_list.add(draw(1)) then 1 else 2)))"), "{text}");
+    }
+    // What the thing is says whether that is what it gives, since others have a method called the same.
+    let apply = "public boolean apply(Game game, Ability source) { return true; }";
+    let own = effect("Calf", "", apply).replace("extends OneShotEffect", "extends OneShotEffect implements java.io.Serializable");
+    let says = "mod - says(text) = $.setText($text)\n";
+    for (gives, comes) in [("new DrawEffect(1).setText(\"x\")", "draw(1) with [says(\"x\")]"), ("new CalfEffect().setText(\"x\")", "part1() with [says(\"x\")]")] {
+        let text = over(&[("Calf", card("Calf", &format!("this.addAbility(new EntersAbility({gives}));"), if gives.contains("Calf") { &own } else { "" }))], says).cards.remove(0).unwrap().0;
+        assert!(text.contains(&format!("enters({comes})")), "{text}");
+    }
+    let text = over(&[("Calf", card("Calf", "Tags t = new Tags(); this.addAbility(new EntersAbility(new DrawEffect(t.setText(\"x\").length())));", ""))], says).cards.remove(0).unwrap().0;
+    assert!(text.contains("draw(tags.set_text(\"x\").length())"), "{text}");
 }
 
 #[test]
@@ -530,12 +569,14 @@ fn a_card_stays_as_it_is_when_xmage_gives_a_constructor_more_to_say() {
 #[test]
 fn one_word_stands_for_all_constructors_that_come_down_to_the_same() {
     let over = |others: &str, uses: &str, more: &str| {
-        let own = effect("Bear", "", "static final BearEffect one = new BearEffect(); public boolean apply(Game game, Ability source) { return true; }");
+        let own = effect("Bear", "", "static final BearEffect one = new BearEffect(); public boolean apply(Game game, Ability source) { return true; }").replace("extends OneShotEffect", "extends OneShotEffect implements Big");
         // With one of its own classes, and put together step by step: then that is not one of the things made here.
         let (asks, own) = if uses.contains("Effect") { ("FilterCard f = new FilterCard(\"a\"); this.addAbility(new EntersAbility(new DrawEffect(f.getMessage().length()))); f.setMessage(\"b\"); this.addAbility(new EntersAbility(new CardsEffect(f)));", &own[..]) } else { ("", "") };
         let cards = [("Bear", card("Bear", &format!("{asks} this.addAbility(new EntersAbility(new SizeEffect({uses})));"), own))];
         let files = Files::new(&cards);
         files.put("mage/abilities/effects/SizeEffect", &format!("public class SizeEffect extends DrawEffect {{ {others} public SizeEffect(int size) {{ this(size, \"any\"); }} public SizeEffect(int size, String of) {{ super(size); }} }}"));
+        files.put("mage/abilities/effects/Big", "public interface Big { }");
+        files.put("mage/abilities/DynamicValue", "public interface DynamicValue { }");
         let done = converted_from(files, &cards, more);
         let text = done.cards[0].clone().unwrap().0;
         (text.lines().filter(|l| l.contains("ability(")).last().unwrap().trim().replace("this.", ""), tool::rows_of(&done.more).filter(|r| r.contains("SizeEffect")).count())
@@ -551,6 +592,21 @@ fn one_word_stands_for_all_constructors_that_come_down_to_the_same() {
     let short = "word size(size) = new SizeEffect($size)\n";
     assert_eq!(over("", "3", &format!("{long}{short}")), ("ability(enters(a_size(3, \"any\")))".into(), 2));
     assert_eq!(over("", "3", &format!("{short}{long}")), ("ability(enters(size(3)))".into(), 2));
+    // Another constructor that takes as many things may come later. The short word is for none of its calls.
+    let other = "public SizeEffect(Effect of, String more) { super(1); }";
+    assert_eq!(over(other, "3, \"any\"", short).0, "ability(enters(size(3)))");
+    assert_eq!(over(other, "new DrawEffect(1), \"any\"", short), ("add_ability(enters(size_effect(draw(1), \"any\")))".into(), 2));
+    // What makes a copy is none of them, whether or not it is known what is given.
+    let other = format!("{other} {copy}");
+    assert_eq!(over(&other, "Collections.max(Arrays.asList(1, 3)), \"any\"", short).1, 1);
+    assert_eq!(over(&other, "new SizeEffect(1), \"any\"", short), ("add_ability(enters(size_effect(size(1), \"any\")))".into(), 2));
+    let others = "public SizeEffect(DynamicValue of) { this(of, \"any\"); } public SizeEffect(Effect of) { this(of, \"some\"); } public SizeEffect(Object of, String more) { super(1); }";
+    assert_eq!(over(others, "new DrawEffect(1), \"any\"", "word size(size: value) = new SizeEffect($size)\n"), ("add_ability(enters(size_effect(draw(1))))".into(), 2));
+    // One for a value of an enum is for nothing else.
+    for (given, says) in [("true", "size_effect(yes)"), ("SubType.BEAR", "a_size(bear)")] {
+        let (text, _) = over("", given, "word a_size(size: subtype) = new SizeEffect($size)\n");
+        assert_eq!(text, format!("ability(enters({says}))"));
+    }
     // Two that take as many things may come down to something else. Then it is said which one this is, and
     // where nobody can tell, the word stands for neither.
     let of = "public SizeEffect(String of) { this(0, of); }";
@@ -561,9 +617,16 @@ fn one_word_stands_for_all_constructors_that_come_down_to_the_same() {
     // A class of the card's own is what it is built on, whether it is made there or held by a constant.
     let of = "public SizeEffect(String of) { this(0, of, null); } public SizeEffect(Effect effect) { this(0, null, effect); } public SizeEffect(int size, String of, Effect effect) { super(size); }";
     let longer = "word sizes(size, of, effect) = new SizeEffect($size, $of, $effect)\n";
-    assert_eq!(over(of, "new BearEffect()", longer), ("ability(enters(sizes(0, nothing, part1())))".into(), 1));
-    assert_eq!(over(of, "new Effect() { public boolean apply(Game game, Ability source) { return true; } public Effect copy() { return this; } public Effect setText(String text) { return this; } public String getText() { return null; } }", longer), ("ability(enters(sizes(0, nothing, part1())))".into(), 1));
-    assert_eq!(over(of, "BearEffect.one", longer), ("ability(enters(sizes(0, nothing, shared1)))".into(), 1));
+    assert_eq!(over(of, "new BearEffect()", longer), ("add_ability(enters(sizes(0, nothing, part1())))".into(), 1));
+    assert_eq!(over(of, "new Effect() { public boolean apply(Game game, Ability source) { return true; } public Effect copy() { return this; } public Effect setText(String text) { return this; } public String getText() { return null; } }", longer), ("add_ability(enters(sizes(0, nothing, part1())))".into(), 1));
+    assert_eq!(over(of, "BearEffect.one", longer), ("add_ability(enters(sizes(0, nothing, shared1)))".into(), 1));
+    // Nothing of Java's own is a kind of a class inside one of XMage's.
+    let of = "public SizeEffect(Kind of) { this(1, \"kind\", of); } public SizeEffect(Object of) { this(2, \"any\", of); } public SizeEffect(int size, String of, Object effect) { super(size); } public static class Kind { }";
+    assert_eq!(over(of, "new ArrayList<Integer>()", longer), ("ability(enters(sizes(2, \"any\", array_list)))".into(), 1));
+    // It is everything that it is built on.
+    let of = "public SizeEffect(Object of) { this(0, \"small\", of); } public SizeEffect(Big of) { this(9, \"big\", of); } public SizeEffect(int size, String of, Object effect) { super(size); }";
+    assert_eq!(over(of, "new BearEffect()", longer), ("add_ability(enters(sizes(9, \"big\", part1())))".into(), 1));
+    assert_eq!(over(of, "BearEffect.one", longer), ("add_ability(enters(sizes(9, \"big\", shared1)))".into(), 1));
     // One that takes any number of things may be the one that is meant, unless what is given surely fits the other.
     let either = |given: &str, all: &str| {
         let cards = [("Bear", card("Bear", &format!("this.addAbility(new EntersAbility(new AnyEffect({given})));"), ""))];
@@ -588,6 +651,43 @@ fn one_word_stands_for_all_constructors_that_come_down_to_the_same() {
     let much = |own: &str| either("AnyEffect.much()", &format!("public static long much() {{ return 3; }} public AnyEffect(Object of) {{ this(of, 9); }} {own}"));
     assert_eq!(much("public AnyEffect(long n) { this(n, 3); }"), "ability(enters(any(any_effect_much, 3)))");
     assert_eq!(much("public AnyEffect(double n) { this(n, 3); }"), "ability(enters(any_effect(any_effect_much)))");
+    // What a method gives is only sure if all that could be meant give the same.
+    let pick = |of: &str, picks: &str| {
+        let less = "public static class Less extends Picker { public DrawEffect pick(int n) { return null; } }";
+        let text = either(&format!("new AnyEffect.{of}().pick(\"a\")"), &format!("public AnyEffect(Object of) {{ super(0); }} {less} {picks}"));
+        text.split('(').nth(2).unwrap().to_string()
+    };
+    let picks = |others: &str| format!("public static class Picker {{ public Effect pick(int n) {{ return null; }} {others} }}");
+    assert_eq!(pick("Picker", &picks("")), "any");
+    assert_eq!(pick("Picker", &picks("public Effect pick(String s) { return null; }")), "any");
+    assert_eq!(pick("Picker", &picks("public String pick(String s) { return s; }")), "any_effect");
+    assert_eq!(pick("Picker", &picks("public String pick(String s, String... more) { return s; }")), "any_effect");
+    assert_eq!(pick("Less", &picks("")), "any");
+    assert_eq!(pick("Less", &picks("public String pick(String s) { return s; }")), "any_effect");
+    let more = "public static class Picker extends More { public Effect pick(int n) { return null; } } } abstract class More { public String pick(String s) { return s; }";
+    assert_eq!(pick("Picker", more), "any_effect");
+    // It can be a class inside of what this one is built on.
+    let found = picks("public static class Found extends DrawEffect { }");
+    assert_eq!(pick("Most", &format!("{found} public static class Most extends Picker {{ public Found pick(int n) {{ return null; }} }}")), "any");
+    // Nor does a word go for fewer things than it has, if one for any number of things could be meant.
+    let few = |given: &str, all: &str| {
+        let cards = [("Bear", card("Bear", &format!("this.addAbility(new EntersAbility(new FewEffect({given})));"), ""))];
+        let files = Files::new(&cards);
+        files.put("mage/abilities/effects/FewEffect", &format!("public class FewEffect extends DrawEffect implements Most {{ public FewEffect(int a, String b, int c) {{ super(c); }} public FewEffect(int a, String b) {{ this(a, b, 1); }} {all} }}"));
+        files.put("mage/abilities/effects/Most", "public interface Most { int most = 7; }");
+        let text = converted_from(files, &cards, "word few(a, b, c) = new FewEffect($a, $b, $c)\n").cards.remove(0).unwrap().0;
+        text.lines().last().unwrap().trim().to_string()
+    };
+    let all = "public FewEffect(Effect... all) { super(0); }";
+    assert_eq!(few("Collections.max(Arrays.asList(1, 3)), \"b\"", ""), "ability(enters(few(collections_max(arrays_as_list(1, 3)), \"b\", 1)))");
+    assert_eq!(few("new DrawEffect(1), new DrawEffect(2)", all), "ability(enters(few_effect([draw(1), draw(2)])))");
+    // What a class has from another one is not known by its name alone.
+    assert_eq!(few("3", "public FewEffect(int a) { this(a, \"b\", 7); }"), "ability(enters(few(3, \"b\", 7)))");
+    assert_eq!(few("3", "public FewEffect(int a) { this(a, \"b\", most); }"), "ability(enters(few_effect(3)))");
+    // Something that is made would be made twice, or not at all.
+    let make = "new ArrayList<Effect>()";
+    assert_eq!(few(make, "public FewEffect(List<Effect> a) { this(3, \"b\"); }"), "ability(enters(few_effect(array_list)))");
+    assert_eq!(few(make, "public FewEffect(List<Effect> a) { this(a, a); } public FewEffect(List<Effect> a, List<Effect> b) { super(1); }"), "ability(enters(few_effect(array_list)))");
     // And what a class is given is still what it was once something was done to it.
     let own = effect("Bear", "", "Inside in = new Inside(new FilterCard(\"x\")); static class Inside { Effect e; Inside(FilterCard f) { f.setMessage(\"y\"); this.e = new PairEffect(1, f); } } public boolean apply(Game game, Ability source) { return true; }");
     let text = text_of("Bear", &card("Bear", "this.addAbility(new EntersAbility(new BearEffect()));", &own));
@@ -646,6 +746,7 @@ fn one_word_stands_for_any_number_of_things() {
     let most = |given: [&str; 3]| over(&given.map(|g| format!("ManyEffect e = new ManyEffect(); e.mark({g}); {}", of("e"))).each_ref().map(|s| s.as_str()), "").1[0].clone();
     assert_eq!(most([ids, effects, effects]), "mod - mark(one, two) = $.mark($one, $two)");
     assert_eq!(most([effects, ids, ids]), "mod - mark(id, game) = $.mark($id, $game)");
+    assert_eq!(most([effects, effects, ids]), "mod - mark(one, two) = $.mark($one, $two)");
     // What something is done to has its own place, and has none in a list.
     let does = |how: &str| over(&[&format!("ManyEffect e = new ManyEffect(); {how}; {}", of("e"))], "").1[0].clone();
     assert_eq!(does("ManyEffect.tie(e, new DrawEffect(1), new DrawEffect(2))"), "mod - many_effect_tie(more) = ManyEffect.tie($, $$more)");
@@ -657,6 +758,8 @@ fn one_word_stands_for_any_number_of_things() {
     files.put("mage/abilities/effects/MarkEffect", "import mage.constants.*; public abstract class MarkEffect extends OneShotEffect { protected MarkEffect(Outcome outcome) { super(outcome); } protected MarkEffect(final MarkEffect effect) { super(effect); } public void mark(SubType... kinds) { } }");
     let more = converted_from(files, &cards, "").more;
     assert!(tool::rows_of(&more).any(|r| r == "on mark(sub_type) = void mark(SubType...)"), "{more}");
+    // And what it is built on is nothing that is made by itself.
+    assert_eq!(tool::rows_of(&more).filter(|r| r.contains("new MarkEffect")).collect::<Vec<_>>(), ["make mark_effect(outcome: outcome) = new MarkEffect($outcome)"]);
 }
 
 #[test]
@@ -671,6 +774,9 @@ fn a_word_calls_what_it_is_given_as_xmage_does() {
             abstract class Hidden implements Effect { }");
         files.put("mage/Bbb", "public class Bbb { public void tag(int number) { } public void pin(UUID id) { } public void link(int left, int right) { } }");
         files.put("mage/One", "public class One { public One(Effect effect, int n) { } public One(Effect effect) { } }");
+        files.put("mage/Target", "public class Target { public Target() { this(1, 1); } public Target(int least, int most) { } public Target(int n, Effect filter) { } public Target(Effect filter) { this(1, filter); }
+            public void put(Aaa.How how, Game game) { } public void put(Aaa.How one, Aaa.How two) { } public void turn(Aaa.How way) { } public void turn(boolean way) { }
+            public void tie(Aaa.How how) { } public void tie(String text) { } }");
         files.put("mage/watchers/Watcher", "public class Watcher { public void hold(Object what) { } }");
         let done = converted_from(files, &cards, "");
         assert!(done.cards[0].is_ok(), "{:?}", done.cards[0]);
@@ -689,6 +795,21 @@ fn a_word_calls_what_it_is_given_as_xmage_does() {
     // Nothing is known of a class that only another file knows, so it fits what takes that many.
     has("game.say(\"\" + new One(Aaa.hidden(), 1));", "word one(effect, n) = new One($effect, $n)");
     has("game.say(\"\" + new Aaa(Aaa.first(new DrawEffect(1)), Aaa.How.Slow));", "word aaa(effect, how: how) = new Aaa($effect, $how)");
+    // What is usual for one constructor says nothing about another one that takes as many, and nor does what it is given.
+    has("game.say(\"\" + new Target(2, new DrawEffect(1)));", "word target(n = 1, filter) = new Target($n, $filter)");
+    has("game.say(\"\" + new Target(2, 3));", "word target(least = 1, most = 1) = new Target($least, $most)");
+    let put = "new Target().put(Aaa.How.Fast, game);";
+    has(&format!("{put} {put} new Target().put(Aaa.How.Fast, Aaa.How.Slow);"), "dot put(how: how, game) = $.put($how, $game)");
+    has("new Target().put(Aaa.How.Fast, Aaa.How.Slow);", "dot put(one: how, two: how) = $.put($one, $two)");
+    has("new Target().turn(Aaa.How.Fast);", "dot turn(way: how) = $.turn($way)");
+    has("new Target().turn(Aaa.How.Fast); new Target().turn(true);", "dot turn(way) = $.turn($way)");
+    has("new Target().tie(Aaa.How.Fast); new Target().tie(Aaa.How.Slow); new Target().tie(\"a\");", "dot tie(how) = $.tie($how)");
+    // A card's own class is called after what it is built on, and something like that by itself comes first.
+    let own = "static class Own extends Target { Own() { super(2, new DrawEffect(2)); } }";
+    let all = rows(&format!("game.say(\"\" + new Own() + new Target(3, new DrawEffect(3))); return true; }} {own} boolean more() {{"));
+    for row in ["word target(n = 1, filter) = new Target($n, $filter)", "make target_2(n = 1, filter) = new Target($n, $filter)"] {
+        assert!(all.iter().any(|r| r == row), "{all:?}");
+    }
 }
 
 #[test]
@@ -715,6 +836,22 @@ fn a_new_value_of_an_enum_gets_its_word_and_the_others_keep_theirs() {
     let then = with("very_fast, Fast, VeryFast", &[bear, elf], &first.more);
     assert_eq!(then.cards[0], first.cards[0]);
     assert!(then.cards[1].clone().unwrap().0.contains("how.VeryFast"));
+    // One that was the only one has a word like any other thing.
+    let (bear, elf) = (one("Bear", "FAST"), one("Elf", "Slow"));
+    let first = with("FAST", std::slice::from_ref(&bear), "");
+    assert!(tool::rows_of(&first.more).any(|r| r == "word how_fast = How.FAST"), "{}", first.more);
+    let cards = [bear, elf];
+    let then = with("FAST, Slow", &cards, &first.more);
+    assert_eq!(then.cards[0], first.cards[0]);
+    assert!(then.cards[1].clone().unwrap().0.contains("how.slow"));
+    // And so it is with the next one.
+    let next = with("FAST, Slow, Still", &[cards[0].clone(), one("Elf", "Still")], &then.more);
+    let rows: Vec<&str> = tool::rows_of(&next.more).filter(|r| r.contains("How")).collect();
+    assert_eq!(rows, ["enum how = How: slow=Slow", "enum how = How: still=Still", "word how_fast = How.FAST"]);
+    assert_eq!(next.cards[0], first.cards[0]);
+    // Java would take one called like a class for that.
+    let only = with("Slow", &cards[1..], "");
+    assert!(tool::rows_of(&only.more).any(|r| r == "enum how = How: slow=Slow"), "{}", only.more);
 }
 
 #[test]
@@ -1125,7 +1262,7 @@ fn a_definition_that_nobody_can_read_is_no_way_to_start() {
 fn nothing_that_is_done_to_something_gets_lost_on_the_way_to_java() {
     let files = Files::new(&[]);
     let prog = Program::with(&[files.0.clone()], Default::default());
-    let lib = Lib::new(&prog);
+    let lib = Arc::new(Lib::new(&prog));
     let words = tool::words(&lib, WORDS, "").unwrap();
     let filter = X::With(Box::new(X::New("FilterCard".into(), vec![X::Str("x".into())])), vec![X::Call(Box::new(X::var("$")), "add".into(), vec![X::Null])]);
     let java = |of: X, begin: Vec<St>| {
@@ -1183,6 +1320,9 @@ fn what_cannot_be_said_is_left_to_xmage() {
     assert_eq!(refused(&body("game.say(\"a\");")), "it was converted");
     assert_eq!(refused(&body("top: for (;;) { for (;;) { break top; } }")), "BearEffect: a jump to a label");
     assert_eq!(refused(&body("try { game.say(\"a\"); } catch (RuntimeException e) { }")), "BearEffect: a try");
+    // Nor if the words would lead back to something else.
+    let twice = converted(&body("Ability a = source;"), "type thing = Game\ntype thing = Ability\n").cards.remove(0).unwrap_err();
+    assert!(twice.starts_with("the words mean something else than the Java"), "{twice}");
     // A class inside another may use what only that one has, and a part of its own has no such thing around it.
     let inside = |of: &str, uses: &str| {
         let own = format!("int left = 2; public boolean apply(Game game, Ability source) {{ return new Inside().get() > 1; }} class Inside{of} {{ int mine = 3; int get() {{ return {uses}; }} }}");
@@ -1212,6 +1352,10 @@ fn what_cannot_be_said_is_left_to_xmage() {
         assert_eq!(counts(&format!("static class Inside {{ int get() {{ java.util.function.Supplier<Object> f = () -> {{ {}; return null; }}; return n; }} }} Object get() {{ return new Inside(); }}", sets.replace("this.", "")), ""), constant, "{sets}");
     }
     assert_eq!(counts("private int m;", "this.m = n++;"), constant);
+    let inside = "static class Inside { static int n = 0; static class More { static int n = 0; } }";
+    for sets in ["Inside.n++", "BearEffect.Inside.n++", "BearEffect.Inside.n = 2", "--BearEffect.Inside.More.n", "BearEffect.Inside.More.n += 1", "Map.Entry.n = 2"] {
+        assert_eq!(counts(&format!("void get() {{ {sets}; }} {inside}"), ""), constant, "{sets}");
+    }
     // Java lets one thing of a class stand for the class.
     for uses in ["e.n++; return n;", "return e.n;", "return game.now().n;"] {
         assert_eq!(counts(&format!("int get(Game game, BearEffect e) {{ {uses} }}"), ""), "n is of a class, and is asked of one of its things", "{uses}");
@@ -1267,6 +1411,14 @@ fn what_cannot_be_said_is_left_to_xmage() {
     let inside = |n: &str| of("private int n; private Inside in; private Inside other; static class Inside { Inside(Effect e) { this(e, e); } Inside(Effect a, Effect b) { Object both = Arrays.asList(a, b); } }", &format!("this.other = new Inside(null, null); this.n = 5; this.in = new Inside(new DrawEffect({n}));"));
     assert_eq!(inside("5"), "it was converted");
     assert_eq!(inside("n"), "BearEffect: something for several places that asks for something");
+    // What a constructor is given may be something else by the time that it uses it.
+    let inside = |made: &str| text_of("Bear", &card("Bear", "this.addAbility(new EntersAbility(new BearEffect()));", &effect("Bear", "", &format!("private Inside in = new Inside(1, 2); static class Inside {{ Effect e; Inside(int n, int m) {{ {made} }} }} public boolean apply(Game game, Ability source) {{ return true; }}"))));
+    let text = inside("n = n + 1; this.e = new DrawEffect(n); this.e = new DrawEffect(m);");
+    assert!(text.contains("draw(b)") && !text.contains("a + 1 + 1"), "{text}");
+    let text = inside("n = n + 1; this.e = new DrawEffect(n);");
+    assert!(text.contains("draw(a + 1)"), "{text}");
+    let text = inside("int k = n; n = m; m = k; this.e = new PairEffect(m, n > 1);");
+    assert!(text.contains("pair_effect(a, b > 1"), "{text}");
     let with = |made: &str, classes: &str| refused(&[("Bear", card("Bear", &format!("{made} this.addAbility(new EntersAbility(new DrawEffect(1)));"), classes))]);
     assert_eq!(with("Effect e = new DrawEffect(1); this.abilities.forEach(a -> a.addEffect(e));", ""), "a function that holds something made before it");
     // Nobody could tell the two apart.
@@ -1290,6 +1442,39 @@ fn what_cannot_be_said_is_left_to_xmage() {
     }
     assert_eq!(predicate("new BearPredicate(1)); f.add(new BearPredicate<>()", "BearPredicate() { this(1); } BearPredicate(int n) { this.n = n; }"), "it was converted");
     assert_eq!(predicate("new BearPredicate(1)); f.add(new BearPredicate<>()", "BearPredicate() { this.n = 1; } BearPredicate(int n) { this.n = n; }"), "BearPredicate: more than one constructor");
+    // One that hands on to another calls that, however many there are in between.
+    let hands = "BearPredicate() { this(1, 2); } BearPredicate(int n, int m) { this(n + m, m, 3); } BearPredicate(String s) { this.n = 7; } BearPredicate(int n, int m, int k) { this.n = n; }";
+    let text = |made: &str, own: &str| {
+        let java = card("Bear", &format!("FilterCard f = new FilterCard(\"x\"); f.add({made}); this.addAbility(new EntersAbility(new CardsEffect(f)));"), &format!("class BearPredicate<T> implements Predicate<Card> {{ int n; {own} public boolean apply(Card c) {{ return n > 0; }} }}"));
+        text_of("Bear", &java)
+    };
+    assert_eq!(text("new BearPredicate()", hands), text("new BearPredicate(1 + 2, 2, 3)", "BearPredicate(int n, int m, int k) { this.n = n; }"));
+    // Wherever it is called, in a class without a name or for a field.
+    let size = "BearPredicate(int n) { this.n = n; } BearPredicate(int n, int m) { this.n = m; }";
+    let nameless = text("new Predicate<Card>() { public boolean apply(Card c) { return new BearPredicate(1).apply(c); } }", size);
+    let field = text("new BearPredicate.Inside()", &format!("{size} static class Inside implements Predicate<Card> {{ BearPredicate p = new BearPredicate(1); public boolean apply(Card c) {{ return p.apply(c); }} }}"));
+    for text in [nameless, field] {
+        assert!(text.contains("part2(1)") && text.contains("part2(a: int) = ") && text.contains("my1 = a"), "{text}");
+    }
+    let other = "} class OtherPredicate implements Predicate<Card> { public boolean apply(Card c) { Predicate<Card> p = new Predicate<Card>() { public boolean apply(Card c) { return new BearPredicate(1, 2).apply(c); } }; return p.apply(c); }";
+    let both = predicate("new BearPredicate(1)); f.add(new OtherPredicate()", &format!("{size} public boolean apply(Card c) {{ return n > 1; }} {other} int n;"));
+    assert_eq!(both, "BearPredicate: more than one constructor");
+    assert_eq!(predicate("new BearPredicate(this.size())", "BearPredicate(int n) { this(n, n); } BearPredicate(int n, int m) { this.n = n; }"), "a constructor that does more than hand on what it is given");
+    // One for any number of things is not followed any further.
+    let many = "BearPredicate(int... all) { this(all.length, \"x\", 1); } BearPredicate(int n, String of, int more) { this.n = n; }";
+    for given in ["3, 4", "3"] {
+        assert_eq!(predicate(&format!("new BearPredicate({given})"), many), "BearPredicate: a constructor for any number of things");
+    }
+    // A function has names of its own.
+    let inside = "BearPredicate(int n) { this(c -> c.size() > n, 1); } BearPredicate(Predicate<Card> p, int n) { this.n = n; }";
+    assert_eq!(predicate("new BearPredicate(3)", inside), "a constructor that does more than hand on what it is given");
+    // A comma between types is none between things.
+    let (one, two) = ("BearPredicate(Map<String, Integer> m) { this.n = m.size(); }", "BearPredicate(int n, int m) { this.n = m; }");
+    assert_eq!(text("new BearPredicate(new HashMap<String, Integer>())", &format!("{one} {two}")), text("new BearPredicate(new HashMap<String, Integer>())", one));
+    // What a function is given is its own, wherever that goes.
+    let size = "BearPredicate(java.util.function.Predicate<Card> p) { this.n = p == null ? 1 : 2; }";
+    let text = text("new BearPredicate()", &format!("BearPredicate() {{ this(c -> c.size() > 1); }} {size}"));
+    assert!(text.contains("part1((a) => a.size() > 1)"), "{text}");
     let asks = "BearPredicate: a copy that nothing it is built on asks for";
     assert_eq!(predicate("new BearPredicate(1)", "BearPredicate(int n) { this.n = n; } BearPredicate(BearPredicate p) { this.n = p.n; } public BearPredicate copy() { return new BearPredicate(this); }"), asks);
     assert_eq!(predicate("new BearPredicate(1)", "BearPredicate(int n) { this.n = n; } public BearPredicate copy() { return new BearPredicate(n); }"), asks);

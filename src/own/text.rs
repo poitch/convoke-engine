@@ -81,7 +81,7 @@ fn done(w: &Words, m: &X, deep: usize, out: &mut String) {
         }
         X::Dot(on, word, args) if **on == X::var("$") => match args.as_slice() {
             [x @ X::With(..)] => thing(w, &format!("{word}("), x, deep, out, ")"),
-            _ => writeln!(out, "{}{word}{}", "  ".repeat(deep), given(w, w.said(word), args)).unwrap(),
+            _ => writeln!(out, "{}{word}{}", "  ".repeat(deep), given(w, w.done(word), args)).unwrap(),
         },
         // Something with a field of its own.
         m => writeln!(out, "{}{}", "  ".repeat(deep), say(w, m, "", LOOSE)).unwrap(),
@@ -225,7 +225,7 @@ pub fn say(w: &Words, x: &X, kind: &str, tight: u8) -> String {
             let doubt = args.is_empty() && (own(n) || w.kind(kind).is_some_and(|e| e.values.iter().any(|v| v.0 == *n)));
             format!("{n}{}", if doubt { "()" } else { &args })
         }
-        X::Dot(on, n, args) if **on == X::var("$") => format!("{n}{}", given(w, w.said(n), args)),
+        X::Dot(on, n, args) if **on == X::var("$") => format!("{n}{}", given(w, w.done(n), args)),
         // A field of something of the card's own.
         X::Dot(on, n, _) if mine(n) && !n.starts_with("my_") => format!("{}.{n}", hold(on)),
         X::Dot(on, n, args) => {
@@ -448,7 +448,7 @@ impl P<'_> {
     /// Something done to what is being made.
     fn done(&mut self) -> R<X> {
         let n = self.id()?;
-        let args = self.args(&n, self.w.said(&n))?;
+        let args = self.args(&n, self.w.done(&n))?;
         let x = X::Dot(Box::new(X::var("$")), n, args);
         // Where all of it is on one line, what is done to a part comes right after it.
         if self.word("with") { self.after(x, LOOSE) } else { Ok(x) }
@@ -852,7 +852,7 @@ impl Lines<'_> {
         self.i += 1;
         let mods = self.below(deep + 1)?;
         let X::Dot(on, n, mut args) = m else { return Err("what is done to a part belongs on the lines below it".into()) };
-        if self.w.said(&n).is_some_and(|r| matches!(r.sort, Sort::Sub(_))) {
+        if self.w.done(&n).is_some_and(|r| matches!(r.sort, Sort::Sub(_))) {
             return Ok(X::With(Box::new(X::Dot(on, n, args)), mods));
         }
         if !mods.is_empty() {

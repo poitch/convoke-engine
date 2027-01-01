@@ -712,7 +712,7 @@ fn convert(args: &[String]) -> Result<(), String> {
         }
     }
     let prog = Program::with(&roots(), Default::default());
-    let lib = Lib::new(&prog);
+    let lib = Arc::new(Lib::new(&prog));
     let mut files: Vec<&(String, PathBuf)> = lib.cards().collect();
     let is = |c: &str, name: &String| c.rsplit('.').next() == Some(name);
     if let Some(n) = f.names.iter().find(|n| !files.iter().any(|(c, _)| is(c, n))) {

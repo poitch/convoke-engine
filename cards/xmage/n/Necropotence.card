@@ -9,7 +9,7 @@ part1(a: effect) = trigger(battlefield, a)
     give event.kind() == event_type.discarded_card
   on triggers
     if this.is_controlled_by(event.player_id())
-      this.effects().at(0).points_to(just(event.target_id()))
+      this.effects().at(0).set_target_pointer(just(event.target_id()))
       give yes
     give no
 
@@ -22,8 +22,8 @@ part2 = once(benefit)
       if b != nothing and a.exile(b, source, game, no, exile_pile(game, source), title_of(source, game, nothing))
         b.turn_face_down(yes, game)
         c: effect = return_to_hand
-        c.says("put that face down card into your hand")
-        c.points_to(just_now(b, game))
+        c.set_text("put that face down card into your hand")
+        c.set_target_pointer(just_now(b, game))
         game.add_delayed(at_next_end_step(c, you), source)
         give yes
       give yes

@@ -1,4 +1,5 @@
 //! XMage's classes, looked at from outside: what a constructor hands on to, and what kind of thing it takes.
+use super::propose::snake;
 use super::tree::*;
 use crate::disk;
 use crate::java::ast::*;
@@ -131,11 +132,41 @@ pub struct Lib {
     /// Methods that give back what they were called on, by name and number.
     fluent: OnceLock<HashSet<(String, usize)>>,
 }
+/// Between those that a class of the card's own is built on, where that is the kind of something.
+pub const ALSO: &str = " & ";
 /// Where a method that is called on something unknown is looked for first.
 const PLACES: &[&str] = &["Player", "Game", "Ability", "Card", "Permanent", "MageObject", "GameEvent", "Effect", "Target", "Filter", "FilterPermanent", "FilterCard", "Cards", "Library", "Mana", "Spell", "GameState", "Combat", "TargetPointer", "Mode", "Modes", "Counters", "Cost", "Costs", "Watcher", "Token", "DynamicValue", "StackObject"];
 /// Whether a method or constructor can be given that many things.
 pub fn takes_as_many(m: &Method, n: usize) -> bool {
     m.params.len() == n || m.varargs && m.params.len() <= n + 1
+}
+/// What a constructor hands on to another one of its class, if that is all it does.
+pub fn handed(m: &Method) -> Option<Vec<Expr>> {
+    match m.body.as_ref()?.stmts().ok()?.as_slice() {
+        [Stmt::Expr(Expr { k: E::Call(None, n, v), .. })] if n.str() == "this" => Some(v.clone()),
+        _ => None,
+    }
+}
+/// What that comes to when the constructor is given `args`, which go by `?` and their names in `given`. None if
+/// something that is not `simple` would be made more than once by that, or not at all, or if a function has it: that
+/// has names of its own.
+pub fn handed_on(m: &Method, given: Vec<X>, args: &[X], simple: &dyn Fn(&X) -> bool) -> Option<Vec<X>> {
+    fn put(x: X, m: &Method, args: &[X], times: &mut [usize]) -> R<X> {
+        let at = |x: &X| if let X::Var(n) = x { n.strip_prefix('?').and_then(|n| m.params.iter().position(|p| p.0.str() == n)) } else { None };
+        if let Some(i) = at(&x) {
+            times[i] += 1;
+            return Ok(args[i].clone());
+        }
+        if matches!(x, X::Fn(..)) {
+            let mut has = false;
+            x.walk(&mut |x| has |= at(x).is_some());
+            return if has { Err("a function has it".into()) } else { Ok(x) };
+        }
+        x.each(&mut |x| put(x, m, args, times))
+    }
+    let mut times = vec![0; args.len()];
+    let all = given.into_iter().map(|g| put(g, m, args, &mut times)).collect::<R<_>>().ok()?;
+    args.iter().zip(times).all(|(a, n)| n == 1 || simple(a)).then_some(all)
 }
 /// Whether a constructor makes a copy of another one of its class.
 fn copies(class: &ClassDecl, m: &Method) -> bool {
@@ -233,27 +264,36 @@ impl Lib {
     /// What a class extends and implements itself. What those do in turn is for whoever asks to go on to.
     fn supers(&self, name: &str) -> Vec<String> {
         let Some(k) = self.class(name) else { return vec![] };
-        k.0.ext.iter().chain(&k.0.imps).map(|t| k.1.class(t.name.str())).collect()
+        // One inside another class is built on what that one can name.
+        let of = |t: &Ty| name.rsplit_once('.').map_or_else(|| k.1.class(t.name.str()), |(outer, _)| self.within(outer, &k, t.name));
+        k.0.ext.iter().chain(&k.0.imps).map(of).collect()
     }
     /// Whether one class is a kind of another, if that can be told.
     pub fn is(&self, name: &str, of: &str) -> Option<bool> {
         if name == of || of == "Object" {
             return Some(true);
         }
+        // What is built on several is whatever one of them is.
+        let any = |near: Vec<Option<bool>>| match near.contains(&Some(true)) {
+            false if near.contains(&None) => None,
+            any => Some(any),
+        };
+        if name.contains(ALSO) {
+            return any(name.split(ALSO).map(|n| self.is(n, of)).collect());
+        }
         // A class of the card's own, as a definition has it, and nobody says here what that is.
         if super::words::own(name) {
             return None;
         }
         // Nothing of Java's own is a kind of something of XMage's.
-        if !self.files.contains_key(name) && !name.contains('.') && self.files.contains_key(of) {
+        if !self.files.contains_key(name) && !name.contains('.') && self.files.contains_key(of.split('.').next().unwrap()) {
             return Some(false);
         }
         let k = self.class(name)?;
         let near: Vec<Option<bool>> = k.0.ext.iter().chain(&k.0.imps).map(|t| self.is(&self.typed(name, &k, t)?, of)).collect();
-        match near.contains(&Some(true)) {
-            true => Some(true),
-            false if near.contains(&None) && k.0.kind != Kind::Enum => None,
-            false => Some(false),
+        match k.0.kind {
+            Kind::Enum => Some(near.contains(&Some(true))),
+            _ => any(near),
         }
     }
     /// Whether a class has a method called so, from wherever.
@@ -287,19 +327,28 @@ impl Lib {
         if self.files.contains_key(&n) || n.contains('.') || !n.starts_with(|c: char| c.is_ascii_uppercase()) {
             return n;
         }
-        let mut near = HashMap::new();
         let mut of = Some(class);
         while let Some(c) = of {
-            self.inside(c, &mut near);
+            if let Some(c) = self.with(c, &n) {
+                return format!("{c}.{n}");
+            }
             of = c.rsplit_once('.').map(|c| c.0);
         }
-        near.remove(&n).unwrap_or(n)
+        n
     }
     /// The same for a type. Nothing is known of a class that only the file it is in knows.
     fn typed(&self, class: &str, k: &Known, ty: &Ty) -> Option<String> {
         let n = self.within(class, k, ty.name);
         let known = self.files.contains_key(&n) || n.contains('.') || !k.1.own.contains(&ty.name);
         known.then(|| n + &"[]".repeat(ty.dims as usize))
+    }
+    /// The one that has a class called so inside of it: this class, or what it is built on.
+    fn with(&self, class: &str, inner: &str) -> Option<String> {
+        let k = self.class(class)?;
+        if k.0.inners.iter().any(|i| i.name.str() == inner) {
+            return Some(class.into());
+        }
+        self.supers(class).iter().find_map(|s| self.with(s, inner))
     }
     /// What a method or constructor of a class calls these things when it is given them.
     pub fn params(&self, class: &str, method: &str, args: &[X]) -> Option<Params> {
@@ -333,8 +382,13 @@ impl Lib {
     pub fn known_anywhere(&self, method: &str, n: usize) -> bool {
         self.anywhere(method).iter().any(|k| k.0.methods.iter().any(|m| m.name.str() == method && takes_as_many(m, n)))
     }
+    /// Reads every class, several at a time, for what has to look at them all.
+    fn read_all(&self) {
+        on_threads(&self.files.keys().collect::<Vec<_>>(), &|n| drop(self.class(n)));
+    }
     fn anywhere(&self, method: &str) -> &[Known] {
         let all = self.methods.get_or_init(|| {
+            self.read_all();
             let mut names: Vec<&String> = self.files.keys().collect();
             names.sort_by_key(|n| (PLACES.iter().position(|p| p == n).unwrap_or(PLACES.len()), *n));
             let mut all: HashMap<String, Vec<Known>> = HashMap::new();
@@ -349,6 +403,7 @@ impl Lib {
     /// Whether a method only does something to what it is called on, and gives that back.
     pub fn fluent(&self, method: &str, n: usize) -> bool {
         let all = self.fluent.get_or_init(|| {
+            self.read_all();
             let (mut this, mut other) = (HashSet::new(), HashSet::new());
             for m in self.files.keys().filter_map(|n| self.class(n)).flat_map(|k| k.0.methods.iter().map(|m| (m.name, m.params.len(), m.body.clone())).collect::<Vec<_>>()) {
                 let Some(b) = m.2.and_then(|b| b.stmts().ok()) else { continue };
@@ -365,22 +420,44 @@ impl Lib {
         });
         all.contains(&(method.to_string(), n))
     }
-    /// What a method of a class gives.
-    fn gives(&self, class: &str, method: &str, n: usize) -> Option<String> {
-        let k = self.class(class)?;
-        match k.0.methods.iter().find(|m| m.name.str() == method && m.params.len() == n) {
-            Some(m) => (!m.tparams.contains(&m.ret.name) && !k.0.tparams.contains(&m.ret.name)).then(|| self.typed(class, &k, &m.ret))?,
-            None => self.supers(class).iter().find_map(|s| self.gives(s, method, n)),
-        }
+    /// What a method of a class gives, if all that could be meant give the same.
+    pub fn gives(&self, class: &str, method: &str, n: usize) -> Option<String> {
+        let mut all = vec![];
+        self.each_called(class, method, n, &mut all);
+        let first = all.first()?.1.clone()?;
+        all.iter().all(|m| m.1.as_ref() == Some(&first)).then_some(first)
     }
-    /// What a constructor with that many things is given where a shorter one of the class does not ask.
-    pub fn usual(&self, class: &str, n: usize) -> Vec<Option<X>> {
-        let Some(k) = self.class(class) else { return vec![] };
+    /// What each method called so takes and gives, but for those that another one takes the place of.
+    fn each_called(&self, class: &str, method: &str, n: usize, out: &mut Vec<(Vec<Ty>, Option<String>)>) {
+        let Some(k) = self.class(class) else { return };
+        for m in k.0.methods.iter().filter(|m| m.name.str() == method && takes_as_many(m, n)) {
+            let takes: Vec<Ty> = m.params.iter().map(|p| p.1).collect();
+            if !out.iter().any(|o| o.0 == takes) {
+                let any = m.tparams.contains(&m.ret.name) || k.0.tparams.contains(&m.ret.name);
+                out.push((takes, if any { None } else { self.typed(class, &k, &m.ret) }));
+            }
+        }
+        // What only its own file knows could have another one.
+        if k.0.ext.iter().chain(&k.0.imps).any(|t| self.typed(class, &k, t).is_none()) {
+            out.push((vec![], None));
+        }
+        self.supers(class).iter().for_each(|s| self.each_called(s, method, n, out));
+    }
+    /// What a constructor that calls these things so is given where a shorter one of the class does not ask.
+    pub fn usual(&self, class: &str, called: &[String]) -> Vec<Option<X>> {
+        let (Some(k), n) = (self.class(class), called.len()) else { return vec![] };
+        let makers = || k.0.methods.iter().filter(|m| m.name.str() == "<init>" && !m.varargs);
+        let whose: Vec<&Method> = makers().filter(|m| m.params.iter().map(|p| snake(p.0.str())).eq(called.iter().cloned())).collect();
         let mut found: Vec<Vec<X>> = vec![vec![]; n];
-        for m in k.0.methods.iter().filter(|m| m.name.str() == "<init>" && !m.varargs && m.params.len() < n) {
+        for m in makers().filter(|m| m.params.len() < n) {
             let own = m.params.iter().map(|(n, t)| (n.to_string(), self.within(class, &k, t.name) + &"[]".repeat(t.dims as usize))).collect();
             let args = m.params.iter().map(|p| X::Var(p.0.to_string())).collect();
             let Some(v) = self.whole(class, args, &own).ok().filter(|v| v.len() == n) else { continue };
+            // Another one that takes as many has nothing to say about this one.
+            let fits = |m: &&Method| m.params.iter().zip(&v).all(|(p, x)| self.fits(&self.type_of(x, &own), &p.1, class, &k).0);
+            if !whose.iter().any(fits) {
+                continue;
+            }
             for (i, x) in v.into_iter().enumerate() {
                 let mut fixed = true;
                 x.walk(&mut |x| fixed &= !matches!(x, X::Var(_) | X::Fn(..)));
@@ -401,16 +478,18 @@ impl Lib {
     pub fn shorter(&self, class: &str, n: usize) -> Vec<(usize, Vec<X>)> {
         let Some(k) = self.class(class) else { return vec![] };
         let mut found: BTreeMap<usize, Option<Vec<X>>> = BTreeMap::new();
-        for m in k.0.methods.iter().filter(|m| m.name.str() == "<init>" && m.params.len() < n && !copies(&k.0, m)) {
+        let (many, makers): (Vec<&Method>, Vec<&Method>) = k.0.methods.iter().filter(|m| m.name.str() == "<init>").partition(|m| m.varargs);
+        for m in makers.into_iter().filter(|m| m.params.len() < n && !copies(&k.0, m)) {
             let own = m.params.iter().enumerate().map(|(i, (_, t))| (format!("$#{i}"), self.within(class, &k, t.name) + &"[]".repeat(t.dims as usize))).collect();
             let args = (0..m.params.len()).map(|i| X::Hole(format!("#{i}"))).collect();
-            let all = self.whole(class, args, &own).ok().filter(|v| v.len() == n && !m.varargs);
+            let all = self.whole(class, args, &own).ok().filter(|v| v.len() == n);
             let one = found.entry(m.params.len()).or_insert(all.clone());
             if *one != all {
                 *one = None;
             }
         }
-        found.into_iter().filter_map(|(i, v)| Some((i, v?))).collect()
+        // One for any number of things may be meant wherever it can be.
+        found.into_iter().filter(|(i, _)| !many.iter().any(|m| takes_as_many(m, *i))).filter_map(|(i, v)| Some((i, v?))).collect()
     }
     /// What kind of thing an expression is, if it is one that can be told from outside.
     pub fn type_of(&self, x: &X, own: &BTreeMap<String, String>) -> Option<String> {
@@ -476,12 +555,7 @@ impl Lib {
     /// The constructor that `new class(args)` calls, if there is no doubt about it.
     fn constructor<'a>(&self, class: &str, k: &'a Known, args: &[X], own: &BTreeMap<String, String>) -> Option<&'a Method> {
         // What a class of the card's own is built on can be told from others, and the class itself cannot.
-        let known = |mut t: String| {
-            while let Some(on) = own.get(&format!("@{t}")).filter(|on| **on != t) {
-                t = on.clone();
-            }
-            t
-        };
+        let known = |t: String| own.get(&format!("@{t}")).cloned().unwrap_or(t);
         let kinds: Vec<Option<String>> = args.iter().map(|a| self.type_of(a, own).map(known)).collect();
         let mut can: Vec<(&Method, bool)> = vec![];
         // What a word is given is never what the class makes a copy of.
@@ -506,49 +580,36 @@ impl Lib {
             _ => None,
         }
     }
+    /// Whether a class may have a constructor that takes these, but for one that makes a copy.
+    pub fn takes(&self, class: &str, args: &[X]) -> bool {
+        let Some(k) = self.class(class) else { return true };
+        let fits = |m: &Method| m.params.iter().zip(args).all(|((_, t), a)| self.fits(&self.type_of(a, &BTreeMap::new()), t, class, &k).0);
+        k.0.methods.iter().any(|m| m.name.str() == "<init>" && m.params.len() == args.len() && !copies(&k.0, m) && fits(m))
+    }
     /// `new class(args)`, written out: if its constructor only calls another one of the class, what that is given.
     pub fn whole(&self, class: &str, mut args: Vec<X>, own: &BTreeMap<String, String>) -> R<Vec<X>> {
         let Some(k) = self.class(class) else { return Ok(args) };
         for _ in 0..12 {
             let Some(m) = self.constructor(class, &k, &args, own) else { break };
-            let Some(body) = &m.body else { break };
-            let stmts = body.stmts()?;
-            let [Stmt::Expr(Expr { k: E::Call(None, name, given), .. })] = stmts.as_slice() else { break };
-            if name.str() != "this" {
-                break;
-            }
+            let Some(given) = handed(m) else { break };
             let mut names = super::read::Scope::new(k.1.clone());
             self.inside(class, &mut names.near);
             names.consts = k.0.fields.iter().filter(|f| f.mods & m::STATIC != 0).map(|f| (f.name, class.to_string())).collect();
-            m.params.iter().for_each(|(n, _)| names.bind(*n, n.str()));
+            m.params.iter().for_each(|(n, _)| names.bind(*n, &format!("?{n}")));
             let given: R<Vec<X>> = given.iter().map(|g| super::read::expr(g, &mut names)).collect();
             // What does more than pass on what it was given stays with the class.
             let Ok(given) = given else { break };
             let mut plain = true;
-            let mut used: HashMap<String, usize> = HashMap::new();
             given.iter().for_each(|g| {
-                g.walk(&mut |x| match x {
-                    X::Var(n) => *used.entry(n.clone()).or_default() += 1,
-                    X::Call(c, n, _) => plain &= **c == X::Class("StaticValue".into()) && n == "get",
-                    X::Null | X::Bool(_) | X::Int(_) | X::Str(_) | X::Class(_) | X::Get(..) | X::New(..) => {}
-                    _ => plain = false,
+                g.walk(&mut |x| plain &= match x {
+                    X::Call(c, n, _) => **c == X::Class("StaticValue".into()) && n == "get",
+                    X::Var(n) => n.starts_with('?'),
+                    x => matches!(x, X::Null | X::Bool(_) | X::Int(_) | X::Str(_) | X::Class(_) | X::Get(..) | X::New(..)),
                 })
             });
-            let at = |n: &str| m.params.iter().position(|p| p.0.str() == n);
             let simple = |x: &X| matches!(x, X::Null | X::Bool(_) | X::Int(_) | X::Str(_) | X::Get(..));
-            plain &= used.iter().all(|(n, times)| at(n).is_some_and(|i| *times == 1 || simple(&args[i])));
-            // Something that is made and then not used would be lost.
-            plain &= m.params.iter().zip(&args).all(|((n, _), a)| used.contains_key(n.str()) || simple(a));
-            if !plain {
-                break;
-            }
-            fn put(x: X, at: &dyn Fn(&str) -> Option<usize>, args: &[X]) -> R<X> {
-                match x {
-                    X::Var(n) => Ok(args[at(&n).ok_or("a name from nowhere")?].clone()),
-                    x => x.each(&mut |x| put(x, at, args)),
-                }
-            }
-            args = given.into_iter().map(|g| put(g, &at, &args)).collect::<R<_>>()?;
+            let Some(all) = Some(given).filter(|_| plain).and_then(|g| handed_on(m, g, &args, &simple)) else { break };
+            args = all;
         }
         Ok(args)
     }

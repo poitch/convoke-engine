@@ -15,7 +15,7 @@ part1(a: effect, b: boolean) = trigger(battlefield, a, b)
       a: id = game.combat().defender(this.source_id(), game)
       if a != nothing
         for b: effect in this.effects()
-          b.points_to(just_now(a, game))
+          b.set_target_pointer(just_now(a, game))
         give yes
     give no
   on rule

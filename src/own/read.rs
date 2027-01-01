@@ -1,6 +1,7 @@
 //! From Java's syntax to the tree, with the names of locals and fields taken away.
 use super::lib::Names;
 use super::tree::*;
+use super::words::camel;
 use crate::java::ast::*;
 use crate::java::sym::{intern, Sym};
 use std::collections::{HashMap, HashSet};
@@ -72,8 +73,12 @@ pub fn letter(n: usize) -> String {
 pub const SETS: &str = "something sets a constant of a class";
 /// What is set. A constant of a class is what it is from the start, wherever it is used.
 fn set(e: &Expr, sc: &mut Scope) -> R<X> {
+    // `Outer.Inner` is one too.
+    fn class(x: &X) -> bool {
+        matches!(x, X::Class(_)) || matches!(x, X::Get(on, n) if camel(n) && class(on))
+    }
     match expr(e, sc)? {
-        X::Get(on, _) if matches!(*on, X::Class(_)) => Err(SETS.into()),
+        X::Get(on, _) if class(&on) => Err(SETS.into()),
         x => Ok(x),
     }
 }

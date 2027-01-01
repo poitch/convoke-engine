@@ -11,6 +11,8 @@
 #   mod N WORD(...) = JAVA     what is done to something while it is made
 #   on WORD(...) = JAVA        a method that the rules call
 #
+# `mod` and `sub` serve for nothing else, and no other line does for that, so a `mod` and a `dot` can have the same word.
+#
 # In the Java, $name is what the definition gives, $$name a list of it, and $ the thing the line is about.
 # In the brackets, `name: kind` says what can be given: a value of that enum, or
 #
