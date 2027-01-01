@@ -201,10 +201,8 @@ fn raw(lib: &Lib, w: &Words, src: &str) -> R<(Card, Constants)> {
         }
     }
     let whole = |c: &String| {
-        let mut all = vec![c.clone()];
-        while let Some(o) = m.outer.get(&all[0]) {
-            all.insert(0, o.clone());
-        }
+        let mut all: Vec<&str> = [c].into_iter().chain(m.outside_of(c)).map(String::as_str).collect();
+        all.reverse();
         all.join(".").replace(OWN, "")
     };
     let constants = m.shared.iter().map(|(c, n)| (whole(c), n.clone())).collect();
@@ -217,6 +215,8 @@ fn calls(mut classes: Vec<(Arc<ClassDecl>, Scope)>) -> R<HashSet<(String, Option
     let mut out = HashSet::new();
     while let Some((c, mut sc)) = classes.pop() {
         sc.made = Default::default();
+        // Whether a class can use what is around it is for when it is converted, and its own fields are known.
+        sc.around.clear();
         let mut all = vec![];
         for (m, b) in c.methods.iter().filter_map(|m| Some((m, m.body.as_ref()?))) {
             // What it is given is its own, whatever else is called so.
@@ -241,9 +241,13 @@ fn calls(mut classes: Vec<(Arc<ClassDecl>, Scope)>) -> R<HashSet<(String, Option
             });
             Ok(x)
         })?;
-        // Those without a name can make something too.
+        // Those without a name can make something too. What one has itself comes before what is around it.
         let made: Vec<_> = sc.made.lock().unwrap().drain(..).map(|m| m.decl).collect();
-        classes.extend(made.into_iter().map(|c| (c, sc.clone())));
+        for c in made {
+            let mut sc = sc.clone();
+            sc.fields.extend(own_fields(&c));
+            classes.push((c, sc));
+        }
     }
     Ok(out)
 }
@@ -311,6 +315,11 @@ impl<'a> Maker<'a> {
     /// A class of the card's own, by what it goes by here.
     fn own(&self, class: &str) -> Option<&Arc<ClassDecl>> {
         self.classes.get(class)
+    }
+    /// The classes that one is written inside of, from the nearest out.
+    fn outside_of(&self, class: &str) -> impl Iterator<Item = &String> {
+        let outer = &self.outer;
+        std::iter::successors(outer.get(class), move |o| outer.get(*o))
     }
     /// What a class of the card's own is built on.
     fn roots(&self, class: &str) -> &[String] {
@@ -380,13 +389,8 @@ impl<'a> Maker<'a> {
         let mut sc = self.nowhere();
         sc.around = self.around.get(c.name.str()).cloned().unwrap_or_default();
         // Classes that this one is inside of, and at last itself.
-        let mut around = vec![];
-        let mut next = self.outer.get(c.name.str());
-        while let Some(o) = next {
-            around.push(self.classes[o].clone());
-            next = self.outer.get(o);
-        }
-        for c in around.iter().rev().map(|c| &**c).chain([c]) {
+        let around: Vec<_> = self.outside_of(c.name.str()).map(|o| &*self.classes[o]).collect();
+        for c in around.into_iter().rev().chain([c]) {
             // What a class has comes before what is around it, and that before what the file brings in.
             sc.consts.retain(|n, _| !self.holds_field(c, *n));
             sc.statics.retain(|n, _| !self.holds_field(c, *n) && !self.holds_method(c, *n));
@@ -774,7 +778,7 @@ impl<'a> Maker<'a> {
             return Ok(name);
         }
         // What a class is inside of has methods too, that need no saying whose they are.
-        let mut around = std::iter::successors(self.outer.get(&self.me), |o| self.outer.get(*o)).filter_map(|o| self.own(o));
+        let mut around = self.outside_of(&self.me).filter_map(|o| self.own(o));
         match JAVAS_METHODS.contains(&name.as_str()) && !around.any(|c| self.holds_method(c, intern(&name))) {
             true => Ok(name),
             false => Err(format!("whose {name} is meant?")),
@@ -785,11 +789,8 @@ impl<'a> Maker<'a> {
         if *on != X::var("this") {
             return on;
         }
-        let fixed = |c: &Arc<ClassDecl>| self.methods.iter().any(|m| m.fixed && m.class == c.name.str() && my(&m.name) == method && m.n == n);
-        match self.own(&self.me).filter(|c| fixed(c)) {
-            Some(c) => Box::new(X::Class(c.name.to_string())),
-            None => on,
-        }
+        let fixed = self.methods.iter().any(|m| m.fixed && m.class == self.me && my(&m.name) == method && m.n == n);
+        if fixed { Box::new(X::Class(self.me.clone())) } else { on }
     }
     /// The same for a field.
     fn field(&self, on: &X, name: String) -> R<String> {

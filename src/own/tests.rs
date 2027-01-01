@@ -632,12 +632,16 @@ fn a_name_means_what_it_does_in_java() {
     for (class, of) in [
         ("static int count() { return 1; } static class Mid { static class Deep implements Comparator<Card>", "count"),
         ("static int name() { return 1; } static class Mid { static class Deep", "name"),
+        ("static class Mid { static int name() { return 1; } static class Deep", "name"),
         ("static class Mid implements Comparator<Card> { class Deep", "reversed"),
     ] {
         let own = format!("{class} {{ Object get() {{ return {of}(); }} }} }} public boolean apply(Game game, Ability source) {{ return new Mid.Deep().get() == null; }}");
         let java = card("Bear", "this.addAbility(new EntersAbility(new BearEffect()));", &effect("Bear", "", &own));
         assert_eq!(refused(&[("Bear", java)]), format!("Deep: whose {of} is meant?"));
     }
+    // Two classes can have a method by one name, and only that of one of them needs nobody to do it.
+    let java = meant("DrawEffect", "static int twice(int n) { return n; } static class Deep { int twice(int n) { return 2 * n; } int get() { return twice(7); } }", "new Deep().get() + twice(8)", "");
+    assert!(java.contains("this.twice(7)") && java.contains("BearPart1.twice(8)"), "{java}");
     // A constant around a class is nearer than what the file brings in.
     let java = meant("DrawEffect", "static final int held = 5; static class Deep { int get() { return held; } }", "new Deep().get()", "");
     assert!(java.contains("return 5;"), "{java}");
@@ -2110,6 +2114,18 @@ fn what_cannot_be_said_is_left_to_xmage() {
     let first = calf("Calf", &format!("Predicate<Card> p = {}; return p.apply(c);", nameless("c.size() > 5")));
     let two = text_of("Bear", &card("Bear", &made.replace("new Calf(1)", "new Calf(1)); f.add(new Doe(1)"), &(first + &calf("Doe", "return false;"))));
     assert!(two.contains("give the_card.size() > 5") && two.contains("give no"), "{two}");
+    // Nor is a field of a class without a name, when that is made in another one.
+    let inside = nameless("n > 5").replacen("{ public", "{ int n = 1; public", 1);
+    let outside = nameless("p.apply(c)").replacen("{ return", &format!("{{ Predicate<Card> p = {inside}; return"), 1);
+    let both = text_of("Bear", &card("Bear", &format!("int n = 3; {made}").replace(&nameless("true"), &outside), &calf("Calf", "return false;")));
+    assert!(both.contains("my1: int = 1\n  on apply_card\n    give my1 > 5"), "{both}");
+    // It can set that, also where the class around it has a constant called so.
+    let sets = nameless("n > 5").replacen("{ public", "{ int m = 1; public", 1).replacen("{ return n", "{ m = 2; return m", 1);
+    let holds = |gives: &str| card("Bear", &made, &calf("Calf", gives).replacen("{ int n;", "{ static final int m = 4; int n;", 1));
+    let both = text_of("Bear", &holds(&format!("Predicate<Card> p = {sets}; return p.apply(c);")));
+    assert!(both.contains("my1 = 2"), "{both}");
+    // A local around it is not there for it.
+    assert_eq!(refused(&[("Bear", holds(&format!("int k = c.size(); Predicate<Card> p = {}; return p.apply(c);", nameless("k > 5"))))]), "Made 2: a class made in the middle of an expression that uses the k around it");
     let other = "} class OtherPredicate implements Predicate<Card> { public boolean apply(Card c) { Predicate<Card> p = new Predicate<Card>() { public boolean apply(Card c) { return new BearPredicate(1, 2).apply(c); } }; return p.apply(c); }";
     let both = predicate("new BearPredicate(1)); f.add(new OtherPredicate()", &format!("{size} public boolean apply(Card c) {{ return n > 1; }} {other} int n;"));
     assert_eq!(both, "BearPredicate: more than one constructor");
