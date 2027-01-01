@@ -107,13 +107,9 @@ pub struct Lib {
     methods: OnceLock<HashMap<(String, usize), Vec<String>>>,
     /// Methods that give back what they were called on, by name and number.
     fluent: OnceLock<HashSet<(String, usize)>>,
-    /// Methods that do something to what they are called on, by name.
-    changes: OnceLock<HashSet<String>>,
 }
 /// Kinds of constants of which nobody can tell one from another like it.
 pub const ALIKE: &[&str] = &["Filter", "Condition", "DynamicValue", "Hint", "Predicate"];
-/// What does something to a list or the like of Java's own.
-const CHANGES: &[&str] = &["add", "addAll", "put", "putAll", "putIfAbsent", "remove", "removeAll", "removeIf", "retainAll", "clear", "compute", "computeIfAbsent", "computeIfPresent", "merge", "sort", "replaceAll", "set"];
 /// Where a method that is called on something unknown is looked for first.
 const PLACES: &[&str] = &["Player", "Game", "Ability", "Card", "Permanent", "MageObject", "GameEvent", "Effect", "Target", "Filter", "FilterPermanent", "FilterCard", "Cards", "Library", "Mana", "Spell", "GameState", "Combat", "TargetPointer", "Mode", "Modes", "Counters", "Cost", "Costs", "Watcher"];
 /// Whether a constructor makes a copy of another one of its class.
@@ -141,7 +137,7 @@ impl Lib {
                 v.retain(rules);
             }
         }
-        Lib { files, cards, lent: OnceLock::new(), seen: Default::default(), methods: OnceLock::new(), fluent: OnceLock::new(), changes: OnceLock::new() }
+        Lib { files, cards, lent: OnceLock::new(), seen: Default::default(), methods: OnceLock::new(), fluent: OnceLock::new() }
     }
     /// The whole name of a class, if only one is called so.
     pub fn full(&self, name: &str) -> Option<String> {
@@ -150,6 +146,10 @@ impl Lib {
             [(full, _)] => Some(inner.map_or(full.clone(), |i| format!("{full}.{i}"))),
             _ => None,
         }
+    }
+    /// All cards by their whole names, and where they are.
+    pub fn cards(&self) -> impl Iterator<Item = &(String, PathBuf)> {
+        self.cards.values()
     }
     pub fn card(&self, name: &str) -> Option<&String> {
         self.cards.get(name).map(|c| &c.0)
@@ -163,7 +163,7 @@ impl Lib {
             let seen = Mutex::new(vec![]);
             let work = || {
                 while let Some((name, path)) = cards.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let one = disk::text(path).and_then(|s| Speaks::of(&s));
+                    let one = Speaks::of(&disk::there(path));
                     seen.lock().unwrap().extend(one.map(|s| (*name, path.parent(), s)));
                 }
             };
@@ -201,7 +201,7 @@ impl Lib {
             }),
             None => self.files.get(name).and_then(|v| match v.as_slice() {
                 [(full, path)] => {
-                    let src = crate::vm::ours::java(full).map(String::from).or_else(|| disk::text(path))?;
+                    let src = crate::vm::ours::java(full).map(String::from).unwrap_or_else(|| disk::there(path));
                     let f = parse(&src).ok()?;
                     let c = f.classes.iter().find(|c| c.name.str() == name)?.clone();
                     Some(Arc::new((c, Arc::new(Names::of(&f)))))
@@ -299,43 +299,6 @@ impl Lib {
         });
         all.contains(&(method.to_string(), n))
     }
-    /// Whether a method of this name does something to a filter, a condition and so on, or to a list: it sets
-    /// what that has, or does such a thing to it. One that answers something is asked, whatever it remembers.
-    pub fn changes(&self, method: &str) -> bool {
-        let all = self.changes.get_or_init(|| {
-            /// Whether it is the thing itself, or something that it has.
-            fn held(x: &X) -> bool {
-                match x {
-                    X::Var(n) => n == "this" || n == "super",
-                    X::Get(on, _) | X::At(on, _) | X::Call(on, _, _) => held(on),
-                    _ => false,
-                }
-            }
-            let mut out: HashSet<String> = CHANGES.iter().map(|n| n.to_string()).collect();
-            // What each of the others calls on what the thing has.
-            let mut calls: Vec<(String, HashSet<String>)> = vec![];
-            for (class, k) in self.files.keys().filter(|n| ALIKE.iter().any(|a| self.is(n, a) == Some(true))).filter_map(|n| Some((n, self.class(n)?))) {
-                let tells = |t: &Ty| t.name.str() == "void" || self.is(class, &k.1.class(t.name.str())) == Some(true);
-                for m in k.0.methods.iter().filter(|m| m.name.str() != "<init>" && tells(&m.ret)) {
-                    let mut names = super::read::Scope::new(k.1.clone());
-                    m.params.iter().for_each(|(n, _)| names.bind(*n, n.str()));
-                    let Some(b) = m.body.as_ref().and_then(|b| b.stmts().ok()).and_then(|b| super::read::stmts(&b, &mut names).ok()) else { continue };
-                    let mut called = HashSet::new();
-                    X::Fn(vec![], b).walk(&mut |x| match x {
-                        X::Set(_, l, _) | X::Step(_, _, l) if held(l) => drop(out.insert(m.name.to_string())),
-                        X::Call(on, n, _) if held(on) => drop(called.insert(n.clone())),
-                        _ => {}
-                    });
-                    calls.push((m.name.to_string(), called));
-                }
-            }
-            while let Some(i) = calls.iter().position(|(_, c)| c.iter().any(|n| out.contains(n))) {
-                out.insert(calls.swap_remove(i).0);
-            }
-            out
-        });
-        all.contains(method)
-    }
     /// What a method of a class gives.
     fn gives(&self, class: &str, method: &str, n: usize) -> Option<String> {
         let k = self.class(class)?;
@@ -405,6 +368,9 @@ impl Lib {
             X::Class(c) => own.get(&format!("@{c}"))?.clone(),
             X::Get(c, n) => {
                 let X::Class(c) = &**c else { return None };
+                if let Some(ty) = own.get(&format!("{c}.{n}")) {
+                    return Some(ty.clone());
+                }
                 let k = self.class(c)?;
                 match k.0.consts.iter().any(|e| e.name.str() == n) {
                     true => c.clone(),

@@ -69,6 +69,8 @@ git -C "$AT" diff --name-status --no-renames "$FROM" "$TO" -- Mage.Sets/src/mage
 git -C "$AT" diff --name-only "$FROM" "$TO" -- Mage/src/main > "$OUT/core.txt"
 of() { awk -v k="$1" '$1 == k { n = split($2, p, "/"); sub(/\.java$/, "", p[n]); print p[n] }' "$OUT/cards.txt"; }
 some() { of "$1" | head -"${2:-40}" | paste -sd ' ' - ; }
+# What `convert` counted, the cards that it names for this, and how it ended if that was something else.
+told() { grep -E '^[0-9]+ of ' "$1" || true; grep -E "^($2)" "$1" | cut -c1-300 | head -40; tail -1 "$1" | grep -vE "^([0-9]+ of |$2)" || true; }
 
 export XMAGE_SRC="$NEXT"
 # Our definitions as this version has them, without words that the engine does not know yet. A card that needs
@@ -81,7 +83,7 @@ OWN_CARDS="$OUT/words/xmage" "$E" cards > "$OUT/build.txt" 2>&1 &
 { "$E" natives --against natives.txt; } > "$OUT/natives.txt" 2>&1 &
 "$E" natives > "$OUT/marks.txt" 2>&1 &
 OWN_CARDS="$OUT/words/xmage" "$E" check > "$OUT/check.txt" 2>&1 &
-"$E" convert --check --quiet > "$OUT/convert.txt" 2>&1 &
+{ "$E" convert --check --quiet || [ $? = 1 ] || echo "it was ended before it was through"; } > "$OUT/convert.txt" 2>&1 &
 wait || true
 : > "$OUT/tests.tsv" # written once the tests are through, which they may never be
 OWN_CARDS="$OUT/words/xmage" "$E" test --threads "${THREADS:-6}" --secs "${SECS:-500}" --each 25 --out "$OUT/tests.tsv" > "$OUT/tests.txt" 2>&1 || true
@@ -102,7 +104,7 @@ OWN_CARDS="$OUT/words/xmage" "$E" test --threads "${THREADS:-6}" --secs "${SECS:
     fi
     echo "## Java behind native code"; echo; echo '```'; cat "$OUT/natives.txt"; echo '```'; echo
     echo "## Not understood"; echo; echo '```'; head -20 "$OUT/check.txt"; tail -1 "$OUT/check.txt"; echo '```'; echo
-    echo "## Our definitions of its cards"; echo; echo '```'; grep -E '^(!|XMage has no|the definition of)' "$OUT/again.txt" || true; tail -1 "$OUT/again.txt"; grep '^! the definition of' "$OUT/convert.txt" || true; tail -1 "$OUT/convert.txt"; echo '```'; echo
+    echo "## Our definitions of its cards"; echo; echo '```'; told "$OUT/again.txt" '!|XMage has no|the definition of'; told "$OUT/convert.txt" '! the definition of|! .* (is another card|cannot be built from)'; echo '```'; echo
     echo "## XMage's tests"; echo; echo '```'; tail -4 "$OUT/tests.txt" | cut -c1-600; echo '```'; echo
     [ -s "$OUT/tests.tsv" ] || { echo "**They did not get to the end, so nothing is known of them.**"; echo; }
     echo "Failing here and not on $USED:"; echo; echo '```'

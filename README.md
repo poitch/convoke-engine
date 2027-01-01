@@ -247,7 +247,7 @@ written the way XMage writes its own, and they are built into the engine.
 
 The cards that XMage has are getting definitions of our own. A tool writes them, and writes them again
 when XMage changes a card.
-[cards/xmage](cards/xmage/README.md) has the first 36.
+[cards/xmage](cards/xmage/README.md) has the first 37.
 
 ## Following XMage
 

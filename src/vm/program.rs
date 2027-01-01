@@ -432,10 +432,11 @@ impl Program {
         if let Some(java) = super::ours::java(name) {
             return Ok(java.into());
         }
-        if let Some(def) = self.own.get(&intern(name)) {
+        // What has a definition goes by its class. The path of a file need not be kept as a name.
+        if let Some(def) = Some(name).filter(|n| !n.contains('/')).and_then(|n| self.own.get(&intern(n))) {
             return crate::own::java(self.lib(), name, def);
         }
-        Ok(disk::text(path).unwrap_or_else(|| disk::down(path, &"it was there when the engine started, and is not any more")))
+        Ok(disk::there(path))
     }
 
     fn read_file(&self, path: &Path) {

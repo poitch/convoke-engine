@@ -45,7 +45,7 @@ pub fn file(lib: &Lib, w: &Words, full: &str, card: &Card) -> R<String> {
 
 struct Java<'a> {
     card: &'a str,
-    /// Things that are made once for the class: `static` methods and fields.
+    /// `static` methods for what Java has no expression for.
     spare: Vec<String>,
     n: usize,
     used: BTreeSet<String>,
@@ -103,11 +103,22 @@ impl<'a> Java<'a> {
             out.push_str("    instance;\n");
         }
         // Java makes them in the order they are written, and one can need another.
-        let mut left: Vec<&(String, X)> = shared.iter().collect();
+        let mut left: Vec<_> = shared.iter().map(|(n, x)| (n, x, self.needs(x, true), self.needs(x, false))).collect();
         while !left.is_empty() {
-            let at = left.iter().position(|l| !self.needs(&l.1).iter().any(|n| left.iter().any(|l| l.0 == *n))).ok_or("things that need each other to be made")?;
-            let (n, x) = left.remove(at);
-            let (ty, first) = (self.kind(x), self.lasting(x)?);
+            // All that one needs, and what those need.
+            let behind = |n: &String| {
+                let (mut all, mut open) = (BTreeSet::new(), vec![n.clone()]);
+                while let Some(l) = open.pop().and_then(|n| left.iter().find(|l| *l.0 == n)) {
+                    open.extend(left.iter().map(|o| o.0.clone()).filter(|o| l.2.contains(o) && all.insert(o.clone())));
+                }
+                all
+            };
+            // Of some that go round in a circle, by what their methods speak of, not all is asked for while they are
+            // made. So the first of them is one that needs none of the others for what is sure to be.
+            let first = |l: &(&String, &X, BTreeSet<String>, BTreeSet<String>)| !left.iter().any(|o| o.0 != l.0 && l.3.contains(o.0)) && behind(l.0).iter().all(|o| o == l.0 || behind(o).contains(l.0));
+            let at = left.iter().position(first).ok_or("things that need each other to be made")?;
+            let (n, x, ..) = left.remove(at);
+            let (ty, first) = (self.kind(x), self.before(x, &[])?);
             self.spare.drain(..).for_each(|s| out.push_str(&s));
             writeln!(out, "    static final {ty} {n} = {first};").unwrap();
         }
@@ -136,21 +147,21 @@ impl<'a> Java<'a> {
             for m in &p.mods {
                 self.done(m, "this", &mut body)?;
             }
-            self.block(&p.begin, 2, &mut body)?;
+            self.block(&p.begin, 2, &mut body);
             body += "    }\n";
         }
         if copied && p.copy != Copy::None {
             let mut given = format!("return {};", if p.single { "this".into() } else { format!("new {name}(this)") });
             if let Copy::Own(b) = &p.copy {
                 given.clear();
-                self.block(b, 2, &mut given)?;
+                self.block(b, 2, &mut given);
             } else if !p.single {
                 writeln!(body, "    private {name}(final {name} old) {{").unwrap();
                 if on == "extends" {
                     body += "        super(old);\n";
                 }
                 if let Copy::From(b) = &p.copy {
-                    self.block(b, 2, &mut body)?;
+                    self.block(b, 2, &mut body);
                 } else {
                     for f in &p.fields {
                         let v = format!("old.{}", f.name);
@@ -174,7 +185,7 @@ impl<'a> Java<'a> {
                 }
             };
             writeln!(body, "{head} {{").unwrap();
-            self.block(&m.body, 2, &mut body)?;
+            self.block(&m.body, 2, &mut body);
             body += "    }\n";
         }
         self.spare.drain(..).for_each(|s| out.push_str(&s));
@@ -182,16 +193,25 @@ impl<'a> Java<'a> {
         *out += "}\n";
         Ok(())
     }
-    /// The names this speaks of when it is made, and those that the card's own classes in it do.
-    fn needs(&self, x: &X) -> BTreeSet<String> {
+    /// The names this speaks of when it is made, and those that the card's own classes in it do, with the methods
+    /// that are called there: with `any`, all that they have, since XMage's classes call some of them too.
+    fn needs(&self, x: &X, any: bool) -> BTreeSet<String> {
         let (mut all, mut left) = (BTreeSet::new(), vec![x.clone()]);
+        let body = |m: &super::card::Method| X::Fn(vec![], m.body.clone());
         while let Some(x) = left.pop() {
             x.walk(&mut |x| {
-                let (X::New(n, _) | X::Var(n)) = x else { return };
+                let (X::New(n, _) | X::Var(n) | X::Call(_, n, _)) = x else { return };
                 if !all.insert(n.clone()) {
                     return;
                 }
+                if let X::Call(..) = x {
+                    return left.extend(self.parts.iter().flat_map(|p| &p.methods).filter(|m| m.own.is_some() && m.word == *n).map(body));
+                }
+                // Not the card itself, which is not made for this.
                 if let Some(p) = self.parts.iter().find(|p| p.name == *n) {
+                    if any {
+                        left.extend(p.methods.iter().map(body));
+                    }
                     left.extend(p.fields.iter().filter_map(|f| f.first.clone()).chain([p.make.clone(), X::Fn(vec![], p.begin.clone())]));
                     left.extend(p.lets.iter().map(|l| l.1.clone()).chain(p.mods.iter().cloned()));
                 }
@@ -227,7 +247,7 @@ impl<'a> Java<'a> {
     fn before(&mut self, x: &X, params: &[String]) -> R<String> {
         fn go(j: &mut Java, x: X, params: &[String]) -> R<X> {
             if !matches!(x, X::With(..)) {
-                return if matches!(x, X::Fn(..)) { j.once(x) } else { x.each(&mut |x| go(j, x, params)) };
+                return if matches!(x, X::Fn(..)) { Ok(x) } else { x.each(&mut |x| go(j, x, params)) };
             }
             j.n += 1;
             let n = format!("k{}", j.n);
@@ -252,8 +272,8 @@ impl<'a> Java<'a> {
                 first.push((n.clone(), x, mods));
                 Ok(X::Var(n))
             }
-            // It can run any number of times, and what it uses is made once.
-            x @ X::Fn(..) => self.once(x),
+            // What is in it is made when it runs.
+            x @ X::Fn(..) => Ok(x),
             x => x.each(&mut |x| self.apart(x, first)),
         }
     }
@@ -266,122 +286,67 @@ impl<'a> Java<'a> {
         writeln!(out, "        {};", self.act(&m, on)).unwrap();
         Ok(())
     }
-    /// Something in a method that is always the same: it is made once.
-    fn lasting(&mut self, x: &X) -> R<String> {
-        let x = self.once(x.clone())?;
-        Ok(self.x(&x, ""))
-    }
-    fn once(&mut self, x: X) -> R<X> {
-        if !matches!(x, X::With(..)) {
-            // The card's own code may do something to what it is given, and so may whoever keeps it.
-            let keeps = |n: &str| ["my_", "set", "add", "with", "put"].iter().any(|p| n.starts_with(p));
-            return match x {
-                X::New(c, v) if !own(&c) && !self.filters(&c) => Ok(X::New(c, all(v, &mut |x| self.given(x))?)),
-                X::Call(on, n, v) if !keeps(&n) => {
-                    let on = if n == "match" { self.given(*on)? } else { self.once(*on)? };
-                    Ok(X::Call(Box::new(on), n, all(v, &mut |x| self.given(x))?))
-                }
-                x => x.each(&mut |x| self.once(x)),
-            };
-        }
-        self.n += 1;
-        let (n, ty) = (format!("k{}", self.n), self.kind(&x));
-        let mut s = format!("    private static {ty} {n}() {{\n");
-        let made = self.made(&x, &mut s)?;
-        writeln!(s, "        return {made};\n    }}\n    private static final {ty} {n} = {n}();").unwrap();
-        self.spare.push(s);
-        Ok(X::Var(n))
-    }
-    /// Something that XMage's code is given, or that is only asked. A filter that is always the same is made
-    /// once too: when a word of a card changes, `vm/words.rs` looks for those in its classes. One inside
-    /// another filter is not, since a card can ask for that one and add something to it.
-    fn given(&mut self, x: X) -> R<X> {
-        if let X::If(c, y, n) = x {
-            return Ok(X::If(Box::new(self.once(*c)?), Box::new(self.given(*y)?), Box::new(self.given(*n)?)));
-        }
-        let x = self.once(x)?;
-        if !self.is_filter(&x) {
-            return Ok(x);
-        }
-        self.n += 1;
-        let (n, ty) = (format!("k{}", self.n), self.kind(&x));
-        let s = format!("    private static final {ty} {n} = {};\n", self.x(&x, ""));
-        self.spare.push(s);
-        Ok(X::Var(n))
-    }
-    fn is_filter(&self, x: &X) -> bool {
-        let mut same = true;
-        x.walk(&mut |x| same &= matches!(x, X::New(..) | X::Array(..) | X::Class(_) | X::Get(..) | X::Null | X::Bool(_) | X::Int(_) | X::Str(_)));
-        same && matches!(x, X::New(c, _) if self.filters(c))
-    }
-    fn filters(&self, c: &str) -> bool {
-        !own(c) && self.lib.is_some_and(|l| l.is(c, "Filter") == Some(true))
-    }
-    fn block(&mut self, b: &[St], deep: usize, out: &mut String) -> R<()> {
+    fn block(&mut self, b: &[St], deep: usize, out: &mut String) {
         let pad = "    ".repeat(deep);
         for s in b {
             match s {
                 St::Let(n, t, x) => {
-                    let x = x.as_ref().map(|x| self.lasting(x)).transpose()?;
-                    writeln!(out, "{pad}{} {n}{};", self.name(t), x.map_or(String::new(), |x| format!(" = {x}"))).unwrap();
+                    let x = x.as_ref().map_or(String::new(), |x| format!(" = {}", self.x(x, "")));
+                    writeln!(out, "{pad}{} {n}{x};", self.name(t)).unwrap();
                 }
-                St::Do(x) => {
-                    let x = self.once(x.clone())?;
-                    writeln!(out, "{pad}{};", self.act(&x, "")).unwrap();
-                }
+                St::Do(x) => writeln!(out, "{pad}{};", self.act(x, "")).unwrap(),
                 St::If(c, y, n) => {
-                    writeln!(out, "{pad}if ({}) {{", self.lasting(c)?).unwrap();
-                    self.block(y, deep + 1, out)?;
+                    writeln!(out, "{pad}if ({}) {{", self.x(c, "")).unwrap();
+                    self.block(y, deep + 1, out);
                     if !n.is_empty() {
                         writeln!(out, "{pad}}} else {{").unwrap();
-                        self.block(n, deep + 1, out)?;
+                        self.block(n, deep + 1, out);
                     }
                     writeln!(out, "{pad}}}").unwrap();
                 }
                 St::Each(n, t, x, b) => {
-                    writeln!(out, "{pad}for ({} {n} : {}) {{", self.name(t), self.lasting(x)?).unwrap();
-                    self.block(b, deep + 1, out)?;
+                    writeln!(out, "{pad}for ({} {n} : {}) {{", self.name(t), self.x(x, "")).unwrap();
+                    self.block(b, deep + 1, out);
                     writeln!(out, "{pad}}}").unwrap();
                 }
                 St::While(c, b) => {
-                    writeln!(out, "{pad}while ({}) {{", self.lasting(c)?).unwrap();
-                    self.block(b, deep + 1, out)?;
+                    writeln!(out, "{pad}while ({}) {{", self.x(c, "")).unwrap();
+                    self.block(b, deep + 1, out);
                     writeln!(out, "{pad}}}").unwrap();
                 }
                 St::Until(b, c) => {
                     writeln!(out, "{pad}do {{").unwrap();
-                    self.block(b, deep + 1, out)?;
-                    writeln!(out, "{pad}}} while ({});", self.lasting(c)?).unwrap();
+                    self.block(b, deep + 1, out);
+                    writeln!(out, "{pad}}} while ({});", self.x(c, "")).unwrap();
                 }
                 St::For(i, c, u, b) => {
                     // A block of its own, since what comes first can be more than Java takes there.
                     writeln!(out, "{pad}{{").unwrap();
-                    self.block(i, deep, out)?;
-                    let c = c.as_ref().map(|c| self.lasting(c)).transpose()?.unwrap_or_default();
-                    let u: Vec<String> = u.iter().map(|x| self.once(x.clone()).map(|x| self.act(&x, ""))).collect::<R<_>>()?;
+                    self.block(i, deep, out);
+                    let c = c.as_ref().map_or(String::new(), |c| self.x(c, ""));
+                    let u: Vec<String> = u.iter().map(|x| self.act(x, "")).collect();
                     writeln!(out, "{pad}for (; {c}; {}) {{", u.join(", ")).unwrap();
-                    self.block(b, deep + 1, out)?;
+                    self.block(b, deep + 1, out);
                     writeln!(out, "{pad}}}\n{pad}}}").unwrap();
                 }
                 St::Switch(x, arms) => {
-                    writeln!(out, "{pad}switch ({}) {{", self.lasting(x)?).unwrap();
+                    writeln!(out, "{pad}switch ({}) {{", self.x(x, "")).unwrap();
                     for (l, b) in arms {
                         l.iter().for_each(|l| writeln!(out, "{pad}    case {}:", self.x(l, "")).unwrap());
                         // What it declares is its own.
                         writeln!(out, "{pad}    {}{{", if l.is_empty() { "default: " } else { "" }).unwrap();
-                        self.block(b, deep + 2, out)?;
+                        self.block(b, deep + 2, out);
                         writeln!(out, "{pad}    }}\n{pad}    break;").unwrap();
                     }
                     writeln!(out, "{pad}}}").unwrap();
                 }
                 St::Give(None) => writeln!(out, "{pad}return;").unwrap(),
-                St::Give(Some(x)) => writeln!(out, "{pad}return {};", self.lasting(x)?).unwrap(),
-                St::Throw(x) => writeln!(out, "{pad}throw {};", self.lasting(x)?).unwrap(),
+                St::Give(Some(x)) => writeln!(out, "{pad}return {};", self.x(x, "")).unwrap(),
+                St::Throw(x) => writeln!(out, "{pad}throw {};", self.x(x, "")).unwrap(),
                 St::Break => writeln!(out, "{pad}break;").unwrap(),
                 St::Next => writeln!(out, "{pad}continue;").unwrap(),
             }
         }
-        Ok(())
     }
     fn all(&mut self, v: &[X], on: &str) -> String {
         v.iter().map(|x| self.x(x, on)).collect::<Vec<_>>().join(", ")
@@ -429,9 +394,7 @@ impl<'a> Java<'a> {
                 [St::Give(Some(x))] => format!("({}) -> {}", p.join(", "), self.act(x, on)),
                 b => {
                     let mut s = String::new();
-                    if let Err(e) = self.block(b, 0, &mut s) {
-                        self.wrong = Some(e);
-                    }
+                    self.block(b, 0, &mut s);
                     format!("({}) -> {{\n{s}}}", p.join(", "))
                 }
             },

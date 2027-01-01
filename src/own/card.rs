@@ -131,17 +131,17 @@ pub fn lacks(lib: &Lib, w: &Words, src: &str) -> (Vec<X>, Option<String>) {
 
 /// A card's Java with the names taken away and everything put where it is used.
 pub fn raw(lib: &Lib, w: &Words, src: &str) -> R<Card> {
-    let mut changed = HashSet::new();
+    let mut held = HashSet::new();
     loop {
-        let n = changed.len();
-        match once(lib, w, src, &mut changed) {
-            // Something turned out not to stay as it is, so that all of it has to be looked at again.
-            Err(_) if changed.len() > n => {}
-            card => return card,
+        let n = held.len();
+        let card = once(lib, w, src, &mut held);
+        // One more turned out to be there only once. It may have been written out by then, so all is read again.
+        if held.len() == n {
+            return card;
         }
     }
 }
-fn once(lib: &Lib, w: &Words, src: &str, changed: &mut HashSet<(String, String)>) -> R<Card> {
+fn once(lib: &Lib, w: &Words, src: &str, held: &mut HashSet<(String, String)>) -> R<Card> {
     let f = parse(src)?;
     let names = Arc::new(Names::of(&f));
     // The card itself is the one that is made from its owner and its set.
@@ -160,7 +160,7 @@ fn once(lib: &Lib, w: &Words, src: &str, changed: &mut HashSet<(String, String)>
     }
     gather(&f.classes, None, &mut classes, &mut outer)?;
     let (calls, set) = calls(src)?;
-    let mut m = Maker { lib, w, names, classes, outer, methods: vec![], me: String::new(), things: vec![], renamed: Default::default(), consts: Default::default(), kinds: Default::default(), numbers: vec![], calls, set, alone: false, made: Default::default(), around: Default::default(), shared: vec![], changed };
+    let mut m = Maker { lib, w, names, classes, outer, methods: vec![], me: String::new(), things: vec![], renamed: Default::default(), consts: Default::default(), kinds: Default::default(), numbers: vec![], calls, set, alone: false, made: Default::default(), around: Default::default(), shared: vec![], held };
     m.methods = m.classes.values().flat_map(|c| c.methods.iter().filter(|k| m.is_own(c, k)).map(|k| Own { class: c.name.to_string(), name: k.name.to_string(), n: k.params.len(), fixed: k.mods & m::STATIC != 0 })).collect();
     if lib.lends(first.name.str()) {
         return Err("another card uses what is in the file of this one".into());
@@ -257,7 +257,7 @@ struct Maker<'a> {
     renamed: HashMap<String, usize>,
     /// What the constants of each class are.
     consts: HashMap<String, HashMap<String, X>>,
-    /// The kinds of locals, and of things by their number.
+    /// The kinds of locals, of things by their number, and of constants by class and name.
     kinds: BTreeMap<String, String>,
     /// Classes of the card's own, in the order they are first spoken of.
     numbers: Vec<String>,
@@ -272,8 +272,9 @@ struct Maker<'a> {
     around: HashMap<String, HashSet<Sym>>,
     /// Constants that are one thing for all copies of the card, by class and name, in the order they are first spoken of.
     shared: Vec<(String, String)>,
-    /// Those that something is done to in the course of a game.
-    changed: &'a mut HashSet<(String, String)>,
+    /// Those that the card's own code gets hold of, and its locals by `Class()` and name. It can do something to them, and the rules look for them in
+    /// the card's classes when a word of the card changes (`vm/words.rs`). XMage's code does nothing to what it is given.
+    held: &'a mut HashSet<(String, String)>,
 }
 impl Maker<'_> {
     /// A class of the card's own by its name, with or without what it is written inside of.
@@ -386,6 +387,7 @@ impl Maker<'_> {
             }
             let b = k.body.as_ref().ok_or("a constructor without a body")?.stmts()?;
             body = self.read(&mut sc, |sc| read::stmts(&b, sc))?;
+            self.hands_in(&body, None);
             if let Some(St::Do(X::Call(on, n, v))) = body.first() {
                 if **on == X::var("this") && n == "super" {
                     given = v.clone();
@@ -409,7 +411,6 @@ impl Maker<'_> {
             match i {
                 Init::Field { idx, value } if c.fields[*idx].mods & m::STATIC == 0 => {
                     let x = self.read(&mut fresh, |sc| read::expr(value, sc))?;
-                    self.note_changes(&[St::Do(x.clone())])?;
                     let x = self.settle(x)?;
                     let n = &fresh.fields[&c.fields[*idx].name];
                     p.fields.iter_mut().find(|f| f.name == *n).unwrap().first = Some(x);
@@ -421,6 +422,7 @@ impl Maker<'_> {
         if blocks.iter().any(|s| matches!(s, St::Let(..))) {
             return Err("a block that every constructor begins with, with locals".into());
         }
+        self.hands_in(&blocks, None);
         body.splice(0..0, blocks.iter().cloned());
         for differs in [false, true] {
             self.things.clear();
@@ -452,10 +454,35 @@ impl Maker<'_> {
         let me = self.classes[&self.me].clone();
         let sc = self.scope(&me);
         self.kinds.extend(me.fields.iter().filter_map(|f| Some((sc.fields.get(&f.name)?.clone(), sc.ty(&f.ty)))));
+        for c in self.classes.values() {
+            let sc = self.scope(c);
+            for f in c.fields.iter().filter(|f| f.mods & m::STATIC != 0) {
+                let ty = sc.ty(&f.ty);
+                self.kinds.insert(format!("{}.{}", c.name, f.name), self.roots(&ty).into_iter().next().unwrap_or(ty));
+            }
+        }
     }
     fn thing(&mut self, made: X) -> usize {
         self.things.push(Thing { made, of: None, mods: vec![], subs: vec![], placed: false, copied: false });
         self.things.len() - 1
+    }
+    /// What a name stands for from now on. What is made elsewhere can have something done to it here, or be part
+    /// of two things, just as what is made here.
+    fn stands(&mut self, x: X, ty: String) -> X {
+        fn elsewhere(x: &X) -> bool {
+            match x {
+                X::Call(..) | X::Array(..) => true,
+                X::As(_, x) => elsewhere(x),
+                X::If(_, a, b) => elsewhere(a) || elsewhere(b),
+                _ => false,
+            }
+        }
+        if !elsewhere(&x) {
+            return x;
+        }
+        let i = self.thing(x);
+        self.kinds.insert(format!("#{i}"), ty);
+        X::Obj(i)
     }
     /// Carries out a constructor on paper.
     fn exec(&mut self, body: Vec<St>, env: &mut HashMap<String, X>) -> R<()> {
@@ -464,15 +491,8 @@ impl Maker<'_> {
                 St::Let(n, t, Some(x)) => {
                     fits(&t, &x)?;
                     self.kinds.insert(n.clone(), t.clone());
-                    // What is made elsewhere can have something done to it here just as well.
-                    let x = match self.eval(x, env)? {
-                        x @ X::Call(..) => {
-                            let i = self.thing(x);
-                            self.kinds.insert(format!("#{i}"), t);
-                            X::Obj(i)
-                        }
-                        x => x,
-                    };
+                    let x = self.eval(x, env)?;
+                    let x = self.stands(x, t);
                     env.insert(n, x);
                 }
                 St::Let(n, t, None) => drop(self.kinds.insert(n, t)),
@@ -490,6 +510,7 @@ impl Maker<'_> {
                         let at = if self.waits(&n, &r) { STAYS } else { 0 };
                         self.things[0].mods.push((at, X::Set(o, Box::new(X::Var(n)), Box::new(r))));
                     } else {
+                        let r = self.stands(r, self.kinds.get(&n).cloned().unwrap_or_default());
                         env.insert(n, r);
                     }
                 }
@@ -521,10 +542,9 @@ impl Maker<'_> {
     /// What an expression comes to. Whatever is made gets a number, so that what is done to it later finds it.
     fn eval(&mut self, x: X, env: &mut HashMap<String, X>) -> R<X> {
         match x {
-            X::Get(on, n) if matches!(&*on, X::Class(c) if self.changed.contains(&(c.clone(), n.clone()))) => Err(format!("{n}, which changes, is part of what is put together")),
             X::Var(n) => Ok(env.get(&n).cloned().or_else(|| self.renamed.get(&n).map(|i| X::Obj(*i))).unwrap_or(X::Var(n))),
             X::Get(on, n) => {
-                if let Some(x) = self.constant(&on, &n)? {
+                if let Some(x) = self.constant(&on, &n, false)? {
                     return Ok(x);
                 }
                 let alone = std::mem::take(&mut self.alone);
@@ -558,6 +578,7 @@ impl Maker<'_> {
             X::Set(o, l, r) => {
                 let X::Get(on, n) = *l else { return Err("something is set that is no field".into()) };
                 let alone = std::mem::take(&mut self.alone);
+                let n = self.field(&on, n)?;
                 let on = self.place(*on, env)?;
                 let r = self.eval(*r, env)?;
                 self.alone = alone;
@@ -577,10 +598,7 @@ impl Maker<'_> {
                 x.walk(&mut |x| if let X::Var(n) = x { held = held.take().or(env.contains_key(n).then(|| n.clone())) });
                 match held {
                     Some(_) => Err("a function that holds something made before it".into()),
-                    None => {
-                        self.note_changes(&[St::Do(x.clone())])?;
-                        self.settle(x)
-                    }
+                    None => self.settle(x),
                 }
             }
             X::With(..) | X::Obj(_) => Ok(x),
@@ -968,7 +986,8 @@ impl Maker<'_> {
         }
     }
     /// A constant of one of the card's own classes: as what it is, or by its name if it has to be one thing.
-    fn constant(&mut self, on: &X, n: &str) -> R<Option<X>> {
+    /// `held` if it is the card's own code that speaks of it.
+    fn constant(&mut self, on: &X, n: &str, held: bool) -> R<Option<X>> {
         let X::Class(c) = on else { return Ok(None) };
         let Some(decl) = self.classes.get(c).cloned() else { return Ok(None) };
         if decl.consts.iter().any(|e| e.name.str() == n) {
@@ -983,19 +1002,22 @@ impl Maker<'_> {
             self.kinds = kinds;
             self.consts.insert(c.clone(), all?);
         }
-        let x = self.consts[c].get(n).ok_or(format!("{n} is not always the same"))?;
-        Ok(Some(if self.is_one(on, n, x) { X::Get(Box::new(on.clone()), n.into()) } else { x.clone() }))
+        let x = self.consts[c].get(n).cloned().ok_or(format!("{n} is not always the same"))?;
+        if !is_made(&x) {
+            return Ok(Some(x));
+        }
+        if held {
+            self.held.insert((c.clone(), n.into()));
+        }
+        Ok(Some(if self.is_one(c, n) { X::Get(Box::new(on.clone()), n.into()) } else { x }))
     }
-    /// Whether it matters that a constant is one and the same thing wherever it is used: something is done to
-    /// it, or the game knows it by an id. Any other can be written out in each place.
-    fn is_one(&self, on: &X, n: &str, x: &X) -> bool {
-        let X::Class(c) = on else { return false };
-        if self.changed.contains(&(c.clone(), n.into())) {
+    /// Whether it matters that a constant is one and the same thing wherever it is used: the card's own code
+    /// has it, or the game knows it by an id. Any other can be written out in each place.
+    fn is_one(&self, c: &str, n: &str) -> bool {
+        if self.held.contains(&(c.into(), n.into())) {
             return true;
         }
-        let mut made = false;
-        x.walk(&mut |x| made |= matches!(x, X::New(..) | X::With(..) | X::Call(..) | X::Array(..)));
-        let Some(f) = self.classes.get(c).and_then(|c| c.fields.iter().find(|f| f.name.str() == n)).filter(|_| made) else { return false };
+        let Some(f) = self.classes.get(c).and_then(|c| c.fields.iter().find(|f| f.name.str() == n)) else { return false };
         let ty = self.names.class(f.ty.name.str());
         let kinds = if self.own(&ty).is_some() { self.roots(&ty) } else { vec![ty] };
         let alike = |k: &String| match self.lib.class(k).filter(|_| f.ty.dims == 0) {
@@ -1003,6 +1025,56 @@ impl Maker<'_> {
             None => false,
         };
         !kinds.iter().any(alike)
+    }
+    /// Notes the constants that the card's own code gets hold of in this: one of its classes or methods is given
+    /// them, or something with them in it, or one of its fields is, or a local or a constant that goes to the
+    /// card's own code itself. Those of `class` go by their names alone. What a function or a method says is
+    /// looked at in `settle`.
+    fn hand(&mut self, x: &X, class: Option<&ClassDecl>) {
+        let given = match x {
+            X::New(c, v) if self.own(c).is_some() => &v[..],
+            X::Call(_, n, v) if self.methods.iter().any(|m| m.name == *n && m.n == v.len()) => &v[..],
+            X::Set(_, on, x) => {
+                let own = match &**on {
+                    X::Get(_, n) => self.classes.values().any(|c| c.fields.iter().any(|f| f.name.str() == n)),
+                    X::Var(n) => mine(n) || self.held.contains(&self.called(n, class)),
+                    _ => false,
+                };
+                if own { std::slice::from_ref(&**x) } else { &[] }
+            }
+            _ => &[],
+        };
+        given.iter().for_each(|x| x.walk(&mut |x| self.take(x, class)));
+        x.parts().into_iter().for_each(|x| self.hand(x, class));
+    }
+    /// If this is a constant of the card's own, it is there only once. Of a local it is noted in the same way.
+    fn take(&mut self, x: &X, class: Option<&ClassDecl>) {
+        let one = match x {
+            X::Get(on, n) => match &**on {
+                X::Class(c) if self.own(c).is_some() => Some((c.clone(), n.clone())),
+                _ => None,
+            },
+            X::Var(n) if n != "this" && !mine(n) => Some(self.called(n, class)),
+            _ => None,
+        };
+        self.held.extend(one);
+    }
+    /// What `held` knows a name as: a constant of this class, or else a local of what is being read.
+    fn called(&self, n: &str, class: Option<&ClassDecl>) -> (String, String) {
+        match class.filter(|c| c.fields.iter().any(|f| f.name.str() == n && f.mods & m::STATIC != 0)) {
+            Some(c) => (c.name.to_string(), n.into()),
+            None => (format!("{}()", self.me), n.into()),
+        }
+    }
+    /// The same for what a constructor does. With more than these in it, it is read like a method.
+    fn hands_in(&mut self, body: &[St], class: Option<&ClassDecl>) {
+        for s in body {
+            match s {
+                St::Let(n, _, Some(x)) => self.hand(&is(n, x.clone()), class),
+                St::Do(x) => self.hand(x, class),
+                _ => {}
+            }
+        }
     }
     fn constants(&mut self, c: &ClassDecl) -> R<HashMap<String, X>> {
         self.thing(X::var("this"));
@@ -1016,23 +1088,20 @@ impl Maker<'_> {
             self.kinds.insert(f.name.to_string(), sc.ty(&f.ty));
         }
         let mut env = HashMap::new();
-        let mut parts = vec![];
         for i in &c.inits {
             match i {
                 Init::Field { idx, value } if c.fields[*idx].mods & m::STATIC != 0 => {
                     let x = self.read(&mut sc, |sc| read::expr(value, sc))?;
-                    x.walk(&mut |x| parts.extend(if let X::Var(n) = x { Some(n.clone()) } else { None }));
-                    fits(&sc.ty(&c.fields[*idx].ty), &x)?;
+                    let (n, ty) = (c.fields[*idx].name.str(), sc.ty(&c.fields[*idx].ty));
+                    fits(&ty, &x)?;
+                    self.hand(&is(n, x.clone()), Some(c));
                     let x = self.eval(x, &mut env)?;
-                    env.insert(c.fields[*idx].name.to_string(), x);
+                    let x = self.stands(x, ty);
+                    env.insert(n.into(), x);
                 }
                 Init::Block { is_static: true, body } => {
                     let b = self.read(&mut sc, |sc| read::stmts(body, sc))?;
-                    // What something is done to is no part of anything by that.
-                    let whole = X::Fn(vec![], b.clone());
-                    whole.walk(&mut |x| if let X::Call(_, _, v) | X::New(_, v) = x {
-                        parts.extend(v.iter().filter_map(|x| if let X::Var(n) = x { Some(n.clone()) } else { None }));
-                    });
+                    self.hands_in(&b, Some(c));
                     self.exec(b, &mut env)?;
                 }
                 _ => {}
@@ -1040,20 +1109,37 @@ impl Maker<'_> {
         }
         self.renamed = renamed;
         self.me = me;
-        let fixed = |n: &str| c.fields.iter().any(|f| f.name.str() == n && f.mods & m::STATIC != 0 && (f.mods & m::FINAL != 0 || !self.set.contains(n)));
-        let all: HashMap<String, X> = env.into_iter().filter(|(n, _)| fixed(n)).map(|(n, x)| Ok((n, self.shown(x, &HashMap::new(), false)?))).collect::<R<_>>()?;
-        // It is written out there, and would be another one.
-        let class = X::Class(c.name.to_string());
-        match parts.iter().find(|n| all.get(*n).is_some_and(|x| self.is_one(&class, n, x))) {
-            Some(n) => Err(format!("{n} is one thing, and part of another")),
-            None => Ok(all),
+        let fixed = c.fields.iter().filter(|f| f.mods & m::STATIC != 0 && (f.mods & m::FINAL != 0 || !self.set.contains(f.name.str())));
+        let fixed: Vec<&str> = fixed.map(|f| f.name.str()).collect();
+        // Those that there is one of go by their names in the others too.
+        let mut names = HashMap::new();
+        for n in &fixed {
+            if let Some(X::Obj(i)) = env.get(*n).filter(|_| self.is_one(c.name.str(), n)) {
+                names.entry(*i).or_insert(format!("@{n}"));
+            }
         }
+        fn named(x: X, class: &str) -> R<X> {
+            match &x {
+                X::Var(n) if n.starts_with('@') => Ok(X::Get(Box::new(X::Class(class.into())), n[1..].into())),
+                _ => x.each(&mut |x| named(x, class)),
+            }
+        }
+        let mut all = HashMap::new();
+        for n in fixed {
+            let x = match env.remove(n) {
+                Some(X::Obj(i)) if names.get(&i).is_some_and(|name| name[1..] == *n) => self.whole_thing(i, &names, false)?,
+                Some(x) => self.shown(x, &names, false)?,
+                None => continue,
+            };
+            all.insert(n.to_string(), named(x, c.name.str())?);
+        }
+        Ok(all)
     }
     /// The same for what is not carried out, but only read: a method.
     fn settle(&mut self, x: X) -> R<X> {
         let x = match x {
             X::Get(on, n) => {
-                if let Some(x) = self.constant(&on, &n)? {
+                if let Some(x) = self.constant(&on, &n, true)? {
                     return Ok(x);
                 }
                 let n = self.field(&on, n)?;
@@ -1223,81 +1309,6 @@ impl Maker<'_> {
         let b = self.read(&mut sc, |sc| read::stmts(&b, sc))?;
         self.settled(b)
     }
-    /// Notes the constants that something is done to, by their own name or by that of a local.
-    fn note_changes(&mut self, b: &[St]) -> R<()> {
-        fn it<'a>(x: &'a X, out: &mut Vec<&'a X>) {
-            match x {
-                X::Get(c, _) if matches!(**c, X::Class(_)) => out.push(x),
-                X::Var(_) => out.push(x),
-                X::If(_, y, n) => [y, n].into_iter().for_each(|x| it(x, out)),
-                X::As(_, x) => it(x, out),
-                X::Get(x, _) => it(x, out),
-                // What something gives can be a part of it, but a copy is not.
-                X::Call(x, n, _) if n != "copy" => it(x, out),
-                _ => {}
-            }
-        }
-        let lib = self.lib;
-        let (mut called, mut done): (Vec<(String, X)>, Vec<X>) = Default::default();
-        let mut call = |x: &X| match x {
-            X::Set(o, l, r) if o == "=" => {
-                let mut all = vec![];
-                it(r, &mut all);
-                if let X::Var(n) = &**l {
-                    called.extend(all.into_iter().map(|x| (n.clone(), x.clone())));
-                }
-                if let X::Get(on, _) = &**l {
-                    done.push((**on).clone());
-                }
-            }
-            X::Set(_, on, _) | X::Step(_, _, on) => {
-                if let X::Get(on, _) = &**on {
-                    done.push((**on).clone());
-                }
-            }
-            X::Call(on, n, _) | X::Ref(on, n) if lib.changes(n) => done.push((**on).clone()),
-            _ => {}
-        };
-        let whole = X::Fn(vec![], b.to_vec());
-        whole.walk(&mut call);
-        // A local is one that is set where it begins.
-        let mut blocks = vec![];
-        whole.walk(&mut |x| if let X::Fn(_, b) = x {
-            blocks.push(b.clone());
-        });
-        fn begins(b: &[St], call: &mut dyn FnMut(&X)) {
-            for s in b {
-                match s {
-                    St::Let(n, _, Some(x)) => call(&X::Set("=".into(), Box::new(X::Var(n.clone())), Box::new(x.clone()))),
-                    St::If(_, y, n) => [y, n].into_iter().for_each(|b| begins(b, call)),
-                    St::Each(_, _, _, b) | St::While(_, b) | St::Until(b, _) => begins(b, call),
-                    St::For(i, _, _, b) => [i, b].into_iter().for_each(|b| begins(b, call)),
-                    St::Switch(_, arms) => arms.iter().for_each(|a| begins(&a.1, call)),
-                    _ => {}
-                }
-            }
-        }
-        blocks.iter().for_each(|b| begins(b, &mut call));
-        // One name can stand for what another one does.
-        let mut all = vec![];
-        done.iter().for_each(|x| it(x, &mut all));
-        let mut i = 0;
-        while let Some(x) = all.get(i).copied() {
-            i += 1;
-            if let X::Var(n) = x {
-                let more: Vec<&X> = called.iter().filter(|c| c.0 == *n).map(|c| &c.1).filter(|x| !all.contains(x)).collect();
-                all.extend(more);
-            }
-        }
-        for x in all {
-            let X::Get(c, f) = x else { continue };
-            let X::Class(class) = &**c else { continue };
-            if self.own(class).is_some() && self.constant(c, f)?.is_some() && self.changed.insert((class.clone(), f.clone())) {
-                return Err(format!("{f} changes"));
-            }
-        }
-        Ok(())
-    }
     fn settled(&mut self, b: Vec<St>) -> R<Vec<St>> {
         fn locals(b: &[St], kinds: &mut BTreeMap<String, String>) {
             for s in b {
@@ -1322,7 +1333,6 @@ impl Maker<'_> {
             }
         }
         locals(&b, &mut self.kinds);
-        self.note_changes(&b)?;
         each_in(b, &mut |x| self.settle(x))
     }
 
@@ -1363,6 +1373,7 @@ impl Maker<'_> {
                 }
             }
             let x = match x {
+                X::Fn(p, b) => return Ok(X::Fn(p, all_(b, number, share)?)),
                 X::New(c, v) => X::New(to(c), v),
                 X::Class(c) => match number(&c) {
                     Some(n) => X::Var(n),
@@ -1372,10 +1383,9 @@ impl Maker<'_> {
                 X::As(t, a) => X::As(to(t), a),
                 X::Is(a, t) => X::Is(a, to(t)),
                 X::Of(t) => X::Of(to(t)),
-                X::Fn(p, b) => X::Fn(p, all_(b, number, share)?),
-                x => return x.each(&mut |x| x_(x, number, share)),
+                x => x,
             };
-            if matches!(x, X::Fn(..)) { Ok(x) } else { x.each(&mut |x| x_(x, number, share)) }
+            x.each(&mut |x| x_(x, number, share))
         }
         fn all_(b: Vec<St>, number: &dyn Fn(&str) -> Option<String>, share: Share) -> R<Vec<St>> {
             typed(each_in(b, &mut |x| x_(x, number, share))?, &|t| Ok(number(t).unwrap_or(t.into())))
@@ -1385,6 +1395,16 @@ impl Maker<'_> {
     }
 }
 use crate::java::ast::Method as Method_;
+/// `name = x`.
+fn is(name: &str, x: X) -> X {
+    X::Set("=".into(), Box::new(X::var(name)), Box::new(x))
+}
+/// Whether anything is made for this, so that there can be one or several of it.
+fn is_made(x: &X) -> bool {
+    let mut made = false;
+    x.walk(&mut |x| made |= matches!(x, X::New(..) | X::With(..) | X::Call(..) | X::Array(..)));
+    made
+}
 /// What a constructor hands on to another one of its class, if that is all it does.
 fn handed(m: &Method_) -> Option<Vec<Expr>> {
     match m.body.as_ref()?.stmts().ok()?.as_slice() {

@@ -1,7 +1,7 @@
 # Our definitions of XMage's cards
 
 Each file here says what one card does, in words of our own. A tool, `convert`, writes them from
-XMage's Java, and they are not edited by hand, so that they can follow XMage. There are 36 so far, picked to show
+XMage's Java, and they are not edited by hand, so that they can follow XMage. There are 37 so far, picked to show
 all kinds of cards. The others are still played from XMage's Java.
 
 ## Reading one
@@ -23,7 +23,8 @@ card([creature], {4}{U})
   `on apply` and the like are what the rules call.
 - In those, names are `a`, `b`, `c` in the order they come up, whatever XMage calls them. `my1`, `my2` are what a
   part remembers, in the order XMage has them. A method that only the card has keeps XMage's name: `my_twice`.
-- `shared1` is one thing that all copies of the card use, or that several lines need to be the same.
+- `shared1` is there once for all copies of the card, as in XMage's Java: a filter that the card's own code looks
+  for something with, or an id by which two of its lines know each other.
 - `itself` is the thing that the line is about.
 - `mended` at the end stands for what the engine changes in XMage's Java of the card, and the definition has that.
   Once the engine changes something else there, it plays XMage's Java until the definition is written again.
@@ -52,13 +53,12 @@ with another definition of one of its cards, as with any other change to a card.
 passes, see `tests/games/README.md`.
 
 What it writes changes only if the card does, or something that it is made of. Other names of locals, parameters,
-fields and classes, comments, spacing, or another order of what a card has besides its abilities give the same
-text. A method of the card's own by another name does not, nor do its fields or methods in another order. A
-word, once there, stays. From XMage of
-November 17 to that of December 26, 2026, 574 cards had other Java and 571 definitions changed, 3 of them since
-something that the card is made of did.
+fields and classes, comments, spacing, or another order of methods or of what a card has besides its abilities
+give the same text. A method of the card's own by another name does not, nor do its fields in another order. A
+word, once there, stays. From XMage of November 17 to that of December 26, 2026, 574 cards had other Java and 568
+definitions changed, 3 of them since something that the card is made of did.
 
-It converts 32,805 of XMage's 32,891 cards, and says of each of the other 86 why not. Often that is an enum
+It converts 32,807 of XMage's 32,891 cards, and says of each of the other 84 why not. Often that is an enum
 with more than one value; others have several constructors, or share a class with another card.
 
 To play the definitions in some other directory, name it in `OWN_CARDS`. An empty directory plays all

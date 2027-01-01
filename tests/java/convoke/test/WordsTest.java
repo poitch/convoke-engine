@@ -434,7 +434,7 @@ public class WordsTest extends RichTestBase {
         assertLife(playerA, 20 - 8 - 8);
     }
 
-    /** This filter is a constant that nothing is added to. */
+    /** This filter is a constant that nothing is added to. The card is played from our definition of it. */
     @Test
     public void testFilterThatIsMadeWhole() {
         ready();

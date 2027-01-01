@@ -269,6 +269,12 @@ fn writable(path: &str) {
     }
 }
 
+/// The same for a directory in which files are going to be written. If it is not there it is made.
+fn has_room(dir: &Path) -> Result<(), String> {
+    let new = dir.join(format!("try-{}.new", std::process::id()));
+    std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&new, "")).and_then(|_| std::fs::remove_file(&new)).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
 /// Asks a running server something, and prints what it says. Fails if it does not answer, so that
 /// `status` serves as a health check.
 fn ask(args: &[String], alone: &[&str], what: impl FnOnce(&flags::Flags) -> serde_json::Value) -> Result<(), String> {
@@ -707,13 +713,12 @@ fn convert(args: &[String]) -> Result<(), String> {
     }
     let prog = Program::with(&roots(), Default::default());
     let lib = Lib::new(&prog);
-    let mut files: Vec<(String, PathBuf)> = prog.source_files().map(|(c, p)| (c.to_string(), p.clone())).filter(|(c, _)| c.starts_with("mage.cards.") && c.matches('.').count() == 3 && c.split('.').nth(2).is_some_and(|l| l.len() == 1)).collect();
+    let mut files: Vec<&(String, PathBuf)> = lib.cards().collect();
     let is = |c: &str, name: &String| c.rsplit('.').next() == Some(name);
     if let Some(n) = f.names.iter().find(|n| !files.iter().any(|(c, _)| is(c, n))) {
         return Err(format!("XMage has no class {n} for a card"));
     }
-    let known: BTreeSet<&String> = files.iter().map(|f| &f.0).collect();
-    let gone: Vec<&String> = there.iter().filter(|c| !known.contains(c)).collect();
+    let gone: Vec<&String> = there.iter().filter(|c| c.rsplit('.').next().and_then(|n| lib.card(n)) != Some(*c)).collect();
     let all = f.names.is_empty() && there.is_empty();
     files.retain(|(c, _)| all || there.contains(c) || f.names.iter().any(|n| is(c, n)));
     files.sort();
@@ -723,19 +728,15 @@ fn convert(args: &[String]) -> Result<(), String> {
     // The tool begins this one by itself.
     let was = file("more-words.txt")?.unwrap_or_default();
     let mut more = was.clone();
+    // Before all the work, and not when half of it is written.
+    out.iter().chain(f.has("--add").then_some(&dir)).try_for_each(|d| has_room(d))?;
     // Every card is looked at by itself.
     let each = |to: &(dyn Fn(&str, &str) + Sync)| {
-        let next = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                let work = || while let Some((c, p)) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if talk().trace {
-                        eprintln!("{c}");
-                    }
-                    to(c, &disk::text(p).unwrap_or_default());
-                };
-                std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, work).unwrap();
+        on_threads(&files, &|(c, p)| {
+            if talk().trace {
+                eprintln!("{c}");
             }
+            to(c, &disk::there(p));
         });
     };
     if f.has("--add") {
@@ -800,41 +801,46 @@ fn convert(args: &[String]) -> Result<(), String> {
     same.err().iter().for_each(|e| println!("{e}"));
     Err(format!("{} of the definitions that are played have to be written again", behind.len()))
 }
+/// Does this with each of them, several at a time.
+fn on_threads<T: Sync>(all: &[T], to: &(dyn Fn(&T) + Sync)) {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            let work = || while let Some(x) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+                to(x);
+            };
+            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, work).unwrap();
+        }
+    });
+}
 /// Builds cards from XMage's Java and from our definitions, and looks whether anything about them differs.
 fn compare(theirs: &Arc<Program>, own: convoke_engine::own::Definitions) -> Result<(), String> {
     use convoke_engine::own::same::look;
     let mut names: Vec<_> = own.keys().map(|k| k.str()).collect();
     names.sort();
     let ours = Program::with(&roots(), own);
-    let (next, bad) = (AtomicUsize::new(0), std::sync::Mutex::new(vec![]));
-    let work = || {
-        while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
-            // Each begins with nothing there, or a long run would fill the memory.
-            let one = |prog: &Arc<Program>| {
-                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut vm = builder(prog);
-                    let card = made(&mut vm, name).map_err(|e| vm.describe(&e))?;
-                    look(&mut vm, name, &card)
-                }));
-                made.unwrap_or_else(|e| Err(panicked(e)))
-            };
-            let how = match (one(theirs), one(&ours)) {
-                (Ok(a), Ok(b)) => a.differs(&b).map(|how| {
-                    if talk().trace {
-                        eprintln!("== {name}, XMage's\n{}\n== {name}, ours\n{}", a.text, b.text);
-                    }
-                    format!("is another card. XMage's and ours: {how}")
-                }),
-                (Err(e), _) => Some(format!("cannot be built from XMage's Java: {}", e.lines().next().unwrap_or_default())),
-                (_, Err(e)) => Some(format!("cannot be built from our definition: {}", e.lines().next().unwrap_or_default())),
-            };
-            bad.lock().unwrap().extend(how.map(|how| format!("! {name} {how}")));
-        }
-    };
-    std::thread::scope(|s| {
-        for _ in 0..4 {
-            std::thread::Builder::new().stack_size(256 << 20).spawn_scoped(s, work).unwrap();
-        }
+    let bad = std::sync::Mutex::new(vec![]);
+    on_threads(&names, &|name| {
+        // Each begins with nothing there, or a long run would fill the memory.
+        let one = |prog: &Arc<Program>| {
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut vm = builder(prog);
+                let card = made(&mut vm, name).map_err(|e| vm.describe(&e))?;
+                look(&mut vm, name, &card)
+            }));
+            made.unwrap_or_else(|e| Err(panicked(e)))
+        };
+        let how = match (one(theirs), one(&ours)) {
+            (Ok(a), Ok(b)) => a.differs(&b).map(|how| {
+                if talk().trace {
+                    eprintln!("== {name}, XMage's\n{}\n== {name}, ours\n{}", a.text, b.text);
+                }
+                format!("is another card. XMage's and ours: {how}")
+            }),
+            (Err(e), _) => Some(format!("cannot be built from XMage's Java: {}", e.lines().next().unwrap_or_default())),
+            (_, Err(e)) => Some(format!("cannot be built from our definition: {}", e.lines().next().unwrap_or_default())),
+        };
+        bad.lock().unwrap().extend(how.map(|how| format!("! {name} {how}")));
     });
     let mut bad = bad.into_inner().unwrap();
     bad.sort();
