@@ -102,7 +102,7 @@ impl<'a> Java<'a> {
         let copied = lib.copies(base, &p.also);
         // What it is built on is said outside of it, where what it has from there is not known.
         self.near.clear();
-        let near = std::iter::once(base).chain(&p.also).flat_map(|c| lib.left(c)).collect();
+        let near = std::iter::once(base).chain(&p.also).flat_map(|c| lib.found(c)).collect();
         let base = self.name(base);
         let also: Vec<String> = p.also.iter().map(|a| self.name(a)).collect();
         let base = match (on, also.is_empty()) {

@@ -60,19 +60,15 @@ impl<'a> Scope<'a> {
     /// The one name that a class goes by, whatever it is called here. One of the card's own has no other in front.
     pub fn class(&self, n: Sym) -> String {
         let n = n.str();
-        let two = |n: &str| n.split_once('.').map_or((n.to_string(), String::new()), |(a, b)| (a.to_string(), b.to_string()));
         // By its whole name. With the package of this file that is one of its own, if it has one called so.
         if n.contains('.') && n.starts_with(|c: char| c.is_ascii_lowercase()) {
             // None of them is in a file of XMage's.
             let own = self.names.here(n).map(|(c, rest)| (own_name(&c), rest)).filter(|c| self.inner.contains_key(&c.0));
             return own.map_or_else(|| self.names.class(n), |(c, rest)| self.further(c, &rest));
         }
-        let (first, rest) = two(n);
-        match self.near.get(&first) {
-            Some(c) => self.further(c.clone(), &rest),
-            None if rest.is_empty() => self.names.class(n),
-            None => self.further(self.names.class(&first), &rest),
-        }
+        let (first, rest) = n.split_once('.').unwrap_or((n, ""));
+        let class = self.near.get(first).cloned().unwrap_or_else(|| self.names.class(first));
+        self.further(class, rest)
     }
     /// The one that `rest` is inside of a class.
     fn further(&self, class: String, rest: &str) -> String {

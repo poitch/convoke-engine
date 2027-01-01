@@ -423,6 +423,12 @@ impl Lib {
     pub fn left(&self, class: &str) -> Inner {
         self.inside(class).iter().filter(|i| self.leaves(i.1)).map(|(n, c)| (n.clone(), c.clone())).collect()
     }
+    /// All that the engine finds by such a name there. It does not ask what is private, however far up.
+    pub fn found(&self, class: &str) -> Inner {
+        let mut all: Inner = self.supers(class).iter().flat_map(|s| self.found(s)).collect();
+        all.extend(self.inside(class).iter().map(|(n, c)| (n.clone(), c.clone())));
+        all
+    }
     /// Whether that is so for a class inside of another one.
     fn leaves(&self, class: &str) -> bool {
         class.rsplit_once('.').and_then(|(outer, _)| Some(leaves(&self.class(outer)?.0, self.class(class)?.0.mods))) == Some(true)
@@ -686,7 +692,8 @@ impl Lib {
         }
     }
     /// Whether something can be written where one of this type is used: there nothing says any more what kind of number
-    /// it was made. `open` is the answer where nobody knows what it is.
+    /// it was made. Where nobody knows what it is, `open` is the answer for an `int` and for what Java can make of a
+    /// number. Anything else can be written there then, but for the other kinds of numbers.
     pub fn stays(&self, ty: &str, x: &X, own: &BTreeMap<String, String>, open: bool) -> bool {
         const NUMBERS: [&str; 7] = ["int", "long", "double", "char", "float", "short", "byte"];
         // What Java can make of one of those.

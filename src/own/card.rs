@@ -218,7 +218,10 @@ fn calls(mut classes: Vec<(Arc<ClassDecl>, Scope)>) -> R<HashSet<(String, Option
     while let Some((c, mut sc)) = classes.pop() {
         sc.made = Default::default();
         let mut all = vec![];
-        for b in c.methods.iter().filter_map(|m| m.body.as_ref()) {
+        for (m, b) in c.methods.iter().filter_map(|m| Some((m, m.body.as_ref()?))) {
+            // What it is given is its own, whatever else is called so.
+            let mut sc = sc.clone();
+            m.params.iter().for_each(|p| drop(sc.local(p.0)));
             all.extend(read::stmts(&b.stmts()?, &mut sc)?);
         }
         for i in &c.inits {
@@ -491,6 +494,10 @@ impl<'a> Maker<'a> {
         for i in &c.inits {
             match i {
                 Init::Field { idx, value } if c.fields[*idx].mods & m::STATIC == 0 => {
+                    // A definition has the blocks after all of the fields.
+                    if !blocks.is_empty() {
+                        return Err("a field with a value after a block that every constructor begins with".into());
+                    }
                     let x = self.read(&mut fresh, |sc| read::expr(value, sc))?;
                     let x = self.settle(x)?;
                     let n = &fresh.fields[&c.fields[*idx].name];
@@ -762,7 +769,8 @@ impl<'a> Maker<'a> {
                 _ => {}
             }
         }
-        if *on != X::var("this") || self.roots(&self.me).iter().any(|r| self.lib.has(r, &name)) {
+        // One that the rules call is not the card's own, and neither is one that the engine would take for one of theirs.
+        if *on != X::var("this") || self.own(&self.me).is_some_and(|c| self.holds_method(c, intern(&name))) {
             return Ok(name);
         }
         // What a class is inside of has methods too, that need no saying whose they are.
