@@ -56,10 +56,10 @@ passes, see `tests/games/README.md`.
 What it writes changes only if the card does, or something that it is made of. Other names of locals, parameters,
 fields and classes, comments, spacing, or another order of methods or of what a card has besides its abilities
 give the same text. A method of the card's own by another name does not, nor do its fields in another order. A
-word, once there, stays. From XMage of November 17 to that of December 26, 2026, 574 cards had other Java and 568
-definitions changed, 3 of them since something that the card is made of did.
+word, once there, stays, and is used before any that comes later. From XMage of November 17 to that of December 26,
+2026, 574 cards had other Java and 568 definitions changed, 3 of them since something that the card is made of did.
 
-It converts 32,802 of XMage's 32,891 cards, and says of each of the other 89 why not. Often that is an enum
+It converts 32,805 of XMage's 32,891 cards, and says of each of the other 86 why not. Often that is an enum
 with more than one value; others have several constructors, or share a class with another card.
 
 To play the definitions in some other directory, name it in `OWN_CARDS`. An empty directory plays all

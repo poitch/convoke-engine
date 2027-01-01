@@ -183,10 +183,8 @@ impl Words {
         Ok(w)
     }
     /// The same words over this library, to find them for its cards. When XMage gives a constructor more to
-    /// say and lets the old one call it, the words for the old one still stand for the same. Of several words
-    /// that fit, the first `people` come first, and then the one that says least, so that none that is made
-    /// up later takes the place of one that was there.
-    pub fn over(mut self, lib: &Lib, people: usize) -> Words {
+    /// say and lets the old one call it, the words for the old one still stand for the same.
+    pub fn over(mut self, lib: &Lib) -> Words {
         for i in 0..self.rows.len() {
             let X::New(c, v) = &self.rows[i].java else { continue };
             let kind = |p: &Param| match p.kind.as_str() {
@@ -202,8 +200,6 @@ impl Words {
             self.rows[i].long = long;
             self.rows[i].short = lib.shorter(&c, most).into_iter().filter_map(|(n, all)| self.shortened(&self.rows[i], &c, n, all)).collect();
         }
-        let rows = &self.rows;
-        self.by_head.values_mut().for_each(|v| v.sort_by_key(|i| if *i < people { (0, 0) } else { (1, rows[*i].params.len()) }));
         self
     }
     /// These words and more of them.
@@ -261,7 +257,8 @@ impl Words {
     pub fn kind(&self, word: &str) -> Option<&Enum> {
         self.enums.iter().find(|e| e.word == word)
     }
-    /// Rows that could stand for this.
+    /// Rows that could stand for this. Of several that fit, the one that was there first is used, so that none
+    /// that comes later changes what was said before.
     fn near(&self, x: &X) -> impl Iterator<Item = &Row> {
         self.by_head.get(&head(x)).into_iter().flatten().map(|i| &self.rows[*i])
     }

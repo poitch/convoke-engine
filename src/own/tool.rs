@@ -12,8 +12,7 @@ pub type Cards<'a> = dyn Fn(&(dyn Fn(&str, &str) + Sync)) + 'a;
 
 /// These two files of words, to find words for the cards of this library.
 pub fn words(lib: &Lib, first: &str, more: &str) -> R<Words> {
-    let people = Words::read(first)?.rows.len();
-    Ok(Words::read(&format!("{first}\n{more}"))?.over(lib, people))
+    Ok(Words::read(&format!("{first}\n{more}"))?.over(lib))
 }
 /// What `more-words.txt` has to say for all cards to have their words, after `first`, which people wrote.
 /// It only ever gets longer. With it comes what there is no way to name.
@@ -91,13 +90,12 @@ pub struct One {
 }
 /// The definition of a card by XMage's Java. It has been read back by then, and was the same.
 pub fn one(lib: &Lib, w: &Words, class: &str, src: &str) -> R<One> {
-    let (mut card, constants) = card::convert(lib, w, &mended(class, src)?)?;
+    let card::Converted { mut card, java, constants } = card::convert(lib, w, &mended(class, src)?)?;
     card.mended = crate::vm::ours::mark(class);
     let out = text::write(w, &card);
     let again = text::read(w, &out).map_err(|e| format!("cannot be read back: {e}"))?;
     if again != card {
         return Err(format!("read back it is another card: {}", card::differs(&card, &again)));
     }
-    let java = java::file(lib, w, class, &card.java(w)?)?;
-    Ok(One { definition: out, java, constants })
+    Ok(One { definition: out, java: java::file(lib, w, class, &java)?, constants })
 }

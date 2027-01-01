@@ -1,7 +1,7 @@
 //! Words for what has none yet. The tool writes these itself, named after XMage's own, so that a new class or
 //! method does not keep a card from being converted. A better word that somebody writes takes their place.
 use super::java::text as java;
-use super::lib::Lib;
+use super::lib::{Lib, Params};
 use super::text;
 use super::tree::*;
 use super::words::Words;
@@ -51,7 +51,10 @@ struct Need {
     java: X,
     /// What it could be called, the best first.
     names: Vec<String>,
-    params: Vec<String>,
+    /// What its parameters are called, each time that it was seen, since Java can have several methods for it.
+    params: BTreeMap<Vec<String>, usize>,
+    /// Which of them are a list of all that are left.
+    lists: Vec<usize>,
     /// What is usual for each, if XMage has a shorter way to say it.
     usual: Vec<Option<X>>,
     seen: Vec<Seen>,
@@ -82,25 +85,10 @@ impl Needs {
             }
             x => ("word", x),
         };
-        let mut args: Vec<X> = vec![];
-        let hole = |args: &mut Vec<X>, v: &[X]| -> Vec<X> {
-            v.iter()
-                .map(|x| {
-                    args.push(x.clone());
-                    X::Hole(format!("{}", args.len() - 1))
-                })
-                .collect()
-        };
-        let list = |n: usize| (0..n).map(|i| if n == 1 { "x".into() } else { format!("x{}", i + 1) }).collect::<Vec<String>>();
-        let (sort, java, names, params) = match x {
-            X::New(c, v) => {
-                let params = lib.params(c, "<init>", v.len()).unwrap_or_else(|| list(v.len()));
-                (sort, X::New(c.clone(), hole(&mut args, v)), vec![snake(c)], params)
-            }
-            X::Array(c, v) => {
-                args = v.clone();
-                ("word", X::Array(c.clone(), vec![X::Rest("0".into())]), vec![snake(c) + "_array"], vec!["of".into()])
-            }
+        let mut to = Given::default();
+        let (sort, java, names) = match x {
+            X::New(c, v) => (sort, X::New(c.clone(), to.holes(lib.params(c, "<init>", v), v)), vec![snake(c)]),
+            X::Array(c, v) => ("word", X::Array(c.clone(), to.holes(Some(Params { names: vec!["of".into()], rest: true }), v)), vec![snake(c) + "_array"]),
             X::Get(c, n) if matches!(**c, X::Class(_)) => {
                 let X::Class(c) = &**c else { unreachable!() };
                 let of = lib.class(c);
@@ -113,50 +101,46 @@ impl Needs {
                     n if c == "StaticFilters" => vec![snake(n)],
                     n => vec![format!("{}_{}", snake(c), snake(n))],
                 };
-                ("word", x.clone(), names, vec![])
+                ("word", x.clone(), names)
             }
             X::Call(c, n, v) if matches!(**c, X::Class(_)) && !v.contains(&X::var("$")) => {
                 let X::Class(k) = &**c else { unreachable!() };
                 let name = if n == "getInstance" { snake(k) } else { format!("{}_{}", snake(k), snake(n)) };
-                let params = lib.params(k, n, v.len()).unwrap_or_else(|| list(v.len()));
-                ("word", X::Call(c.clone(), n.clone(), hole(&mut args, v)), vec![name], params)
+                ("word", X::Call(c.clone(), n.clone(), to.holes(lib.params(k, n, v), v)), vec![name])
             }
             X::Ref(c, n) if matches!(**c, X::Class(_)) => {
                 let X::Class(k) = &**c else { unreachable!() };
-                ("word", x.clone(), vec![format!("its_{}", bare(n)), format!("its_{}_{}", snake(k), bare(n))], vec![])
+                ("word", x.clone(), vec![format!("its_{}", bare(n)), format!("its_{}_{}", snake(k), bare(n))])
             }
-            X::Ref(_, n) => ("dot", X::Ref(Box::new(X::var("$")), n.clone()), vec![format!("to_{}", snake(n))], vec![]),
+            X::Ref(_, n) => ("dot", X::Ref(Box::new(X::var("$")), n.clone()), vec![format!("to_{}", snake(n))]),
             X::Call(..) | X::Get(..) | X::Set(..) if super::words::said_of(x) == Some(&X::var("$")) => {
                 // Something done to what is being made, by the whole way there.
-                let (mut way, mut params) = (vec![], vec![]);
-                let java = along(lib, x, &mut args, &mut way, &mut params);
-                for i in 0..params.len() {
-                    while params[..i].contains(&params[i]) {
-                        params[i] = format!("{}_{}", params[i], i + 1);
+                let mut way = vec![];
+                let java = along(lib, x, &mut to, &mut way);
+                for i in 0..to.params.len() {
+                    while to.params[..i].contains(&to.params[i]) {
+                        to.params[i] = format!("{}_{}", to.params[i], i + 1);
                     }
                 }
-                ("mod -", java, vec![way.join("_")], params)
+                ("mod -", java, vec![way.join("_")])
             }
-            X::Call(_, n, v) => {
-                let params = lib.params_anywhere(n, v.len()).unwrap_or_else(|| list(v.len()));
-                ("dot", X::Call(Box::new(X::var("$")), n.clone(), hole(&mut args, v)), vec![bare(n), snake(n)], params)
-            }
-            X::Get(_, n) => ("dot", X::Get(Box::new(X::var("$")), n.clone()), vec![snake(n), format!("its_{}", snake(n))], vec![]),
+            X::Call(_, n, v) => ("dot", X::Call(Box::new(X::var("$")), n.clone(), to.holes(lib.params_anywhere(n, v), v)), vec![bare(n), snake(n)]),
+            X::Get(_, n) => ("dot", X::Get(Box::new(X::var("$")), n.clone()), vec![snake(n), format!("its_{}", snake(n))]),
             x => {
                 self.not.insert(super::java::brief(x));
                 return;
             }
         };
-        let key = (args.len(), format!("{sort} {}", self::java(&java)));
+        let key = (to.params.len(), format!("{sort} {}", self::java(&java)));
         let need = self.rows.entry(key).or_insert_with(|| {
             let usual = match x {
-                X::New(c, v) => lib.usual(c, v.len()),
+                X::New(c, v) if to.lists.is_empty() => lib.usual(c, v.len()),
                 _ => vec![],
             };
-            Need { sort, java, names, seen: params.iter().map(|_| Seen::default()).collect(), params: params.iter().map(|p| snake(p)).collect(), usual }
+            Need { sort, java, names, params: Default::default(), lists: to.lists, usual, seen: to.params.iter().map(|_| Seen::default()).collect() }
         });
-        let one = need.seen.len() == 1;
-        args.iter().enumerate().for_each(|(i, a)| need.seen[if one { 0 } else { i }].see(a));
+        *need.params.entry(to.params).or_default() += 1;
+        to.args.iter().for_each(|(i, a)| need.seen[*i].see(a));
     }
 
     /// The rows, each with a name that nothing else has.
@@ -212,12 +196,13 @@ impl Needs {
             out.push(format!("on {word}({}) = {m}", params.join(", ")));
         }
         let mut rows: Vec<(usize, Need)> = self.rows.into_iter().map(|((n, _), r)| (n, r)).collect();
-        rows.sort_by(|a, b| (&a.1.names, a.0).cmp(&(&b.1.names, b.0)));
+        rows.sort_by(|a, b| (&a.1.names, a.1.lists.len(), a.0).cmp(&(&b.1.names, b.1.lists.len(), b.0)));
         let mut done: Vec<(String, Need, Vec<String>)> = vec![];
         for (n, r) in rows {
             let space = (r.sort == "dot" || r.sort.starts_with("mod")) as usize;
             let first = r.names[0].clone();
-            let word = names.take(space, &[r.names.clone(), vec![format!("{first}_{n}")]].concat());
+            let all = (!r.lists.is_empty()).then(|| format!("{first}_all"));
+            let word = names.take(space, &[r.names.clone(), all.into_iter().collect(), vec![format!("{first}_{n}")]].concat());
             let types = r.seen.iter().map(|s| match s.enums.iter().next().and_then(|e| kinds.get(e)) {
                 Some(e) if s.enums.len() == 1 && !s.other && !s.value => e.clone(),
                 _ if s.value && !s.int => "value".into(),
@@ -228,21 +213,28 @@ impl Needs {
         }
         // What is usual is said in words too, and those may be among the new ones.
         let row = |(word, r, kinds): &(String, Need, Vec<String>), all: Option<&Words>| {
-            let list = matches!(r.java, X::Array(..));
-            let params: Vec<String> = (0..r.params.len())
+            // Of several names for the same, the one that was seen most.
+            let called = r.params.iter().max_by_key(|(names, n)| (**n, std::cmp::Reverse(*names))).unwrap().0;
+            let params: Vec<String> = (0..called.len())
                 .map(|i| {
-                    let kind = if list && !kinds[i].is_empty() { format!("[{}]", kinds[i]) } else { kinds[i].clone() };
+                    let list = r.lists.contains(&i);
+                    let kind = match kinds[i].as_str() {
+                        // In a list a number does not stand for a value by itself.
+                        "value" if list => String::new(),
+                        k if list && !k.is_empty() => format!("[{k}]"),
+                        k => k.into(),
+                    };
                     let usual = all.zip(r.usual.get(i).cloned().flatten()).and_then(|(w, x)| match x {
                         X::Call(_, n, v) if kind == "value" && n == "get" => Some(text::say(w, &v[0], "", 0)),
                         X::Int(_) if kind == "value" => None,
                         x => Some(text::say(w, &w.say(x).ok()?, &kind, 0)),
                     });
                     let kind = if kind.is_empty() { kind } else { format!(": {kind}") };
-                    format!("{}{kind}{}", r.params[i], usual.map_or(String::new(), |u| format!(" = {u}")))
+                    format!("{}{kind}{}", called[i], usual.map_or(String::new(), |u| format!(" = {u}")))
                 })
                 .collect();
             let left = if params.is_empty() { word.clone() } else { format!("{word}({})", params.join(", ")) };
-            let named = named(r.java.clone(), &r.params);
+            let named = named(r.java.clone(), called);
             format!("{} {left} = {}", r.sort, java(&named))
         };
         let plain: Vec<String> = out.iter().cloned().chain(done.iter().map(|d| row(d, None))).collect();
@@ -254,6 +246,37 @@ impl Needs {
         out
     }
 }
+/// What a word is given: its parameters, and what was seen for each.
+#[derive(Default)]
+struct Given {
+    params: Vec<String>,
+    args: Vec<(usize, X)>,
+    lists: Vec<usize>,
+}
+impl Given {
+    /// Holes for what a method is given, but for `$`. All that it takes in a list is one hole.
+    fn holes(&mut self, its: Option<Params>, v: &[X]) -> Vec<X> {
+        let plain = || Params { names: (0..v.len()).map(|i| if v.len() == 1 { "x".into() } else { format!("x{}", i + 1) }).collect(), rest: false };
+        // What something is done to cannot be somewhere in a list.
+        let its = its.filter(|p| !p.rest || !v[p.names.len() - 1..].contains(&X::var("$"))).unwrap_or_else(plain);
+        let last = its.names.len().wrapping_sub(1);
+        let mut out = vec![];
+        for (i, name) in its.names.iter().enumerate() {
+            let (rest, at) = (its.rest && i == last, self.params.len());
+            if !rest && v[i] == X::var("$") {
+                out.push(X::var("$"));
+                continue;
+            }
+            self.params.push(snake(name));
+            self.args.extend(if rest { &v[i..] } else { &v[i..=i] }.iter().map(|x| (at, x.clone())));
+            if rest {
+                self.lists.push(at);
+            }
+            out.push(if rest { X::Rest(at.to_string()) } else { X::Hole(at.to_string()) });
+        }
+        out
+    }
+}
 /// `getName` as `name`.
 fn bare(n: &str) -> String {
     match n.strip_prefix("get").filter(|r| r.starts_with(|c: char| c.is_ascii_uppercase())) {
@@ -262,46 +285,28 @@ fn bare(n: &str) -> String {
     }
 }
 /// The way from what is being made to what is done to it, with holes for all that is given on the way.
-fn along(lib: &Lib, x: &X, args: &mut Vec<X>, way: &mut Vec<String>, params: &mut Vec<String>) -> X {
+fn along(lib: &Lib, x: &X, to: &mut Given, way: &mut Vec<String>) -> X {
     match x {
         X::Get(on, n) => {
-            let on = along(lib, on, args, way, params);
+            let on = along(lib, on, to, way);
             way.push(snake(n));
             X::Get(Box::new(on), n.clone())
         }
         X::Call(c, n, v) if matches!(**c, X::Class(_)) => {
             let X::Class(k) = &**c else { unreachable!() };
             way.extend([snake(k), snake(n)]);
-            let names = lib.params(k, n, v.len()).unwrap_or_else(|| (1..=v.len()).map(|i| format!("x{i}")).collect());
-            let v = v.iter().zip(names).map(|(x, name)| {
-                if *x == X::var("$") {
-                    return x.clone();
-                }
-                params.push(snake(&name));
-                args.push(x.clone());
-                X::Hole(format!("{}", args.len() - 1))
-            });
-            let v = v.collect();
-            X::Call(c.clone(), n.clone(), v)
+            X::Call(c.clone(), n.clone(), to.holes(lib.params(k, n, v), v))
         }
         X::Call(on, n, v) => {
-            let on = along(lib, on, args, way, params);
+            let on = along(lib, on, to, way);
             way.push(bare(n));
-            let names = lib.params_anywhere(n, v.len()).unwrap_or_else(|| (1..=v.len()).map(|i| format!("x{i}")).collect());
-            params.extend(names.iter().map(|n| snake(n)));
-            let v = v.iter().map(|x| {
-                args.push(x.clone());
-                X::Hole(format!("{}", args.len() - 1))
-            });
-            let v = v.collect();
-            X::Call(Box::new(on), n.clone(), v)
+            X::Call(Box::new(on), n.clone(), to.holes(lib.params_anywhere(n, v), v))
         }
-        X::As(t, on) => X::As(t.clone(), Box::new(along(lib, on, args, way, params))),
+        X::As(t, on) => X::As(t.clone(), Box::new(along(lib, on, to, way))),
         X::Set(o, l, r) => {
-            let l = along(lib, l, args, way, params);
-            params.push("to".into());
-            args.push((**r).clone());
-            X::Set(o.clone(), Box::new(l), Box::new(X::Hole(format!("{}", args.len() - 1))))
+            let l = along(lib, l, to, way);
+            let r = to.holes(Some(Params { names: vec!["to".into()], rest: false }), std::slice::from_ref(r));
+            X::Set(o.clone(), Box::new(l), Box::new(r.into_iter().next().unwrap()))
         }
         x => x.clone(),
     }
@@ -350,12 +355,13 @@ impl Taken<'_> {
     }
 }
 
-/// The rows of a file in the order they are kept in: enums first, since the others speak of them, and then by name.
+/// The rows of a file, enums first, since the others speak of them. New ones come after those of their sort that
+/// were there, which keeps the old ones in use (`Words::near`).
 pub fn sorted(mut rows: Vec<String>) -> String {
     const ORDER: &[(&str, &str)] = &[("enum", "Values"), ("type", "Types"), ("on", "What the rules ask of a card's own parts"), ("make", "What a card's own parts are built on"), ("mod", "What is done to something while it is made"), ("word", "Things"), ("dot", "What can be asked and done in a game")];
     let at = |r: &str| ORDER.iter().position(|o| r.starts_with(o.0)).unwrap_or(ORDER.len());
-    rows.sort_by(|a, b| (at(a), a).cmp(&(at(b), b)));
-    let mut out = String::from("# Words that the tool made up, after what XMage calls these things. `convert --add` puts in what is missing,\n# and never changes what is here. Write a better one in words.txt and take the one here out.\n");
+    rows.sort_by_key(|r| at(r));
+    let mut out = String::from("# Words that the tool made up, after what XMage calls these things. `convert --add` puts in what is missing,\n# and never changes what is here. Of two that stand for the same, the first is used, so keep them in this order.\n# Write a better one in words.txt and take the one here out.\n");
     let mut last = usize::MAX;
     for r in rows {
         if at(&r) != last {

@@ -49,21 +49,12 @@ impl<'a> Look<'a> {
     }
     /// The same for those in a text.
     fn with_ids(&mut self, s: &str) -> String {
-        const LONG: usize = 36;
-        let is = |t: &str| t.bytes().enumerate().all(|(i, b)| if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() });
-        let (mut out, mut from, mut i) = (String::new(), 0, 0);
-        while i + LONG <= s.len() {
-            match s.get(i..i + LONG).filter(|t| is(t)) {
-                Some(t) => {
-                    out += &s[from..i];
-                    out += &self.id(t);
-                    i += LONG;
-                    from = i;
-                }
-                None => i += 1,
-            }
-        }
-        without_places(&(out + &s[from..]))
+        let mut out = String::new();
+        crate::ids::cut(s, |part, id| match id {
+            true => out += &self.id(part),
+            false => out += part,
+        });
+        without_places(&out)
     }
     fn see(&mut self, v: &V, deep: usize) {
         match v {
@@ -102,8 +93,9 @@ impl<'a> Look<'a> {
             return;
         }
         self.seen.insert(h, self.seen.len());
-        let o = self.vm.heap.get(h).clone();
-        let k: &Class = self.vm.prog.class(o.cls);
+        let vm = self.vm;
+        let o = vm.heap.get(h);
+        let k: &Class = vm.prog.class(o.cls);
         let name = self.class(o.cls);
         write!(self.text, "{name} ").unwrap();
         if name.starts_with("own") {

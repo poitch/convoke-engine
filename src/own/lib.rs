@@ -106,6 +106,17 @@ impl Speaks {
     }
 }
 
+/// What a method calls the things that it is given, and whether the last of them is a list of all that are left.
+#[derive(Clone, PartialEq)]
+pub struct Params {
+    pub names: Vec<String>,
+    pub rest: bool,
+}
+impl Params {
+    fn of(m: &Method) -> Params {
+        Params { names: m.params.iter().map(|p| p.0.to_string()).collect(), rest: m.varargs }
+    }
+}
 pub type Known = Arc<(Arc<ClassDecl>, Arc<Names>)>;
 pub struct Lib {
     /// Short names, with every class called that.
@@ -115,13 +126,17 @@ pub struct Lib {
     /// Cards that have something in their file that another card uses.
     lent: OnceLock<HashSet<String>>,
     seen: Mutex<HashMap<String, Option<Known>>>,
-    /// What methods call what they are given, by name and number, wherever they are.
-    methods: OnceLock<HashMap<(String, usize), Vec<String>>>,
+    /// The classes that have a method, by its name.
+    methods: OnceLock<HashMap<String, Vec<Known>>>,
     /// Methods that give back what they were called on, by name and number.
     fluent: OnceLock<HashSet<(String, usize)>>,
 }
 /// Where a method that is called on something unknown is looked for first.
-const PLACES: &[&str] = &["Player", "Game", "Ability", "Card", "Permanent", "MageObject", "GameEvent", "Effect", "Target", "Filter", "FilterPermanent", "FilterCard", "Cards", "Library", "Mana", "Spell", "GameState", "Combat", "TargetPointer", "Mode", "Modes", "Counters", "Cost", "Costs", "Watcher"];
+const PLACES: &[&str] = &["Player", "Game", "Ability", "Card", "Permanent", "MageObject", "GameEvent", "Effect", "Target", "Filter", "FilterPermanent", "FilterCard", "Cards", "Library", "Mana", "Spell", "GameState", "Combat", "TargetPointer", "Mode", "Modes", "Counters", "Cost", "Costs", "Watcher", "Token", "DynamicValue", "StackObject"];
+/// Whether a method or constructor can be given that many things.
+pub fn takes_as_many(m: &Method, n: usize) -> bool {
+    m.params.len() == n || m.varargs && m.params.len() <= n + 1
+}
 /// Whether a constructor makes a copy of another one of its class.
 fn copies(class: &ClassDecl, m: &Method) -> bool {
     matches!(&m.params[..], [(_, t)] if t.name == class.name)
@@ -212,8 +227,8 @@ impl Lib {
                 _ => None,
             }),
         };
-        self.seen.lock().unwrap().insert(name.into(), found.clone());
-        found
+        // Another thread may have been faster, and then there is still only one of it.
+        self.seen.lock().unwrap().entry(name.into()).or_insert(found).clone()
     }
     /// What a class extends and implements itself. What those do in turn is for whoever asks to go on to.
     fn supers(&self, name: &str) -> Vec<String> {
@@ -225,12 +240,16 @@ impl Lib {
         if name == of || of == "Object" {
             return Some(true);
         }
+        // A class of the card's own, as a definition has it, and nobody says here what that is.
+        if super::words::own(name) {
+            return None;
+        }
         // Nothing of Java's own is a kind of something of XMage's.
         if !self.files.contains_key(name) && !name.contains('.') && self.files.contains_key(of) {
             return Some(false);
         }
         let k = self.class(name)?;
-        let near: Vec<Option<bool>> = self.supers(name).iter().map(|s| self.is(s, of)).collect();
+        let near: Vec<Option<bool>> = k.0.ext.iter().chain(&k.0.imps).map(|t| self.is(&self.typed(name, &k, t)?, of)).collect();
         match near.contains(&Some(true)) {
             true => Some(true),
             false if near.contains(&None) && k.0.kind != Kind::Enum => None,
@@ -262,26 +281,70 @@ impl Lib {
         }
         self.supers(class).iter().for_each(|s| self.inside(s, out));
     }
-    /// What a method or constructor of a class calls so many things that it is given.
-    pub fn params(&self, class: &str, method: &str, n: usize) -> Option<Vec<String>> {
-        let k = self.class(class)?;
-        let own = k.0.methods.iter().find(|m| m.name.str() == method && m.params.len() == n).map(|m| m.params.iter().map(|p| p.0.to_string()).collect());
-        own.or_else(|| if method == "<init>" { None } else { self.supers(class).iter().find_map(|s| self.params(s, method, n)) })
+    /// What something in a class means by the name of another one, which may be one inside of it.
+    fn within(&self, class: &str, k: &Known, name: Sym) -> String {
+        let n = k.1.class(name.str());
+        if self.files.contains_key(&n) || n.contains('.') || !n.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return n;
+        }
+        let mut near = HashMap::new();
+        let mut of = Some(class);
+        while let Some(c) = of {
+            self.inside(c, &mut near);
+            of = c.rsplit_once('.').map(|c| c.0);
+        }
+        near.remove(&n).unwrap_or(n)
     }
-    /// The same for a method of who knows what.
-    pub fn params_anywhere(&self, method: &str, n: usize) -> Option<Vec<String>> {
+    /// The same for a type. Nothing is known of a class that only the file it is in knows.
+    fn typed(&self, class: &str, k: &Known, ty: &Ty) -> Option<String> {
+        let n = self.within(class, k, ty.name);
+        let known = self.files.contains_key(&n) || n.contains('.') || !k.1.own.contains(&ty.name);
+        known.then(|| n + &"[]".repeat(ty.dims as usize))
+    }
+    /// What a method or constructor of a class calls these things when it is given them.
+    pub fn params(&self, class: &str, method: &str, args: &[X]) -> Option<Params> {
+        let k = self.class(class)?;
+        let own = self.params_in(class, &k, method, args);
+        own.or_else(|| if method == "<init>" { None } else { self.supers(class).iter().find_map(|s| self.params(s, method, args)) })
+    }
+    fn params_in(&self, class: &str, k: &Known, method: &str, args: &[X]) -> Option<Params> {
+        let fits = |m: &Method, i: usize, a: &X| {
+            let (ty, kind) = (&m.params[i.min(m.params.len() - 1)].1, self.type_of(a, &BTreeMap::new()));
+            // Each of any number of things, or the array that they come in.
+            let one = Ty { dims: ty.dims.saturating_sub(1), ..ty.clone() };
+            m.tparams.contains(&ty.name) || self.fits(&kind, ty, class, k).0 || m.varargs && i + 1 >= m.params.len() && self.fits(&kind, &one, class, k).0
+        };
+        let takes = |m: &&Method| m.name.str() == method && takes_as_many(m, args.len()) && args.iter().enumerate().all(|(i, a)| fits(m, i, a));
+        // Java takes one for any number of things last. Of several of those the shortest has room for all that the
+        // others are given, so that there is one word, and nobody has to tell which of them is meant.
+        let found = k.0.methods.iter().filter(takes).min_by_key(|m| m.varargs)?;
+        let short = k.0.methods.iter().filter(|m| m.varargs && m.name == found.name).min_by_key(|m| m.params.len());
+        Some(Params::of(short.filter(|_| found.varargs).unwrap_or(found)))
+    }
+    /// The same for a method of who knows what: of a class that cards have to do with. Any other says it only if
+    /// nothing else calls them something else.
+    pub fn params_anywhere(&self, method: &str, args: &[X]) -> Option<Params> {
+        let all: Vec<(&Known, Params)> = self.anywhere(method).iter().filter_map(|k| Some((k, self.params_in(k.0.name.str(), k, method, args)?))).collect();
+        let central = |k: &Known| PLACES.iter().any(|p| self.class(p).is_some_and(|p| Arc::ptr_eq(&p, k)));
+        let one = all.iter().find(|a| central(a.0)).or_else(|| all.first().filter(|f| all.iter().all(|a| a.1 == f.1)));
+        one.map(|a| a.1.clone())
+    }
+    /// Whether anything has a method called so that takes that many things.
+    pub fn known_anywhere(&self, method: &str, n: usize) -> bool {
+        self.anywhere(method).iter().any(|k| k.0.methods.iter().any(|m| m.name.str() == method && takes_as_many(m, n)))
+    }
+    fn anywhere(&self, method: &str) -> &[Known] {
         let all = self.methods.get_or_init(|| {
             let mut names: Vec<&String> = self.files.keys().collect();
             names.sort_by_key(|n| (PLACES.iter().position(|p| p == n).unwrap_or(PLACES.len()), *n));
-            let mut all = HashMap::new();
+            let mut all: HashMap<String, Vec<Known>> = HashMap::new();
             for k in names.into_iter().filter_map(|n| self.class(n)) {
-                for m in k.0.methods.iter().filter(|m| m.name.str() != "<init>") {
-                    all.entry((m.name.to_string(), m.params.len())).or_insert_with(|| m.params.iter().map(|p| p.0.to_string()).collect());
-                }
+                let its: HashSet<Sym> = k.0.methods.iter().map(|m| m.name).filter(|n| n.str() != "<init>").collect();
+                its.into_iter().for_each(|n| all.entry(n.to_string()).or_default().push(k.clone()));
             }
             all
         });
-        all.get(&(method.to_string(), n)).cloned()
+        all.get(method).map_or(&[], |v| v)
     }
     /// Whether a method only does something to what it is called on, and gives that back.
     pub fn fluent(&self, method: &str, n: usize) -> bool {
@@ -306,7 +369,7 @@ impl Lib {
     fn gives(&self, class: &str, method: &str, n: usize) -> Option<String> {
         let k = self.class(class)?;
         match k.0.methods.iter().find(|m| m.name.str() == method && m.params.len() == n) {
-            Some(m) => (!m.tparams.contains(&m.ret.name) && !k.0.tparams.contains(&m.ret.name)).then(|| k.1.class(m.ret.name.str()) + &"[]".repeat(m.ret.dims as usize)),
+            Some(m) => (!m.tparams.contains(&m.ret.name) && !k.0.tparams.contains(&m.ret.name)).then(|| self.typed(class, &k, &m.ret))?,
             None => self.supers(class).iter().find_map(|s| self.gives(s, method, n)),
         }
     }
@@ -315,7 +378,7 @@ impl Lib {
         let Some(k) = self.class(class) else { return vec![] };
         let mut found: Vec<Vec<X>> = vec![vec![]; n];
         for m in k.0.methods.iter().filter(|m| m.name.str() == "<init>" && !m.varargs && m.params.len() < n) {
-            let own = m.params.iter().map(|(n, t)| (n.to_string(), k.1.class(t.name.str()) + &"[]".repeat(t.dims as usize))).collect();
+            let own = m.params.iter().map(|(n, t)| (n.to_string(), self.within(class, &k, t.name) + &"[]".repeat(t.dims as usize))).collect();
             let args = m.params.iter().map(|p| X::Var(p.0.to_string())).collect();
             let Some(v) = self.whole(class, args, &own).ok().filter(|v| v.len() == n) else { continue };
             for (i, x) in v.into_iter().enumerate() {
@@ -339,7 +402,7 @@ impl Lib {
         let Some(k) = self.class(class) else { return vec![] };
         let mut found: BTreeMap<usize, Option<Vec<X>>> = BTreeMap::new();
         for m in k.0.methods.iter().filter(|m| m.name.str() == "<init>" && m.params.len() < n && !copies(&k.0, m)) {
-            let own = m.params.iter().enumerate().map(|(i, (_, t))| (format!("$#{i}"), k.1.class(t.name.str()) + &"[]".repeat(t.dims as usize))).collect();
+            let own = m.params.iter().enumerate().map(|(i, (_, t))| (format!("$#{i}"), self.within(class, &k, t.name) + &"[]".repeat(t.dims as usize))).collect();
             let args = (0..m.params.len()).map(|i| X::Hole(format!("#{i}"))).collect();
             let all = self.whole(class, args, &own).ok().filter(|v| v.len() == n && !m.varargs);
             let one = found.entry(m.params.len()).or_insert(all.clone());
@@ -377,35 +440,41 @@ impl Lib {
                 let k = self.class(c)?;
                 match k.0.consts.iter().any(|e| e.name.str() == n) {
                     true => c.clone(),
-                    false => k.1.class(k.0.fields.iter().find(|f| f.name.str() == n)?.ty.name.str()),
+                    false => self.typed(c, &k, &k.0.fields.iter().find(|f| f.name.str() == n)?.ty)?,
                 }
             }
             X::Call(c, n, v) => {
                 let X::Class(c) = &**c else { return self.gives(&self.type_of(c, own)?, n, v.len()) };
                 let k = self.class(c)?;
-                let mut all = k.0.methods.iter().filter(|m| m.name.str() == n).map(|m| k.1.class(m.ret.name.str()));
-                let first = all.next()?;
-                return all.all(|t| t == first).then_some(first);
+                // `T` is whatever it is given.
+                let mut all = k.0.methods.iter().filter(|m| m.name.str() == n).map(|m| (!m.tparams.contains(&m.ret.name)).then(|| self.typed(c, &k, &m.ret)).flatten());
+                let first = all.next()??;
+                return all.all(|t| t.as_ref() == Some(&first)).then_some(first);
             }
             _ => return None,
         })
     }
     /// Whether a parameter of this type takes that kind of thing. What cannot be told is taken for yes, and not sure.
-    fn fits(&self, kind: &Option<String>, ty: &Ty, names: &Names, own: &[Sym]) -> (bool, bool) {
-        let want = names.class(ty.name.str());
+    fn fits(&self, kind: &Option<String>, ty: &Ty, class: &str, k: &Known) -> (bool, bool) {
+        let (want, own) = (self.within(class, k, ty.name), &k.0.tparams);
         let small = ["int", "boolean", "long", "double", "char"].contains(&want.as_str()) && ty.dims == 0;
-        let Some(k) = kind else { return (true, false) };
-        match k.as_str() {
+        let Some(kind) = kind else { return (true, false) };
+        let (kind, dims) = (kind.trim_end_matches("[]"), kind.matches("[]").count());
+        match kind {
             _ if own.contains(&ty.name) => (!small, true),
             "null" => (!small, true),
+            _ if dims != ty.dims as usize => (dims > ty.dims as usize && want == "Object", true),
+            _ if dims > 0 => self.is(kind, &want).map_or((true, false), |b| (b, true)),
             "int" => (["int", "Integer", "long", "double"].contains(&want.as_str()), true),
             "boolean" => (["boolean", "Boolean"].contains(&want.as_str()), true),
-            _ if small || ty.dims > 0 => (false, true),
-            _ => self.is(k, &want).map_or((true, false), |b| (b, true)),
+            // Java makes a number of `Integer`, or a greater one, by itself.
+            "long" | "double" | "char" | "Integer" | "Boolean" if small => (true, *kind == want),
+            _ if small => (false, true),
+            _ => self.is(kind, &want).map_or((true, false), |b| (b, true)),
         }
     }
     /// The constructor that `new class(args)` calls, if there is no doubt about it.
-    fn constructor<'a>(&self, k: &'a Known, args: &[X], own: &BTreeMap<String, String>) -> Option<&'a Method> {
+    fn constructor<'a>(&self, class: &str, k: &'a Known, args: &[X], own: &BTreeMap<String, String>) -> Option<&'a Method> {
         // What a class of the card's own is built on can be told from others, and the class itself cannot.
         let known = |mut t: String| {
             while let Some(on) = own.get(&format!("@{t}")).filter(|on| **on != t) {
@@ -418,21 +487,19 @@ impl Lib {
         // What a word is given is never what the class makes a copy of.
         let copies = |m: &Method| matches!(args, [X::Hole(_)]) && copies(&k.0, m);
         for m in k.0.methods.iter().filter(|m| m.name.str() == "<init>" && !m.varargs && m.params.len() == args.len() && !copies(m)) {
-            let fits: Vec<(bool, bool)> = m.params.iter().zip(&kinds).map(|((_, t), kind)| self.fits(kind, t, &k.1, &k.0.tparams)).collect();
+            let fits: Vec<(bool, bool)> = m.params.iter().zip(&kinds).map(|((_, t), kind)| self.fits(kind, t, class, k)).collect();
             if fits.iter().all(|f| f.0) {
                 can.push((m, fits.iter().all(|f| f.1)));
             }
         }
-        // One that takes many things at once might be the one that is meant.
-        if k.0.methods.iter().any(|m| m.name.str() == "<init>" && m.varargs && m.params.len() <= args.len() + 1) && can.is_empty() {
-            return None;
-        }
+        // One that takes any number of things is meant if no other one can be.
+        let any = k.0.methods.iter().any(|m| m.name.str() == "<init>" && m.varargs && takes_as_many(m, args.len()));
         match can.as_slice() {
-            [(m, _)] => Some(m),
+            [(m, sure)] if *sure || !any => Some(m),
             // The one whose parameters all fit those of the others.
             many if many.iter().all(|c| c.1) => {
                 let nearer = |a: &Method, b: &Method| {
-                    a.params.iter().zip(&b.params).all(|((_, s), (_, t))| s == t || self.is(&k.1.class(s.name.str()), &k.1.class(t.name.str())) == Some(true))
+                    a.params.iter().zip(&b.params).all(|((_, s), (_, t))| s == t || self.is(&self.within(class, k, s.name), &self.within(class, k, t.name)) == Some(true))
                 };
                 many.iter().find(|(m, _)| many.iter().all(|(o, _)| nearer(m, o))).map(|c| c.0)
             }
@@ -443,7 +510,7 @@ impl Lib {
     pub fn whole(&self, class: &str, mut args: Vec<X>, own: &BTreeMap<String, String>) -> R<Vec<X>> {
         let Some(k) = self.class(class) else { return Ok(args) };
         for _ in 0..12 {
-            let Some(m) = self.constructor(&k, &args, own) else { break };
+            let Some(m) = self.constructor(class, &k, &args, own) else { break };
             let Some(body) = &m.body else { break };
             let stmts = body.stmts()?;
             let [Stmt::Expr(Expr { k: E::Call(None, name, given), .. })] = stmts.as_slice() else { break };

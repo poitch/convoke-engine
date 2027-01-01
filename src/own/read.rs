@@ -69,6 +69,14 @@ pub fn letter(n: usize) -> String {
     if n < 26 { l.to_string() } else { format!("{l}{}", n / 26) }
 }
 
+pub const SETS: &str = "something sets a constant of a class";
+/// What is set. A constant of a class is what it is from the start, wherever it is used.
+fn set(e: &Expr, sc: &mut Scope) -> R<X> {
+    match expr(e, sc)? {
+        X::Get(on, _) if matches!(*on, X::Class(_)) => Err(SETS.into()),
+        x => Ok(x),
+    }
+}
 pub fn expr(e: &Expr, sc: &mut Scope) -> R<X> {
     let bx = |x: X| Box::new(x);
     Ok(match &e.k {
@@ -123,7 +131,7 @@ pub fn expr(e: &Expr, sc: &mut Scope) -> R<X> {
             ("+", a) => a,
             (o, a) => X::Un(o.into(), bx(a)),
         },
-        E::IncDec(o, new, a) => X::Step(o.to_string(), *new, bx(expr(a, sc)?)),
+        E::IncDec(o, new, a) => X::Step(o.to_string(), *new, bx(set(a, sc)?)),
         E::Bin(o, l, r) => match (*o, expr(l, sc)?, expr(r, sc)?) {
             ("+", X::Str(l), X::Str(r)) => X::Str(l + &r),
             ("+", X::Bin(o, l, m), X::Str(r)) if o == "+" && matches!(*m, X::Str(_)) => {
@@ -132,7 +140,7 @@ pub fn expr(e: &Expr, sc: &mut Scope) -> R<X> {
             }
             (o, l, r) => X::Bin(o.into(), bx(l), bx(r)),
         },
-        E::Assign(o, l, r) => X::Set(o.to_string(), bx(expr(l, sc)?), bx(expr(r, sc)?)),
+        E::Assign(o, l, r) => X::Set(o.to_string(), bx(set(l, sc)?), bx(expr(r, sc)?)),
         E::Cond(c, y, n) => X::If(bx(expr(c, sc)?), bx(expr(y, sc)?), bx(expr(n, sc)?)),
         E::Cast(t, a) => X::As(sc.ty(t), bx(expr(a, sc)?)),
         E::InstanceOf(a, t) => X::Is(bx(expr(a, sc)?), sc.ty(t)),

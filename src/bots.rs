@@ -408,21 +408,13 @@ fn play_over(wire: Wire, tables: &[Vec<Seat>], seed: u64, until: Instant, booked
 /// The text with each id in it given as how many came before it, since only the game's own are the
 /// same every time.
 fn numbered(text: &str, known: &mut HashMap<String, usize>, mut put: impl FnMut(&[u8])) {
-    let b = text.as_bytes();
-    let (mut from, mut at) = (0, 8);
-    while at + 28 <= b.len() {
-        if b[at] == b'-' && [at + 5, at + 10, at + 15].iter().all(|&i| b[i] == b'-') && at >= from + 8 && b[at - 8..at + 28].iter().all(|c| c.is_ascii_hexdigit() || *c == b'-') {
-            put(&b[from..at - 8]);
-            let n = known.len();
-            let n = *known.entry(text[at - 8..at + 28].to_string()).or_insert(n);
-            put(&n.to_le_bytes());
-            from = at + 28;
-            at = from + 8;
-        } else {
-            at += 1;
+    crate::ids::cut(text, |part, id| {
+        if !id {
+            return put(part.as_bytes());
         }
-    }
-    put(&b[from..]);
+        let n = known.len();
+        put(&known.entry(part.into()).or_insert(n).to_le_bytes());
+    });
 }
 
 /// One game played as fast as it goes, on this thread and without a wire.
