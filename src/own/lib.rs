@@ -373,10 +373,28 @@ impl Lib {
     }
     /// Whether what is built on a class has a method called so from it.
     pub fn has(&self, class: &str, method: &str) -> bool {
+        !self.methods(class, method, None).is_empty()
+    }
+    /// Those methods, and only the ones that take that many things if that is said. For each, what class it is of and
+    /// whether that is enough to call it. The nearest comes first.
+    pub fn methods(&self, class: &str, method: &str, n: Option<usize>) -> Vec<(String, bool)> {
+        let Some(k) = self.class(class) else { return vec![] };
         // What an interface has for itself stays there.
-        let stays = |k: &Known, m: &Method| k.0.kind == Kind::Interface && m.mods & m::STATIC != 0;
-        let here = |k: Known| k.0.methods.iter().any(|m| m.name.str() == method && leaves(&k.0, m.mods) && !stays(&k, m));
-        self.class(class).is_some_and(here) || self.supers(class).iter().any(|s| self.has(s, method))
+        let stays = |m: &Method| k.0.kind == Kind::Interface && m.mods & m::STATIC != 0;
+        let here = k.0.methods.iter().filter(|m| m.name.str() == method && leaves(&k.0, m.mods) && !stays(m) && n.is_none_or(|n| takes_as_many(m, n)));
+        let here = here.map(|m| (class.to_string(), m.mods & m::STATIC != 0));
+        here.chain(self.supers(class).iter().flat_map(|s| self.methods(s, method, n))).collect()
+    }
+    /// The constants that what is built on a class has from it, each with the class that it is of.
+    pub fn constants(&self, class: &str) -> HashMap<Sym, String> {
+        let mut all: HashMap<_, _> = self.supers(class).iter().flat_map(|s| self.constants(s)).collect();
+        for (k, f) in self.class(class).iter().flat_map(|k| k.0.fields.iter().map(move |f| (k, f))) {
+            all.remove(&f.name);
+            if leaves(&k.0, f.mods) && f.mods & m::STATIC != 0 {
+                all.insert(f.name, class.to_string());
+            }
+        }
+        all
     }
     /// Whether a class has a constructor that makes a copy: one for any card, or one for what is built on the class.
     pub fn can_copy(&self, class: &str, built_on: bool) -> bool {

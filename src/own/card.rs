@@ -6,6 +6,7 @@ use super::words::{java_name, mine, typed, Sort, Words, STAYS};
 use crate::java::ast::*;
 use crate::java::parse::parse;
 use crate::java::sym::{intern, Sym};
+use crate::java::walk;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -168,12 +169,15 @@ fn raw(lib: &Lib, w: &Words, src: &str) -> R<(Card, Constants)> {
     // What a class has from what it is built on can be what another one is built on.
     for _ in 0..9 {
         let roots = m.classes.values().map(|c| (c.name.to_string(), m.built_on(c))).collect();
-        let inner = m.classes.values().map(|c| (c.name.to_string(), m.inner_of(c))).collect();
+        let inner = m.classes.values().map(|c| (c.name.to_string(), m.inner_of(c, m.roots(c.name.str())))).collect();
         if m.roots == roots && *m.inner == inner {
             break;
         }
         (m.roots, m.inner) = (roots, Arc::new(inner));
         m.scopes.borrow_mut().clear();
+    }
+    if let Some(c) = m.classes.keys().filter(|c| m.on_own(c)).min() {
+        return Err(format!("{c}: {ON_OWN}"));
     }
     m.methods = m.classes.values().flat_map(|c| m.owns(c)).collect();
     if lib.lends(first.name.str()) {
@@ -209,48 +213,7 @@ fn raw(lib: &Lib, w: &Words, src: &str) -> R<(Card, Constants)> {
     Ok((card, constants))
 }
 
-/// What is made anywhere in these classes, and with how many things, where that is said: not in `Class::new`. Each
-/// comes with what names mean in it.
-fn calls(mut classes: Vec<(Arc<ClassDecl>, Scope)>) -> R<HashSet<(String, Option<usize>)>> {
-    let mut out = HashSet::new();
-    while let Some((c, mut sc)) = classes.pop() {
-        sc.made = Default::default();
-        // Whether a class can use what is around it is for when it is converted, and its own fields are known.
-        sc.around.clear();
-        let mut all = vec![];
-        for (m, b) in c.methods.iter().filter_map(|m| Some((m, m.body.as_ref()?))) {
-            // What it is given is its own, whatever else is called so.
-            let mut sc = sc.clone();
-            m.params.iter().for_each(|p| drop(sc.local(p.0)));
-            all.extend(read::stmts(&b.stmts()?, &mut sc)?);
-        }
-        for i in &c.inits {
-            match i {
-                Init::Field { value, .. } => all.push(St::Do(read::expr(value, &mut sc)?)),
-                Init::Block { body, .. } => all.extend(read::stmts(body, &mut sc)?),
-            }
-        }
-        each_in(all, &mut |x| {
-            x.walk(&mut |x| match x {
-                X::New(c, v) => drop(out.insert((c.clone(), Some(v.len())))),
-                X::Ref(on, n) if n == "new" => match &**on {
-                    X::Class(c) => drop(out.insert((c.clone(), None))),
-                    _ => {}
-                },
-                _ => {}
-            });
-            Ok(x)
-        })?;
-        // Those without a name can make something too. What one has itself comes before what is around it.
-        let made: Vec<_> = sc.made.lock().unwrap().drain(..).map(|m| m.decl).collect();
-        for c in made {
-            let mut sc = sc.clone();
-            sc.fields.extend(own_fields(&c));
-            classes.push((c, sc));
-        }
-    }
-    Ok(out)
-}
+const ON_OWN: &str = "built on a class of the card's own";
 const CHOICE: &str = "it has to be put together step by step";
 fn no_value(constant: &str) -> String {
     format!("{constant} has no value by then")
@@ -330,13 +293,14 @@ impl<'a> Maker<'a> {
         let around = self.outer.get(c.name.str()).map_or_else(|| self.nowhere(), |o| self.scope(&self.classes[o]));
         c.ext.iter().chain(&c.imps).map(|t| around.class(t.name)).collect()
     }
+    /// Whether one is built on another one of them. None of XMage's cards has such a class.
+    fn on_own(&self, class: &str) -> bool {
+        self.roots(class).iter().any(|r| self.own(r).is_some())
+    }
     /// The classes that one of the card's own has inside of it, and those that it has from what it is built on.
-    fn inner_of(&self, c: &ClassDecl) -> Inner {
+    fn inner_of(&self, c: &ClassDecl, roots: &[String]) -> Inner {
         let mut all: Inner = c.inners.iter().map(|i| (i.name.to_string(), own_name(i.name.str()))).collect();
-        for r in self.roots(c.name.str()) {
-            let its = self.inner.get(r).cloned().unwrap_or_else(|| self.lib.left(r));
-            its.into_iter().for_each(|(n, c)| _ = all.entry(n).or_insert(c));
-        }
+        roots.iter().flat_map(|r| self.lib.left(r)).for_each(|(n, c)| _ = all.entry(n).or_insert(c));
         all
     }
     /// Whether nothing outside of the card knows a method.
@@ -392,23 +356,65 @@ impl<'a> Maker<'a> {
         let around: Vec<_> = self.outside_of(c.name.str()).map(|o| &*self.classes[o]).collect();
         for c in around.into_iter().rev().chain([c]) {
             // What a class has comes before what is around it, and that before what the file brings in.
-            sc.consts.retain(|n, _| !self.holds_field(c, *n));
             sc.statics.retain(|n, _| !self.holds_field(c, *n) && !self.holds_method(c, *n));
-            let fixed = c.fields.iter().filter(|f| f.mods & m::STATIC != 0).map(|f| f.name);
-            sc.consts.extend(fixed.chain(c.consts.iter().map(|e| e.name)).map(|n| (n, c.name.to_string())));
-            sc.near.extend(self.inner_of(c));
+            sc.consts.retain(|n, _| !self.holds_field(c, *n));
+            sc.consts.extend(self.roots(c.name.str()).iter().flat_map(|r| self.lib.constants(r)));
+            let (fixed, its): (Vec<_>, Vec<_>) = c.fields.iter().partition(|f| f.mods & m::STATIC != 0);
+            its.iter().for_each(|f| drop(sc.consts.remove(&f.name)));
+            sc.consts.extend(fixed.iter().map(|f| f.name).chain(c.consts.iter().map(|e| e.name)).map(|n| (n, c.name.to_string())));
+            sc.near.extend(self.inner_of(c, self.roots(c.name.str())));
         }
         sc.fields.extend(own_fields(c));
         sc
     }
     /// Whether something of a class has such a field, its own or from what it is built on, and the same for a method.
     fn holds_field(&self, c: &ClassDecl, field: Sym) -> bool {
-        let there = |r: &String| self.own(r).map_or_else(|| self.lib.holds(r, field.str()), |c| self.holds_field(c, field));
-        c.fields.iter().any(|f| f.name == field) || self.roots(c.name.str()).iter().any(there)
+        c.fields.iter().any(|f| f.name == field) || self.roots(c.name.str()).iter().any(|r| self.lib.holds(r, field.str()))
     }
     fn holds_method(&self, c: &ClassDecl, method: Sym) -> bool {
-        let there = |r: &String| self.own(r).map_or_else(|| self.lib.has(r, method.str()), |c| self.holds_method(c, method));
-        c.methods.iter().any(|m| m.name == method) || self.roots(c.name.str()).iter().any(there)
+        !self.methods_of(c, method, None).is_empty()
+    }
+    /// Those methods, as `Lib::methods` says it.
+    fn methods_of(&self, c: &ClassDecl, method: Sym, n: Option<usize>) -> Vec<(String, bool)> {
+        let own = c.methods.iter().filter(|m| m.name == method && n.is_none_or(|n| takes_as_many(m, n))).map(|m| m.mods & m::STATIC != 0);
+        let every = ENUMS_METHODS.iter().filter(|m| c.kind == Kind::Enum && m.0 == method.str()).map(|m| m.1);
+        let above = self.roots(c.name.str()).iter().flat_map(|r| self.lib.methods(r, method.str(), n));
+        own.chain(every).map(|fixed| (c.name.to_string(), fixed)).chain(above).collect()
+    }
+    /// What is made anywhere in the card's classes, and with how many things, where that is said: not in `Class::new`.
+    fn calls(&self) -> R<HashSet<(String, Option<usize>)>> {
+        let (mut all, mut left) = (HashSet::new(), vec![]);
+        left.extend(self.classes.values().map(|c| (c.clone(), self.scope(c))));
+        while let Some((c, sc)) = left.pop() {
+            let mut see = |e: &Expr| {
+                match &e.k {
+                    E::New(_, t, v, None) => drop(all.insert((sc.class(t.name), Some(v.len())))),
+                    // One without a name can make something too, and name what it has from what it is built on.
+                    E::New(_, t, _, Some(c)) => {
+                        let mut sc = sc.clone();
+                        sc.near.extend(self.inner_of(c, &[sc.class(t.name)]));
+                        left.push((c.clone(), sc));
+                    }
+                    E::MethodRef(on, n) if n.str() == "new" => {
+                        if let Ok(X::Class(c)) = read::expr(on, &mut sc.clone()) {
+                            all.insert((c, None));
+                        }
+                    }
+                    _ => {}
+                }
+                false
+            };
+            for b in c.methods.iter().filter_map(|m| m.body.as_ref()) {
+                walk::stmts(&b.stmts()?, &mut see);
+            }
+            for i in &c.inits {
+                match i {
+                    Init::Field { value, .. } => walk::expr(value, &mut see),
+                    Init::Block { body, .. } => walk::stmts(body, &mut see),
+                }
+            }
+        }
+        Ok(all)
     }
     fn class(&mut self, c: &ClassDecl, is_card: bool) -> R<Part> {
         if c.kind == Kind::Interface {
@@ -418,14 +424,13 @@ impl<'a> Maker<'a> {
         self.me = c.name.to_string();
         self.forget();
         let me = c.name.str();
-        if self.roots(me).iter().any(|r| self.own(r).is_some()) {
-            return Err("built on a class of the card's own".into());
+        if self.on_own(me) {
+            return Err(ON_OWN.into());
         }
         let mut makers: Vec<&Method_> = c.methods.iter().filter(|m| m.name.str() == "<init>" && !self.copies_its_own(c, m)).collect();
         // One that the card never calls is not part of it.
         if makers.len() > 1 {
-            let calls = calls(self.classes.values().map(|c| (c.clone(), self.scope(c))).collect()).map_err(|e| format!("which of its constructors are called? {e}"))?;
-            let its: Option<Vec<usize>> = calls.into_iter().filter(|c| c.0 == me).map(|c| c.1).collect();
+            let its: Option<Vec<usize>> = self.calls()?.into_iter().filter(|c| c.0 == me).map(|c| c.1).collect();
             let mut its = its.ok_or("nobody says which of its constructors new is")?;
             let mut i = 0;
             while let Some(n) = its.get(i).copied() {
@@ -450,7 +455,8 @@ impl<'a> Maker<'a> {
         }
         if c.kind == Kind::Enum {
             p.single = true;
-            if c.consts.len() != 1 || !c.consts[0].args.is_empty() || c.consts[0].body.is_some() || !makers.is_empty() {
+            // The value is always written as `instance`, and Java can ask for what it is called.
+            if c.consts.len() != 1 || c.consts[0].name.str() != "instance" || !c.consts[0].args.is_empty() || c.consts[0].body.is_some() || !makers.is_empty() {
                 return Err("an enum with more to it than one value".into());
             }
         }
@@ -692,8 +698,7 @@ impl<'a> Maker<'a> {
             }
             X::Call(on, n, v) => {
                 let (alone, before) = (std::mem::take(&mut self.alone), self.asked);
-                let n = self.method(&on, n, v.len())?;
-                let on = self.whose(on, &n, v.len());
+                let (on, n) = (self.whose(on.clone(), &n, v.len())?, self.method(&on, n, v.len())?);
                 let on = self.place(*on, env)?;
                 let v: Vec<X> = v.into_iter().map(|a| self.eval(a, env)).collect::<R<_>>()?;
                 self.alone = alone;
@@ -774,23 +779,22 @@ impl<'a> Maker<'a> {
             }
         }
         // One that the rules call is not the card's own, and neither is one that the engine would take for one of theirs.
-        if *on != X::var("this") || self.own(&self.me).is_some_and(|c| self.holds_method(c, intern(&name))) {
-            return Ok(name);
-        }
         // What a class is inside of has methods too, that need no saying whose they are.
-        let mut around = self.outside_of(&self.me).filter_map(|o| self.own(o));
-        match JAVAS_METHODS.contains(&name.as_str()) && !around.any(|c| self.holds_method(c, intern(&name))) {
+        match *on != X::var("this") || JAVAS_METHODS.contains(&name.as_str()) || self.own(&self.me).is_some_and(|c| self.holds_method(c, intern(&name))) {
             true => Ok(name),
             false => Err(format!("whose {name} is meant?")),
         }
     }
-    /// A method of the class itself is said of that, and not of `this`, which might not be there yet.
-    fn whose(&self, on: Box<X>, method: &str, n: usize) -> Box<X> {
-        if *on != X::var("this") {
-            return on;
+    /// What a method is called on. One that a class has for itself is said of that, and not of `this`, which might not
+    /// be there yet.
+    fn whose(&self, on: Box<X>, method: &str, n: usize) -> R<Box<X>> {
+        let c = self.own(&self.me).filter(|_| *on == X::var("this"));
+        let all = c.map_or(vec![], |c| self.methods_of(c, intern(method), Some(n)));
+        match all.iter().filter(|m| m.1).count() {
+            0 => Ok(on),
+            fixed if fixed == all.len() => Ok(Box::new(X::Class(all[0].0.clone()))),
+            _ => Err(format!("which {method} is meant?")),
         }
-        let fixed = self.methods.iter().any(|m| m.fixed && m.class == self.me && my(&m.name) == method && m.n == n);
-        if fixed { Box::new(X::Class(self.me.clone())) } else { on }
     }
     /// The same for a field.
     fn field(&self, on: &X, name: String) -> R<String> {
@@ -1269,8 +1273,7 @@ impl<'a> Maker<'a> {
                 X::Get(on, n)
             }
             X::Call(on, n, v) => {
-                let n = self.method(&on, n, v.len())?;
-                X::Call(self.whose(on, &n, v.len()), n, v)
+                X::Call(self.whose(on.clone(), &n, v.len())?, self.method(&on, n, v.len())?, v)
             }
             X::Ref(on, name) => {
                 // One of its own is called, since only a call says how many things it takes.
@@ -1553,5 +1556,7 @@ fn own_fields(c: &ClassDecl) -> impl Iterator<Item = (Sym, String)> + '_ {
 fn my(name: &str) -> String {
     format!("my_{}", super::propose::snake(name))
 }
-/// Methods that everything in Java has, or every enum.
-const JAVAS_METHODS: &[&str] = &["super", "this", "getClass", "equals", "hashCode", "toString", "name", "ordinal", "values", "valueOf"];
+/// Methods that everything in Java has.
+const JAVAS_METHODS: &[&str] = &["super", "this", "getClass", "equals", "hashCode", "toString"];
+/// Those that every enum has besides, and whether the class is enough to call one.
+pub const ENUMS_METHODS: &[(&str, bool)] = &[("values", true), ("valueOf", true), ("name", false), ("ordinal", false)];

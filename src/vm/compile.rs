@@ -4,6 +4,7 @@ use super::value::{Cls, V};
 use crate::java::ast::*;
 use crate::java::parse::path;
 use crate::java::sym::{intern, s, Sym};
+use crate::java::walk;
 use rustc_hash::FxHashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -1610,7 +1611,12 @@ impl<'a> Comp<'a> {
     /// Declares an anonymous or local class, working out which locals it uses.
     fn declare_class(&mut self, d: &Arc<ClassDecl>, name: Sym) -> R<Cls> {
         let mut names = vec![];
-        names_in_class(d, &mut names);
+        walk::class(d, &mut |e| {
+            if let E::Name(n) = &e.k {
+                names.push(*n);
+            }
+            true
+        });
         names.sort();
         names.dedup();
         let mut caps = vec![];
@@ -1681,94 +1687,6 @@ impl<'a> Comp<'a> {
         self.line = line;
         self.site(Op::Ctor, s::init, c, h);
         Ok(Ct::Cls(c))
-    }
-}
-
-// Every bare name used in a class body, to find what it captures.
-
-fn names_in_class(d: &ClassDecl, out: &mut Vec<Sym>) {
-    for c in &d.consts {
-        c.args.iter().for_each(|e| names_in(e, out));
-    }
-    for i in &d.inits {
-        match i {
-            Init::Field { value, .. } => names_in(value, out),
-            Init::Block { body, .. } => names_in_stmts(body, out),
-        }
-    }
-    for m in &d.methods {
-        if let Some(Ok(b)) = m.body.as_ref().map(|b| b.stmts()) {
-            names_in_stmts(&b, out);
-        }
-    }
-    d.inners.iter().for_each(|c| names_in_class(c, out));
-}
-fn names_in_stmts(b: &[Stmt], out: &mut Vec<Sym>) {
-    b.iter().for_each(|x| names_in_stmt(x, out));
-}
-fn names_in_stmt(st: &Stmt, out: &mut Vec<Sym>) {
-    match st {
-        Stmt::Local(_, v) => v.iter().filter_map(|x| x.1.as_ref()).for_each(|e| names_in(e, out)),
-        Stmt::Expr(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => names_in(e, out),
-        Stmt::If(c, a, b) => {
-            names_in(c, out);
-            names_in_stmt(a, out);
-            if let Some(b) = b {
-                names_in_stmt(b, out);
-            }
-        }
-        Stmt::For(i, c, s, b) => {
-            names_in_stmts(i, out);
-            c.iter().chain(s).for_each(|e| names_in(e, out));
-            names_in_stmt(b, out);
-        }
-        Stmt::Each(_, _, e, b) | Stmt::While(e, b) | Stmt::Do(b, e) => {
-            names_in(e, out);
-            names_in_stmt(b, out);
-        }
-        Stmt::Block(b) => names_in_stmts(b, out),
-        Stmt::Switch(e, arms) => {
-            names_in(e, out);
-            for (l, b) in arms {
-                l.iter().flatten().for_each(|e| names_in(e, out));
-                names_in_stmts(b, out);
-            }
-        }
-        Stmt::Try { res, body, catches, fin } => {
-            names_in_stmts(res, out);
-            names_in_stmts(body, out);
-            catches.iter().for_each(|c| names_in_stmts(&c.2, out));
-            fin.iter().for_each(|b| names_in_stmts(b, out));
-        }
-        Stmt::Label(_, b) => names_in_stmt(b, out),
-        Stmt::Class(d) => names_in_class(d, out),
-        Stmt::Return(None) | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Empty => {}
-    }
-}
-fn names_in(e: &Expr, out: &mut Vec<Sym>) {
-    match &e.k {
-        E::Name(n) => out.push(*n),
-        E::Field(o, _) | E::Un(_, o) | E::IncDec(_, _, o) | E::Cast(_, o) | E::InstanceOf(o, _) | E::MethodRef(o, _) => names_in(o, out),
-        E::Call(t, _, a) => {
-            t.iter().for_each(|t| names_in(t, out));
-            a.iter().for_each(|x| names_in(x, out));
-        }
-        E::New(o, _, a, b) => {
-            o.iter().for_each(|t| names_in(t, out));
-            a.iter().for_each(|x| names_in(x, out));
-            b.iter().for_each(|b| names_in_class(b, out));
-        }
-        E::NewArray(_, a) | E::ArrayLit(_, a) => a.iter().for_each(|x| names_in(x, out)),
-        E::Index(a, b) | E::Bin(_, a, b) | E::Assign(_, a, b) => {
-            names_in(a, out);
-            names_in(b, out);
-        }
-        E::Cond(a, b, c) => [a, b, c].iter().for_each(|x| names_in(x, out)),
-        E::Lambda(_, b) => match &**b {
-            LambdaBody::Expr(e) => names_in(e, out),
-            LambdaBody::Block(b) => names_in_stmts(b, out),
-        },
-        _ => {}
     }
 }
 

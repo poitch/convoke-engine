@@ -160,7 +160,7 @@ pub fn expr(e: &Expr, sc: &mut Scope) -> R<X> {
             X::Call(bx(on), n.to_string(), exprs(v, sc)?)
         }
         E::New(None, t, v, None) => X::New(sc.class(t.name), exprs(v, sc)?),
-        E::New(None, _, v, Some(c)) if v.is_empty() => {
+        E::New(None, _, v, Some(c)) if v.is_empty() && c.inners.is_empty() => {
             let mut decl = (**c).clone();
             let mut made = sc.made.lock().unwrap();
             decl.name = intern(&own_name(&format!("Made {}", made.len() + 1)));
@@ -168,7 +168,7 @@ pub fn expr(e: &Expr, sc: &mut Scope) -> R<X> {
             made.push(Made { decl: Arc::new(decl), around: sc.around.iter().copied().chain(sc.locals.iter().map(|l| l.0)).collect() });
             X::New(n, vec![])
         }
-        E::New(..) => return Err("a class made in the middle of an expression, from something".into()),
+        E::New(..) => return Err("a class made in the middle of an expression, from something or with one inside of it".into()),
         E::NewArray(..) => return Err("an array of a certain size".into()),
         E::ArrayLit(t, v) => X::Array(sc.ty(t), exprs(v, sc)?),
         E::Index(a, i) => X::At(bx(expr(a, sc)?), bx(expr(i, sc)?)),
@@ -298,6 +298,8 @@ fn stmt(s: &Stmt, sc: &mut Scope, out: &mut Vec<St>) -> R<()> {
             for (i, (l, b)) in arms.iter().enumerate() {
                 open |= l.is_empty() || l.iter().any(|l| l.is_none());
                 let label = |l: &Expr| match &l.k {
+                    // One that the class has from XMage's may be called like a value of an enum.
+                    E::Name(n) if sc.consts.get(n).is_some_and(|c| !c.ends_with(OWN)) => Err(format!("{n}, a case that could be two things")),
                     E::Name(n) if sc.consts.contains_key(n) => Ok(sc.look(*n)),
                     // A value goes by its name alone, since what is asked about says of which enum it is.
                     E::Name(n) => Ok(X::Var(n.to_string())),

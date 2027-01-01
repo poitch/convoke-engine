@@ -77,7 +77,7 @@ const RULES: &[(&str, &str)] = &[
     ("mage/abilities/effects/CardsEffect", "import mage.filter.FilterCard; public class CardsEffect extends DrawEffect { FilterCard filter; public CardsEffect(FilterCard filter) { super(1); this.filter = filter; } }"),
     ("mage/abilities/effects/AsksEffect", "import mage.filter.FilterCard; import mage.game.Game; import mage.abilities.Ability; public class AsksEffect extends DrawEffect { java.util.function.Supplier<FilterCard> of; public AsksEffect(java.util.function.Supplier<FilterCard> of) { super(1); this.of = of; } protected AsksEffect(final AsksEffect effect) { super(effect); this.of = effect.of; } public boolean apply(Game game, Ability source) { game.say(\"asks \" + of.get().all.size()); return true; } }"),
     ("mage/abilities/effects/PairEffect", "import mage.filter.FilterCard; public class PairEffect extends DrawEffect { public PairEffect(int n, FilterCard filter) { this(n, true, filter); } public PairEffect(int n, boolean all) { this(n, all, null); } public PairEffect(int n, boolean all, FilterCard filter) { super(n); } }"),
-    ("mage/filter/AsksFirst", "public abstract class AsksFirst { public Object got; public AsksFirst() { this.got = first(); } public abstract Object first(); }"),
+    ("mage/filter/AsksFirst", "public abstract class AsksFirst { public Object got; public static int least = 3; public static class Inside { } public static int some() { return 2; } public int some(int n) { return n; } public AsksFirst() { this.got = first(); } public abstract Object first(); }"),
     ("mage/abilities/effects/CardEffect", "import mage.cards.Card; public class CardEffect extends DrawEffect { public CardEffect(Card card) { super(card.size()); } }"),
     ("mage/filter/predicate/Predicate", "public interface Predicate<T> { boolean apply(T input); }"),
     ("mage/filter/predicate/SizePredicate", "import mage.cards.Card; public class SizePredicate implements Predicate<Card> { int n; public SizePredicate(int n) { this.n = n; } public boolean apply(Card c) { return c.size() == n; } }"),
@@ -527,7 +527,7 @@ fn a_name_means_what_it_does_in_java() {
         files.put("mage/abilities/effects/AcaEffect", "import mage.*; public class AcaEffect extends AbaEffect { public AcaEffect() { this(new Inside()); } public AcaEffect(Inside of) { super(1); } }");
         files.put("mage/abilities/effects/AdaEffect", "public class AdaEffect extends BaseEffect { public AdaEffect(int n) { super(n); } protected AdaEffect(final AdaEffect effect) { super(effect); } }");
         files.put("mage/abilities/effects/BaseEffect", "public class BaseEffect extends DrawEffect { public BaseEffect(int n) { super(n); } protected BaseEffect(final BaseEffect effect) { super(effect); } private static class Inside { static final int one = 9; } }");
-        files.put("mage/Tells", "public interface Tells { static int least() { return 3; } class Held { public static final int one = 3; } }");
+        files.put("mage/Tells", "public interface Tells { int few = 4; static int least() { return 3; } class Held { public static final int one = 3; } }");
         files.put("mage/Near", "public class Near { }");
         files.put("mage/abilities/effects/NearEffect", "import mage.*; public class NearEffect extends AaaEffect { public NearEffect() { this(new Near()); } public NearEffect(Near of) { super(1); } }");
         files.put("mage/FarEffect", "import mage.abilities.effects.*; public class FarEffect extends AaaEffect { public FarEffect() { this(new Near(), new Inside()); } public FarEffect(Near of, Object one) { super(1); } }");
@@ -537,12 +537,12 @@ fn a_name_means_what_it_does_in_java() {
         files.put(
             "mage/abilities/effects/AaaEffect",
             "public class AaaEffect extends DrawEffect { public AaaEffect(int n) { super(n); } protected AaaEffect(final AaaEffect effect) { super(effect); }
-             protected int held; public static int some() { return 2; } private int kept() { return 2; } int around() { return 2; } int nearby; protected int told() { return 2; } public int many() { return 2; } public Inside pick() { return null; } public static class Inside { public static final int one = 8; public int two() { return 2; } } protected static class Seen { public static final int one = 6; } public static class Locale { }
+             protected int held; public static final int most = 8; static final int lone = 8; public static int some() { return 2; } private int kept() { return 2; } int around() { return 2; } int nearby; protected int told() { return 2; } public int many() { return 2; } public Inside pick() { return null; } public static class Inside { public static final int one = 8; public int two() { return 2; } } protected static class Seen { public static final int one = 6; } public static class Locale { }
              private static class Hidden { static final int one = 9; } static class Near { static final int one = 9; }
              public static class Deep { public Deep() { this(new Inside(), 1); } public Deep(Inside of, int n) { } public int two() { return 2; } }
              public static class Nest { public Nest() { this(new Inside(), 1); } public Nest(Inside of, int n) { } public int two() { return 2; } public static class Inside { } } }",
         );
-        files.put("mage/abilities/effects/AbaEffect", "public class AbaEffect extends AaaEffect { public AbaEffect(int n) { super(n); } protected AbaEffect(final AbaEffect effect) { super(effect); } private int held; private static class Inside { static final int one = 9; } }");
+        files.put("mage/abilities/effects/AbaEffect", "public class AbaEffect extends AaaEffect { public AbaEffect(int n) { super(n); } protected AbaEffect(final AbaEffect effect) { super(effect); } public int most; private int held; private static class Inside { static final int one = 9; } }");
         converted_from(files, &cards, "").cards.remove(0).map_or_else(|e| e, |c| c.1)
     };
     let says = |base: &str, uses: &str, more: &str| {
@@ -564,11 +564,8 @@ fn a_name_means_what_it_does_in_java() {
     }
     assert_eq!(says("AbaEffect", "Inside.one", own), "1");
     assert_eq!(says("AbaEffect", "Inside.one", ""), "mage.Inside.one");
-    // What one of its own has inside of it, by either name.
-    let only = "class CalfEffect { static class Only { static final int one = 1; } } class ElfEffect extends CalfEffect { }";
-    for of in ["CalfEffect.Only", "ElfEffect.Only"] {
-        assert_eq!(says("AaaEffect", &format!("{of}.one"), only), "1", "{of}");
-    }
+    // What one of its own has inside of it.
+    assert_eq!(says("AaaEffect", "CalfEffect.Only.one", "class CalfEffect { static class Only { static final int one = 1; } }"), "1");
     let only = "class CalfEffect { static class Only { int two() { return 2; } } }";
     let java = meant("AaaEffect", "", "new mage.cards.b.CalfEffect.Only().two()", only);
     assert!(java.contains("return 2;"), "{java}");
@@ -601,7 +598,11 @@ fn a_name_means_what_it_does_in_java() {
     // What an interface has for itself is not handed on.
     assert_eq!(says("DrawEffect implements Tells", "least()", ""), "Inside.least()");
     // But what another class has for itself is.
-    assert_eq!(says("AaaEffect", "some()", ""), "this.some()");
+    assert_eq!(says("AaaEffect", "some()", ""), "AaaEffect.some()");
+    // And its constants, if nothing nearer is called so. All fields of an interface are some.
+    assert_eq!([("AaaEffect", "most"), ("AbaEffect", "most"), ("DrawEffect implements Tells", "few")].map(|(base, uses)| says(base, uses, "")), ["AaaEffect.most", "this.most", "Tells.few"]);
+    let java = meant("DrawEffect", "static final int lone = 5; static class Calf extends AaaEffect { Calf() { super(1); } int get() { return lone; } public Calf copy() { return this; } }", "new Calf().get()", "");
+    assert!(java.contains("return 5;"), "{java}");
     // In an interface all of it is public.
     assert_eq!(says("DrawEffect implements Tells", "Held.one", "class Held { static final int one = 1; }"), "Tells.Held.one");
     assert_eq!(["DrawEffect", "DrawEffect implements Tells"].map(|base| says(base, "mage.Held.one", "")), ["Held.one", "mage.Held.one"]);
@@ -616,29 +617,28 @@ fn a_name_means_what_it_does_in_java() {
     // A field that a class has from what it is built on is nearer than a constant around it.
     let own = "static final int n = 5; static class Inside extends MageInt { Inside() { super(1); } String get() { return \"\" + n + this.n; } } public boolean apply(Game game, Ability source) { game.say(new Inside().get() + n); return true; }";
     assert_eq!(plays(own, "", ""), [["115"; 4], ["115"; 4]]);
-    // What one of its own has from another one is not looked for, and what is around it is not taken instead.
-    let calf = "static final int n = 5; static class Calf { static final int n = 1; static int many() { return 1; } }";
-    for (class, uses, why) in [
-        ("static class Elf extends Calf { static final String a = \"\" + n; }", "Elf.a.length()", "BearEffect: whose n is meant?"),
-        ("static class Elf extends Calf { static class Deep { int get() { return n; } } }", "new Elf.Deep().get()", "Deep: whose n is meant?"),
-        ("static class Elf extends Calf { static class Deep { int get() { return many(); } } }", "new Elf.Deep().get()", "Deep: whose many is meant?"),
-    ] {
-        let own = format!("{calf} {class} public boolean apply(Game game, Ability source) {{ return {uses} > 1; }}");
-        let java = card("Bear", "this.addAbility(new EntersAbility(new BearEffect()));", &effect("Bear", "", &own)).replace("import java.util.*;", "import java.util.*; import static mage.Inside.many;");
-        assert_eq!(refused(&[("Bear", java)]), why, "{class}");
-    }
-    // Nor is a method of the class around it taken for one that everything in Java has, or that a class which only
+    // Here it is a field of one thing, and that is not at hand.
+    let own = "static class Mid extends AsksFirst { int least = 1; class Deep { int get() { return least; } } public Object first() { return new Deep().get(); } } public boolean apply(Game game, Ability source) { return new Mid().got == null; }";
+    assert_eq!(refused(&[("Bear", card("Bear", "this.addAbility(new EntersAbility(new BearEffect()));", &effect("Bear", "", own)))]), "Deep: whose least is meant?");
+    // No card has a class that is built on another one of its own, so nobody knows here what that has from it.
+    let own = "static final int n = 5; static class Calf { private static final int n = 1; } static class Elf extends Calf { static final int a = n + 0; } public boolean apply(Game game, Ability source) { return Elf.a > 1; }";
+    assert_eq!(refused(&[("Bear", card("Bear", "this.addAbility(new EntersAbility(new BearEffect()));", &effect("Bear", "", own)))]), "Elf: built on a class of the card's own");
+    // A method of the class around it is not taken for one that everything in Java has, or that a class which only
     // Java knows could have.
     for (class, of) in [
         ("static int count() { return 1; } static class Mid { static class Deep implements Comparator<Card>", "count"),
         ("static int name() { return 1; } static class Mid { static class Deep", "name"),
         ("static class Mid { static int name() { return 1; } static class Deep", "name"),
+        ("enum Mid { ONE; static class Deep", "values"),
         ("static class Mid implements Comparator<Card> { class Deep", "reversed"),
     ] {
         let own = format!("{class} {{ Object get() {{ return {of}(); }} }} }} public boolean apply(Game game, Ability source) {{ return new Mid.Deep().get() == null; }}");
         let java = card("Bear", "this.addAbility(new EntersAbility(new BearEffect()));", &effect("Bear", "", &own));
         assert_eq!(refused(&[("Bear", java)]), format!("Deep: whose {of} is meant?"));
     }
+    // What everything in Java has is the class's own, whatever one around it makes of that.
+    let java = meant("DrawEffect", "static class Mid { public boolean equals(Object o) { return false; } static class Deep { boolean same() { return equals(this); } } }", "new Mid.Deep().same()", "");
+    assert!(java.contains("return this.equals(this);"), "{java}");
     // Two classes can have a method by one name, and only that of one of them needs nobody to do it.
     let java = meant("DrawEffect", "static int twice(int n) { return n; } static class Deep { int twice(int n) { return 2 * n; } int get() { return twice(7); } }", "new Deep().get() + twice(8)", "");
     assert!(java.contains("this.twice(7)") && java.contains("BearPart1.twice(8)"), "{java}");
@@ -646,7 +646,7 @@ fn a_name_means_what_it_does_in_java() {
     let java = meant("DrawEffect", "static final int held = 5; static class Deep { int get() { return held; } }", "new Deep().get()", "");
     assert!(java.contains("return 5;"), "{java}");
     // So is the one thing of a class in the class itself.
-    let java = meant("DrawEffect", "", "Small.held.apply(null)", "enum Small implements Predicate<Card> { held; public boolean apply(Card c) { return held == this; } }");
+    let java = meant("DrawEffect", "", "Small.instance.apply(null)", "enum Small implements Predicate<Card> { instance; public boolean apply(Card c) { return instance == this; } }");
     assert!(java.contains("return (BearPart2.instance == this);"), "{java}");
     // Nor does a class find one that is private in what it is built on, instead of what was meant.
     let own = "static class Inside extends MageInt { Inside() { super(1); } String get() { return new mage.filter.FilterCard(\"f\").getMessage(); } } public boolean apply(Game game, Ability source) { game.say(new Inside().get()); return true; }";
@@ -1477,6 +1477,12 @@ fn a_card_does_the_same_from_its_definition() {
         ("static class Mine extends DrawEffect { UUID got; Mine() { super(1); } Mine(Mine old) { super(old); this.got = Ids.id; } public Mine copy() { return new Mine(this); } } static class Uses { static final Inside first = new Inside(new Mine()); } static class Inside { final Mine m; Inside(Mine m) { this.m = m.copy(); } } static class Ids { static final UUID id = UUID.randomUUID(); }".to_string() + &apply("game.say(\"from \" + (Uses.first.m.got == Ids.id));"), &["from true", "from true"]),
         ("enum Small implements Ability { instance; public void addEffect(Effect e) { } public List<Effect> getEffects() { return null; } public Small copy() { return null; } }".to_string() + &apply("game.say(\"none \" + (Small.instance.copy() == null));"), &["none true", "none true"]),
         ("enum Small implements Ability { instance; public void addEffect(Effect e) { } public List<Effect> getEffects() { return null; } public Small copy() { return instance; } }".to_string() + &apply("game.say(\"same \" + (Small.instance.copy() == Small.instance));"), &["same true", "same true"]),
+        // What a class has for itself is there before any one thing of it is, also if it has that from XMage's.
+        ("static class Mine extends AsksFirst { final int n; Mine() { this(some() + least); } Mine(int n) { this.n = n; } static int twice() { return 2 * some(); } public Object first() { return least; } }".to_string() + &apply("Mine m = new Mine(); game.say(\"has \" + m.n + Mine.twice() + m.got);"), &["has 543", "has 543"]),
+        ("enum Only { instance; static int all() { return values().length; } int more() { return ordinal() + values().length; } }".to_string() + &apply("game.say(\"all \" + Only.all() + Only.instance.more() + Only.instance.ordinal());"), &["all 110", "all 110"]),
+        ("enum Only { instance; static Only of() { return valueOf(\"instance\"); } String called() { return name(); } }".to_string() + &apply("game.say(\"is \" + Only.of().called());"), &["is instance", "is instance"]),
+        // That of something else is not its own.
+        ("static int getTurn() { return 9; }".to_string() + &apply("game.say(\"turn \" + game.getTurn() + getTurn());"), &["turn 49", "turn 49"]),
         (apply("Object o = source; if (o instanceof EntersAbility && !(o instanceof Card)) { EntersAbility it = (EntersAbility) o; game.say(\"effects \" + it.getEffects().size()); }"), &["effects 1", "effects 1"]),
     ];
     for (own, says) in cases {
@@ -1944,8 +1950,8 @@ fn what_cannot_be_said_is_left_to_xmage() {
         assert_eq!(counts(&format!("private int held; {inside}"), &format!("this.held = {uses};")), "it was converted", "{uses}");
     }
     assert_eq!(counts(&format!("java.util.function.Supplier<Object> get() {{ return BearEffect.Inside::two; }} {inside}"), ""), "it was converted");
-    let inside = "static class Inside { static final int one = 1; static final FilterCard two = new FilterCard(\"in\"); static class More { static final int three = 3; } } enum Only { one }";
-    let all = "\"\" + BearEffect.Inside.one + BearEffect.Inside.two.getMessage() + BearEffect.Inside.More.three + (BearEffect.Only.one != null)";
+    let inside = "static class Inside { static final int one = 1; static final FilterCard two = new FilterCard(\"in\"); static class More { static final int three = 3; } } enum Only { instance }";
+    let all = "\"\" + BearEffect.Inside.one + BearEffect.Inside.two.getMessage() + BearEffect.Inside.More.three + (BearEffect.Only.instance != null)";
     let says = |what: &str| format!("public boolean apply(Game game, Ability source) {{ game.say({what}); return true; }}");
     assert_eq!(plays(&format!("{inside} {}", says(all)), "", ""), [["1in3true"; 4], ["1in3true"; 4]]);
     assert_eq!(plays(&format!("private String held; {inside} {}", says("held")), &format!("this.held = {all};"), "this.held = effect.held;"), [["1in3true"; 4], ["1in3true"; 4]]);
@@ -2110,16 +2116,34 @@ fn what_cannot_be_said_is_left_to_xmage() {
     let made = format!("FilterCard f = new FilterCard(\"x\"); f.add({}); f.add(new Calf(1)); this.addAbility(new EntersAbility(new CardsEffect(f)));", nameless("true"));
     let two = text_of("Bear", &card("Bear", &made, &first));
     assert!(two.contains("give yes") && two.contains("give no"), "{two}");
-    // What its method is given is not what is called so around it, also when it is looked at again for the next class.
-    let first = calf("Calf", &format!("Predicate<Card> p = {}; return p.apply(c);", nameless("c.size() > 5")));
-    let two = text_of("Bear", &card("Bear", &made.replace("new Calf(1)", "new Calf(1)); f.add(new Doe(1)"), &(first + &calf("Doe", "return false;"))));
-    assert!(two.contains("give the_card.size() > 5") && two.contains("give no"), "{two}");
+    // What its method is given is not what is called so around it.
+    let first = |gives: &str| card("Bear", &made, &calf("Calf", &format!("Predicate<Card> p = {}; return p.apply(c);", nameless(gives))));
+    let two = text_of("Bear", &first("c.size() > 5"));
+    assert!(two.contains("give the_card.size() > 5"), "{two}");
+    // A class inside of it would go by the same name as another one that is called so.
+    let inside = first("new Inside().n > 5").replacen("return p.apply(c);", "return p.apply(c) || new Inside().n > 1;", 1) + "class Inside { int n = 1; }";
+    assert_eq!(refused(&[("Bear", inside.clone())]), "it was converted");
+    assert_eq!(refused(&[("Bear", inside.replacen("return new Inside", "return c == null || new Inside", 1).replacen("new Predicate<Card>() { public boolean apply(Card c) { return c == null", "new Predicate<Card>() { class Inside { int n = 9; } public boolean apply(Card c) { return c == null", 1))]), "Calf: a class made in the middle of an expression, from something or with one inside of it");
     // Nor is a field of a class without a name, when that is made in another one.
     let inside = nameless("n > 5").replacen("{ public", "{ int n = 1; public", 1);
     let outside = nameless("p.apply(c)").replacen("{ return", &format!("{{ Predicate<Card> p = {inside}; return"), 1);
     let both = text_of("Bear", &card("Bear", &format!("int n = 3; {made}").replace(&nameless("true"), &outside), &calf("Calf", "return false;")));
     assert!(both.contains("my1: int = 1\n  on apply_card\n    give my1 > 5"), "{both}");
-    // It can set that, also where the class around it has a constant called so.
+    // A case can be a value of an enum and called like a constant that the class has from XMage's.
+    let which = |case: &str| {
+        let own = format!("static final int few = 1; static class Mid extends AsksFirst {{ int get(Game game) {{ switch (game.getTurn()) {{ case {case}: return 1; default: return 2; }} }} }} public boolean apply(Game game, Ability source) {{ return new Mid().get(game) > 1; }}");
+        refused(&[("Bear", card("Bear", "this.addAbility(new EntersAbility(new BearEffect()));", &effect("Bear", "", &own)))])
+    };
+    assert_eq!([which("few"), which("least")], ["it was converted", "Mid: least, a case that could be two things"]);
+    // The one value of an enum is written as `instance`, so one that is called something else would change its name.
+    let of = |value: &str| predicate(&format!("Small.{value}"), &format!("int of() {{ return 1; }} }} enum Small implements Predicate<Card> {{ {value}; public String called() {{ return name(); }} public boolean apply(Card c) {{ return false; }} int n;"));
+    assert_eq!([of("instance"), of("ONE")], ["it was converted", "Small: an enum with more to it than one value"]);
+    // What one has from what it is built on comes before what is around it, here too.
+    let first = |gives: &str| format!("AsksFirst a = new AsksFirst() {{ public Object first() {{ {gives} }} }}; return a.got == null;");
+    let has = |gives: &str| calf("Calf", &first(gives)).replacen("{ int n;", "{ static final Object got = null; int n;", 1) + "class Inside { int n; Inside() { this.n = 1; } Inside(int n) { this.n = n; } }";
+    let of = |gives: &str| refused(&[("Bear", card("Bear", &made.replace("new Calf(1)", "new Calf(new Inside(1).n)"), &has(gives)))]);
+    assert_eq!(["got = 1; return null;", "return new Inside();"].map(of), ["it was converted"; 2]);
+    // It can set what it has itself, also where the class around it has a constant called so.
     let sets = nameless("n > 5").replacen("{ public", "{ int m = 1; public", 1).replacen("{ return n", "{ m = 2; return m", 1);
     let holds = |gives: &str| card("Bear", &made, &calf("Calf", gives).replacen("{ int n;", "{ static final int m = 4; int n;", 1));
     let both = text_of("Bear", &holds(&format!("Predicate<Card> p = {sets}; return p.apply(c);")));
@@ -2129,8 +2153,14 @@ fn what_cannot_be_said_is_left_to_xmage() {
     let other = "} class OtherPredicate implements Predicate<Card> { public boolean apply(Card c) { Predicate<Card> p = new Predicate<Card>() { public boolean apply(Card c) { return new BearPredicate(1, 2).apply(c); } }; return p.apply(c); }";
     let both = predicate("new BearPredicate(1)); f.add(new OtherPredicate()", &format!("{size} public boolean apply(Card c) {{ return n > 1; }} {other} int n;"));
     assert_eq!(both, "BearPredicate: more than one constructor");
+    let block = "} class OtherPredicate implements Predicate<Card> { final Predicate<Card> p; { p = new BearPredicate(1, 2); } public boolean apply(Card c) { return p.apply(c); }";
+    assert_eq!(predicate("new BearPredicate(1)); f.add(new OtherPredicate()", &format!("{size} public boolean apply(Card c) {{ return n > 1; }} {block} int n;")), both);
     assert_eq!(predicate("new BearPredicate(this.size() + 0)", "BearPredicate(int n) { this(n, n); } BearPredicate(int n, int m) { this.n = n; }"), "a constructor that does more than hand on what it is given");
     assert_eq!(predicate("new BearPredicate(5)", "BearPredicate(int n) { this(\"x\" + n); } BearPredicate(String s) { this.n = s.length(); }"), "which constructor of BearPredicate is meant?");
+    // One of two that take as many things, if only one of them needs no one to do it.
+    let twice = |more: &str| predicate("new BearPredicate()", &format!("static int twice(int n) {{ return 2 * n; }} {more} int of() {{ return twice(3); }}"));
+    let more = ["int twice(String s) { return n; }", "int twice(int n, int m) { return n; }", "static int twice(String s) { return 1; }"];
+    assert_eq!(more.map(twice), ["BearPredicate: which twice is meant?", "it was converted", "it was converted"]);
     // One for any number of things gives the next one something else than it was given, and is followed no further.
     let many = "BearPredicate(int... all) { this(all.length, \"x\", 1); } BearPredicate(int n, String of, int more) { this.n = n; }";
     for given in ["3, 4", "3"] {
@@ -2153,6 +2183,9 @@ fn what_cannot_be_said_is_left_to_xmage() {
     assert_eq!(predicate("new BearPredicate(1)", "BearPredicate(int n) { this.n = n; } BearPredicate(BearPredicate p) { this.n = p.n; } public BearPredicate copy() { return new BearPredicate(this); }"), asks);
     assert_eq!(predicate("new BearPredicate(1)", "BearPredicate(int n) { this.n = n; } public BearPredicate copy() { return new BearPredicate(n); }"), asks);
     assert_eq!(with("this.addAbility(new EntersAbility(new OtherEffect()));", &(effect("Bear", "", "public boolean apply(Game game, Ability source) { return true; }") + "class OtherEffect extends BearEffect { }")), "OtherEffect: built on a class of the card's own");
+    // Nor can one without a name be built on one.
+    let other = "} class OtherPredicate implements Predicate<Card> { public boolean apply(Card c) { Predicate<Card> p = new BearPredicate() { public boolean apply(Card c) { return false; } }; return p.apply(c); } int n;";
+    assert_eq!(predicate("new BearPredicate()); f.add(new OtherPredicate()", other), "Made 1: built on a class of the card's own");
     // One that is called like what it is built on is none of them.
     let same = with("Object f = new FilterCard();", "class FilterCard extends mage.filter.FilterCard { FilterCard() { super(\"x\"); } }");
     assert_eq!(same, "it was converted");

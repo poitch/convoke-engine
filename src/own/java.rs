@@ -1,5 +1,5 @@
 //! From the tree back to Java, for as long as the rules are in Java.
-use super::card::{Card, Copy, Part};
+use super::card::{Card, Copy, Part, ENUMS_METHODS};
 use super::lib::Lib;
 use super::read::Inner;
 use super::tree::*;
@@ -389,6 +389,11 @@ impl<'a> Java<'a> {
             X::Var(n) => n.clone(),
             X::Class(c) => self.name(c),
             X::Get(a, n) => format!("{}.{n}", self.x(a, on)),
+            // Of the class itself, and not of its one value.
+            X::Call(a, n, v) if matches!(&**a, X::Var(c) if own(c)) && ENUMS_METHODS.contains(&(n, true)) => {
+                let X::Var(c) = &**a else { unreachable!() };
+                format!("{}.{n}({})", self.name(c), self.all(v, on))
+            }
             X::Call(a, n, v) => format!("{}.{}({})", self.x(a, on), java_name(n), self.all(v, on)),
             X::New(c, v) => format!("new {}({})", self.name(c), self.all(v, on)),
             X::Array(c, v) => format!("new {}[]{{{}}}", self.name(c), self.all(v, on)),
