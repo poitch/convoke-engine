@@ -1,2 +1,4 @@
 # Written by scripts/proto.
 src/proto.rs linguist-generated
+# Written by `convert --add`.
+cards/more-words.txt linguist-generated

@@ -1,0 +1,6 @@
+card([creature], {5}{G}{G})
+  subtype(wurm)
+  power(9)
+  toughness(5)
+  ability(trample)
+  ability(cast_while_searching)

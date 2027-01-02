@@ -1,0 +1,502 @@
+# The words that our definitions of XMage's cards are written in, each with the Java it stands for. `convert`
+# goes from the Java to the word, and the engine from the word to the Java. xmage/README.md says how to read
+# a definition. A row is one of these, and where the word does not say enough there is a line above it:
+#
+#   enum WORD = JAVA: ...      the values of an enum, as ours=JAVAS where more than capitals differ
+#   type WORD = JAVA           what a name stands for
+#   make WORD(...) = JAVA      what a card, or a part of its own, is built on
+#   word WORD(...) = JAVA      anything that is given to something else
+#   dot WORD(...) = JAVA       what is asked of something, as in `game.player(id)`
+#   sub N WORD = JAVA          a part of something that is there with it, such as the spell of a card
+#   mod N WORD(...) = JAVA     what is done to something while it is made
+#   on WORD(...) = JAVA        a method that the rules call
+#
+# `mod` and `sub` serve for nothing else, and no other line does for that, so a `mod` and a `dot` can have the same word.
+#
+# In the Java, $name is what the definition gives, $$name a list of it, and $ the thing the line is about.
+# In the brackets, `name: kind` says what can be given: a value of that enum, or
+#
+#   value                      a number, or something that works one out
+#   mana                       what a cost or some mana is written as, such as {2}{U}
+#
+# `name = value` is what is meant when a definition does not say. Lines with a lower N come first. Those with
+# - stay where they are among the others.
+
+= Values
+
+# What kinds of card there are.
+enum card_type = CardType: artifact battle conspiracy creature dungeon enchantment instant land phenomenon plane planeswalker scheme sorcery kindred vanguard
+# What can stand before the type.
+enum supertype = SuperType: basic elite legendary ongoing snow world
+# What can stand after the type.
+enum subtype = SubType: adventure arcane lesson omen trap vengeance siege forest island mountain plains swamp cave desert dimension gate lair locus mine planet power_plant reef sphere tower town urzas aura background cartouche case class curse plan role room rune saga shard shrine attraction blood bobblehead book clue communicator contraption equipment food fortification gold heartwood incubator infinity junk lander map mutagen powerstone spacecraft stone treasure vehicle vibranium advisor aenar aetherborn alien ally andorian android angel antelope anzellan ape aqualish archer archon arcona armadillo army artificer assassin assembly_worker astartes atat athlete atog aurochs autobot avatar azra badger bajoran balloon barabel barbarian bard basilisk bat bear beast beaver beeble beholder berserker betazoid bird bison bith blinkmoth boar bolian borg brainiac brikar bringer brushwagg ctan caitian calamari camarid camel capybara cardassian caribou carrier cat centaur cerean child chimera chiss citizen clamfolk cleric clown cockatrice construct cow coward coyote crab crocodile crolute custodes cyberman cyborg cyclops dalek dathomirian dauthi demigod demon denobulan deserter detective devil dinosaur djinn doctor dog dragon drake dreadnought drix droid drone druid dryad dwarf echidna edosian efreet egg el_aurian elder eldrazi elemental elephant elf elk employee eternal ewok expansion_symbol excalbian eye faerie ferengi ferret fish flagbearer fox fractal frog fungus gamer gamma gamorrean gand gargoyle germ giant giraffe gith glimmer gnoll gnome goat goblin god golem gorgon gorn graveborn gremlin griffin guest gungan hag halfling hamster harpy hedgehog hellion hero hippo hippogriff hirogen homarid homunculus horror horse human hunter hutt hydra hyena illusion illyrian imp incarnation inhuman inkling inquisitor insect ithorian jackal jawa jedi jellyfish jemhadar juggernaut kaleesh kangaroo kavu keldor kelpien killbot kirin kithkin klingon knight kobold koorivar kor kraken kree kwejian ladyofproperetiquette lamia lammasu lanthanite leech lemur leviathan lhurgoyf licid lizard llama lobster mantellian manticore masticore medusan melkotian mercenary merfolk metathran minion mindless_one minotaur mirialan mite mole monger mongoose monk monkey moogle moonfolk mount mouse mutant myr mystic nakuhl nautilus nautolan necron neimoidian nephilim nightmare nightstalker ninja noble noggle nomad nymph ocampa octopus officer ogre ooze orb orc orgg orion ortolan otter ouphe ox oyster pangolin peasant pegasus pentavite performer pest phelddagrif phoenix phyrexian pilot pincher pirate plant platypus porcupine possum praetor primarch prism processor pureblood q qu quarren rabbit raccoon raider ranger rat rebel reflection rhino rigger robot rodian rogue romulan sable salamander samurai sand saproling satyr scarecrow scientist scion scorpion scout sculpture seal serf serpent servo shade shaman shapeshifter shark sheep shiar siren sith skeleton skrull skunk slith sliver sloth slug snail snake soldier soltari sorcerer spawn specter spellshaper sphinx spider spike spirit splinter splitter sponge spy squid squirrel starfish starship sullustan surrakar survivor symbiote synth talaxian talosian tamarian tellarite tentacle tetravite thalakos tholian thopter thrull tiefling time_lord tosk toy trandoshan treefolk tribble trill trilobite triskelavite troll trooper turtle tusken twilek tyranid ugnaught unicorn utrom vampire varmint vau_nakat vedalken villain volver vorta vulcan wall walrus warlock warrior weasel weequay weird werewolf whale wizard wolf wolverine wombat wookiee worm wraith wurm xindi yeti zabrak zombie zubera ajani aminatou angrath arlinn arzakon ashiok aurra bahamut basri bolas calix chandra comet dack dakkon daretti davriel dellian dihada domri dooku dovin dyfed ellywick elminster elspeth estrid feroz freyalise garruk gideon greensleeves grist guff huatli inzerva jace jared jaya jeska kaito karn kasmina kaya kiora koth liliana lolth luke lukka minsc mordenkainen nahiri narset niko nissa nixilis obi_wan oko quintorius ral rey rowan saheeli samut sarkhan serra sidious sifa sivitri snoke sorin szat tamiyo tasha teferi teyo tezzeret tibalt tyvar ugin urza venser vivien vraska vronos will windgrace worzel wrenn xenagos yanggu yanling yoda zariel
+# Which part of a card a spell is.
+enum layout = SpellAbilityType: base base_alternate split split_aftermath split_fused split_left split_right transformed transformed_left transformed_right modal modal_left modal_right splice adventure_spell omen_spell prepare_spell vengeance_spell
+# Where a card can be.
+enum zone = Zone: hand graveyard library battlefield stack exiled all outside command
+# What an effect does to whom it is done, for a computer that has to choose.
+enum outcome = Outcome: damage=Damage destroy_permanent=DestroyPermanent boost_creature=BoostCreature unboost_creature=UnboostCreature add_ability=AddAbility lose_ability=LoseAbility gain_life=GainLife lose_life=LoseLife extra_turn=ExtraTurn become_creature=BecomeCreature put_creature_in_play=PutCreatureInPlay put_card_in_play=PutCardInPlay put_land_in_play=PutLandInPlay gain_control=GainControl draw_card=DrawCard discard=Discard sacrifice=Sacrifice play_for_free=PlayForFree return_to_hand=ReturnToHand exile=Exile protect=Protect put_mana_in_pool=PutManaInPool regenerate=Regenerate prevent_damage=PreventDamage prevent_cast=PreventCast redirect_damage=RedirectDamage tap=Tap transform=Transform untap=Untap win=Win copy=Copy benefit=Benefit detriment=Detriment neutral=Neutral removal=Removal ai_dont_use_it=AIDontUseIt vote=Vote
+# How long an effect lasts.
+enum duration = Duration: one_use=OneUse end_of_game=EndOfGame while_on_battlefield=WhileOnBattlefield while_controlled=WhileControlled while_on_stack=WhileOnStack while_in_graveyard=WhileInGraveyard end_of_turn=EndOfTurn until_your_next_turn=UntilYourNextTurn until_your_next_end_step=UntilYourNextEndStep until_next_end_step=UntilNextEndStep until_end_combat_of_your_next_turn=UntilEndCombatOfYourNextTurn until_your_next_upkeep_step=UntilYourNextUpkeepStep until_end_of_your_next_turn=UntilEndOfYourNextTurn until_source_leaves_battlefield=UntilSourceLeavesBattlefield end_of_combat=EndOfCombat end_of_step=EndOfStep custom=Custom
+# What can happen in a game.
+enum event_type = GameEvent.EventType: beginning prevent_damage prevented_damage play_turn extra_turn begin_turn change_phase phase_changed change_step step_changed beginning_phase beginning_phase_pre beginning_phase_post beginning_phase_extra beginning_phase_pre_extra beginning_phase_post_extra untap_step_pre untap_step untap_step_post upkeep_step_pre upkeep_step upkeep_step_post draw_step_pre draw_step draw_step_post precombat_main_phase precombat_main_phase_pre precombat_main_phase_post precombat_main_step_pre precombat_main_step precombat_main_step_post combat_phase combat_phase_pre combat_phase_post begin_combat_step_pre begin_combat_step begin_combat_step_post declare_attackers_step_pre declare_attackers_step declare_attackers_step_post declare_blockers_step_pre declare_blockers_step declare_blockers_step_post combat_damage_step combat_damage_step_pre combat_damage_step_priority combat_damage_step_post end_combat_step_pre end_combat_step end_combat_step_post postcombat_main_phase postcombat_main_phase_pre postcombat_main_phase_post postcombat_main_step_pre postcombat_main_step postcombat_main_step_post end_phase end_phase_pre end_phase_post end_turn_step_pre end_turn_step end_turn_step_post cleanup_step_pre cleanup_step cleanup_step_post empty_mana_pool at_end_of_turn zone_change zone_change_batch draw_two_or_more_cards draw_card drew_card explore explored connive connived echo_paid madness_card_exiled madness_card_put_into_graveyard investigated kicked discard_card discarded_card discarded_cards cycle_card cycled_card cycle_draw clash clashed damage_player mill_cards milled_card milled_cards_batch_for_one_player milled_cards_batch_for_all damaged_player damaged_batch_for_players damaged_batch_for_one_player damaged_batch_by_source damaged_batch_for_all damaged_batch_could_have_fired damage_causes_life_loss player_life_change gain_life gained_life lose_life lost_life lost_life_batch_for_one_player lost_life_batch play_land land_played creature_championed crew_vehicle crewed_vehicle vehicle_crewed saddle_mount saddled_mount mount_saddled pay_teamwork_cost paid_teamwork_cost station_permanent cast_spell cast_spell_late spell_cast activate_ability activated_ability max_activations take_special_action taken_special_action take_special_mana_payment taken_special_mana_payment triggered_ability resolving_ability copy_stackobject copied_stackobject add_mana mana_added mana_paid loses lost wins draw_player target targeted targets_valid counter countered declaring_attackers declared_attackers declare_attacker attacker_declared defender_attacked declaring_blockers declared_blockers declare_blocker blocker_declared creature_blocked creature_blocks batch_block_noncombat unblocked_attacker search_library library_searched shuffle_library library_shuffled enchant_player enchanted_player can_take_mulligan scry scried scry_to_bottom surveil surveiled sought proliferate proliferated fatesealed flip_coin flip_coins coin_flipped replace_rolled_die roll_die die_rolled roll_dice dice_rolled planeswalk planeswalked paid_cumulative_upkeep didnt_pay_cumulative_upkeep pay_life life_paid cascade_land learn enters_the_battlefield_self enters_the_battlefield_control enters_the_battlefield_copy enters_the_battlefield tap tapped tapped_for_mana tapped_batch untap untapped untapped_batch flip flipped transforming transformed adapt becomes_monstrous becomes_exerted becomes_renowned gains_class_level creature_enlisted become_monarch becomes_monarch took_initiative becomes_day_night meditated phase_out phased_out phase_in phased_in turn_face_up turned_face_up turn_face_down turned_face_down manifested_dread option_used damage_permanent damaged_permanent damaged_batch_for_permanents damaged_batch_for_one_permanent remove_damage_eot destroy_permanent destroyed_permanent sacrifice_permanent sacrificed_permanent sacrificed_permanent_batch fighted_permanent batch_fight exploited_creature evolved_creature embalmed_creature eternalized_creature attach attached unattach unattached stay_attached can_add_counters add_counter counter_added add_counters counters_added remove_counter counter_removed remove_counters counters_removed lose_control lost_control gain_control gained_control create_token created_token created_tokens regenerate regenerated change_color color_changed number_of_triggers combat_damage_applied selected_attacker selected_blocker vote voted room_entered venture ventured dungeon_completed tempted_by_ring ring_bearer_chosen creature_mutated removed_from_combat card_foretold face_villainous_choice discovered exiled_while_crafting solve_case case_solved become_suspected evidence_collected mentored_creature become_plotted foraged gave_gift radiation_gain_life pay_sacrifice_cost earthbended airbended firebended waterbended door_unlocked room_fully_unlocked faced_dilemma custom_event
+# What counters there are.
+enum counter = CounterType: acorn aegis age aim arrow arrowhead awakening bait blaze blessing blight blood bloodline bloodstain book bore bounty brain bribery brick burden cage carrion cell charge chip chorus coin collection component contested conqueror corpse corruption credit croak crystal cube currency death deathtouch decayed defense delay depletion descent despair devotion discovery divinity doom double_strike dread dream duty echo egg elixir ember energy enlightened eon everything exalted experience eyeball fade fate feather feeding fellowship fetch filibuster film finality fire first_strike flame flood flying foreshadow funk fury fungus fuse gem ghostform globe glyph gold growth harmony haste hatchling healing hexproof hit hoofprint hone hope hour hourglass hunger ice impostor incarnation incubation indestructible infection influence ingenuity ingredient intel intervention invasion invitation isolation javelin judgment knowledge ki kick landmark level lifelink loot lore luck loyalty manifestation mannequin matrix memory menace m0_m1=M0M1 m0_m2=M0M2 m1_m1=M1M1 m1_m0=M1M0 m2_m1=M2M1 m2_m2=M2M2 mine mining mire music muster necrodermis nest net night oil omen ore p0_p1=P0P1 p1_p0=P1P0 p1_p1=P1P1 p1_p2=P1P2 p2_p2=P2P2 page pain palliation paralyzation petal petrification phylactery phyresis pin plan plague plot polyp point poison possession pressure promotion prey pupa rad rally reach rejection repair reprieve rev revival ribbon ritual rope rust quest silver saurian scream shadow shell shield shred skewer sin sleep slime slumber soot soul spite spore stash storage story strife study stun supply suspect takeover task theft ticket tide time tower training trample trap treasure unity unlock valor velocity verse vigilance vitality void vortex vow voyage wage winch wind wish
+# What an ability tells its effects about what set it off.
+enum pointer = SetTargetPointer: none player spell card permanent permanent_target attached_to_controller
+# How a permanent is attached.
+enum attachment = AttachmentType: equipment aura
+# How two numbers are compared.
+enum compare = ComparisonType: fewer_than or_less equal_to more_than or_greater
+# The steps of a turn.
+enum step = PhaseStep: untap upkeep draw precombat_main begin_combat declare_attackers declare_blockers first_combat_damage combat_damage end_combat postcombat_main end_turn cleanup
+# The chapters of a Saga.
+enum chapter = SagaChapter: chapter_i chapter_ii chapter_iii chapter_iv chapter_v chapter_vi
+# Whose turn or permanent is meant.
+enum whose = TargetController: active inactive any you not_you opponent team owner controller_attached_to next each_player enchanted source_targets monarch source_controller
+# What a player may do as though something were so.
+enum though = AsThoughEffectType: attack attack_as_haste activate_haste block_tapped block_shadow block_dragon block_landwalk block_plainswalk block_islandwalk block_swampwalk block_mountainwalk block_forestwalk damage_not_blocked play_from_not_own_hand_zone cast_from_not_own_hand_zone cast_adventure_from_not_own_hand_zone cast_as_instant activate_as_instant shroud hexproof pay_0_echo look_at_face_down spend_other_mana spend_only_mana allow_foretell_anytime allow_exhaust_per_turn
+
+= Types
+
+# Yes or no.
+type boolean = boolean
+# A whole number.
+type int = int
+# A whole number that may be missing.
+type integer = Integer
+# A text.
+type text = String
+# What tells one card, permanent or player from the others.
+type id = UUID
+# Several things, each only once.
+type set = Set
+type player = Player
+type card = Card
+type cards = Cards
+type permanent = Permanent
+type object = MageObject
+type effect = Effect
+type cost = Cost
+type mana = Mana
+type spell_ability = SpellAbility
+type card_target = TargetCard
+type as_though = AsThoughEffect
+type reference = MageObjectReference
+type first_draws = CardsDrawnDuringDrawStepWatcher
+type token_event = CreateTokenEvent
+type counters_event = AddCountersEvent
+type counters_entry = AddCountersEvent.CounterEntry
+type search_event = LibrarySearchedEvent
+
+= What a card is
+
+# A card with its types and what it costs.
+make card(types: [card_type], cost: mana = "", layout: layout = base) = new CardImpl(ownerId, setInfo, new CardType[]{$$types}, $cost, $layout)
+# A card of two halves, each with a cost.
+make split_card(types: [card_type], left: mana, right: mana, layout: layout = split) = new SplitCard(ownerId, setInfo, new CardType[]{$$types}, $left, $right, $layout)
+# A card with an adventure, which has types, a cost and a name of its own.
+make adventure_card(types: [card_type], cost: mana, adventure, adventure_types: [card_type], adventure_cost: mana) = new AdventureCard(ownerId, setInfo, new CardType[]{$$types}, new CardType[]{$$adventure_types}, $cost, $adventure, $adventure_cost)
+# A card that turns into its other face.
+make transforming_card(types: [card_type], subtypes: [subtype], cost: mana, back, back_types: [card_type], back_subtypes: [subtype], back_color) = new TransformingDoubleFacedCard(ownerId, setInfo, new CardType[]{$$types}, new SubType[]{$$subtypes}, $cost, $back, new CardType[]{$$back_types}, new SubType[]{$$back_subtypes}, $back_color)
+# The same with supertypes.
+make legendary_transforming_card(supertypes: [supertype], types: [card_type], subtypes: [subtype], cost: mana, back, back_supertypes: [supertype], back_types: [card_type], back_subtypes: [subtype], back_color) = new TransformingDoubleFacedCard(ownerId, setInfo, new SuperType[]{$$supertypes}, new CardType[]{$$types}, new SubType[]{$$subtypes}, $cost, $back, new SuperType[]{$$back_supertypes}, new CardType[]{$$back_types}, new SubType[]{$$back_subtypes}, $back_color)
+
+# It has this supertype.
+mod 1 supertype(is: supertype) = $.supertype.add($is)
+# It has this subtype.
+mod 1 subtype(is: subtype) = $.subtype.add($is)
+# Its power.
+mod 2 power(n) = $.power = new MageInt($n)
+# Its toughness.
+mod 2 toughness(n) = $.toughness = new MageInt($n)
+# Its power and toughness, of a face.
+mod 2 size(power, toughness) = $.setPT($power, $toughness)
+# The loyalty it enters with.
+mod 2 loyalty(n) = $.setStartingLoyalty($n)
+# What it does as a spell.
+sub 4 spell = $.getSpellAbility()
+# Its left half, or its front face.
+sub 5 left = $.getLeftHalfCard()
+# Its right half, or its back face.
+sub 5 right = $.getRightHalfCard()
+# Its adventure.
+sub 5 adventure = $.getSpellCard()
+# It has this ability.
+mod 5 ability(is) = $.addAbility($is)
+# It has this ability, which needs something to be watched.
+mod 5 watching_ability(is, watcher) = $.addAbility($is, $watcher)
+# The adventure is complete.
+mod 9 adventure_done = $.finalizeAdventure()
+
+= What an ability consists of
+
+# What has to be paid besides.
+mod 4 cost(is) = $.addCost($is)
+# How many of its modes are chosen.
+sub 4 modes = $.getModes()
+# At least this many.
+mod 5 at_least(n) = $.setMinModes($n)
+# At most this many.
+mod 5 at_most(n) = $.setMaxModes($n)
+# What it does.
+mod 5 effect(is) = $.addEffect($is)
+# What it targets.
+mod 6 target(is) = $.addTarget($is)
+# Something else that can be chosen instead.
+mod 7 mode(is) = $.addMode($is)
+# What a Saga does in a chapter.
+mod 5 chapter(n: chapter, does) = $.addChapterEffect(this, $n, $does)
+# A line that tells players how things stand.
+mod 8 hint(is) = $.addHint($is)
+# How its text begins.
+mod 3 when(text) = $.setTriggerPhrase($text)
+# Whether its text says "it" for the card's name.
+mod 3 says_it(is) = $.withRuleTextReplacement($is)
+# Its text.
+mod 3 says(text) = $.setText($text)
+# Its text, for an effect of the card's own.
+mod 3 reads(text) = $.staticText = $text
+# What its text goes on with.
+mod 3 joined_by(text) = $.concatBy($text)
+# What its text calls the target.
+mod 3 target_called(name) = $.withTargetDescription($name)
+# Mana that can only be spent if this is so.
+mod 5 only_if(is) = $.addCondition($is)
+# What an effect is good for, for a computer that has to choose.
+mod 3 good_for(outcome: outcome) = $.setOutcome($outcome)
+# What goes into it: what a filter asks for, a cost, an effect.
+mod 5 has(is) = $.add($is)
+# It does not target.
+mod 3 no_target(is = yes) = $.withNotTarget($is)
+# What it is done to.
+mod 5 points_to(target) = $.setTargetPointer($target)
+
+= What a card's own parts are built on
+
+# Something that is done once.
+make once(outcome: outcome) = new OneShotEffect($outcome)
+# Something that happens instead of something else.
+make instead(duration: duration, outcome: outcome, self_only = no) = new ReplacementEffectImpl($duration, $outcome, $self_only)
+# Something a player may do as though something were so.
+make as_though(what: though, duration: duration, outcome: outcome) = new AsThoughEffectImpl($what, $duration, $outcome)
+# An ability that something sets off.
+make trigger(zone: zone, effect, optional = no) = new TriggeredAbilityImpl($zone, $effect, $optional)
+# Mana that is made.
+make makes_mana = new ManaEffect()
+# Mana that can only be spent on some things.
+make mana_for_some(mana) = new ConditionalMana($mana)
+# Something that is so or not.
+make condition = new Condition()
+# A number that is worked out when it is needed.
+make number = new DynamicValue()
+# Something that is true of a card or not.
+make test = new Predicate()
+
+# Does it, and says whether it did.
+on apply(game, source) = boolean apply(Game, Ability)
+# Whether it is true of this.
+on test(it, game) = boolean apply(Card, Game)
+# What mana it makes.
+on mana(game, source) = Mana produceMana(Game, Ability)
+# The number.
+on count(game, source, effect) = int calculate(Game, Ability, Effect)
+# Whether this kind of event can matter to it.
+on looks_at(event, game) = boolean checksEventType(GameEvent, Game)
+# Whether this kind of event can set it off.
+on watches(event, game) = boolean checkEventType(GameEvent, Game)
+# Whether this sets it off.
+on triggers(event, game) = boolean checkTrigger(GameEvent, Game)
+# Whether it takes the place of this.
+on applies(event, source, game) = boolean applies(GameEvent, Ability, Game)
+# What happens instead, and whether the event is over with it.
+on replace(event, source, game) = boolean replaceEvent(GameEvent, Ability, Game)
+# Whether the player may do it with this.
+on allows(id, source, player, game) = boolean applies(UUID, Ability, UUID, Game)
+# Its rules text.
+on rule() = String getRule()
+# What it is called in a text.
+on message() = String getMessage()
+# How it is written.
+on text() = String toString()
+
+= Abilities
+
+word flying = FlyingAbility.getInstance()
+word trample = TrampleAbility.getInstance()
+word haste = HasteAbility.getInstance()
+word vigilance = VigilanceAbility.getInstance()
+word flash = FlashAbility.getInstance()
+word indestructible = IndestructibleAbility.getInstance()
+# It may be cast from the library while its owner searches it.
+word cast_while_searching = WhileSearchingPlayFromLibraryAbility.getInstance()
+word evoke(cost: mana) = new EvokeAbility($cost)
+word equip(outcome: outcome, cost, target, hint = no) = new EquipAbility($outcome, $cost, $target, $hint)
+# What the Aura can enchant.
+word enchant(target) = new EnchantAbility($target)
+# When it enters, this happens.
+word when_enters(does, optional = no) = new EntersBattlefieldTriggeredAbility($does, $optional)
+# It enters like this.
+word enters(does, optional = no, if = nothing, says = nothing, text = nothing) = new EntersBattlefieldAbility($does, $optional, $if, $says, $text)
+# While it is in that zone, this is so.
+word static(does, zone: zone = battlefield) = new SimpleStaticAbility($zone, $does)
+# Pay the cost, and this happens.
+word activated(does, cost, zone: zone = battlefield) = new SimpleActivatedAbility($zone, $does, $cost)
+# The same, when a sorcery could be cast.
+word sorcery_activated(does, cost, zone: zone = battlefield) = new ActivateAsSorceryActivatedAbility($zone, $does, $cost)
+# The same, if something is so.
+word activated_if(does, cost, if, zone: zone = battlefield) = new ActivateIfConditionActivatedAbility($zone, $does, $cost, $if)
+# The same, for mana.
+word mana_ability(mana, cost, zone: zone = battlefield) = new SimpleManaAbility($zone, $mana, $cost)
+word mana_effect_ability(does, cost, zone: zone = battlefield, predictable = no) = new SimpleManaAbility($zone, $does, $cost, $predictable)
+# Tap for {G}.
+word tap_for_green = new GreenManaAbility()
+# Tap for {C}.
+word tap_for_colorless = new ColorlessManaAbility()
+# An ability of a planeswalker, and the loyalty it adds or takes.
+word loyalty_ability(does, loyalty) = new LoyaltyAbility($does, $loyalty)
+# A Saga's chapters.
+word saga = new SagaAbility(this)
+word at_upkeep(does, whose: whose = you, optional = no, zone: zone = battlefield) = new BeginningOfUpkeepTriggeredAbility($zone, $whose, $does, $optional)
+# At the beginning of the next end step.
+word at_next_end_step(does, whose: whose = any, if = nothing, optional = no) = new AtTheBeginOfNextEndStepDelayedTriggeredAbility($does, $whose, $if, $optional)
+word when_opponent_casts(does, what, optional = no, zone: zone = battlefield, points_to: pointer = none, not_from_hand = no) = new SpellCastOpponentTriggeredAbility($zone, $does, $what, $optional, $points_to, $not_from_hand)
+word when_targeted(does, by, points_to: pointer = none, optional = no) = new BecomesTargetSourceTriggeredAbility($does, $by, $points_to, $optional)
+word when_equipped_deals_combat_damage(does, optional = no) = new DealsCombatDamageEquippedTriggeredAbility($does, $optional)
+word when_deals_combat_damage_to_player(does, optional = no, points_to_player = no) = new DealsCombatDamageToAPlayerTriggeredAbility($does, $optional, $points_to_player)
+
+= Costs
+
+# Tap it.
+word tap = new TapSourceCost()
+# Sacrifice it.
+word sacrifice = new SacrificeSourceCost()
+# So much mana of any kind.
+word generic(n) = new GenericManaCost($n)
+# Mana as it is written.
+word pay(mana: mana) = new ManaCostsImpl($mana)
+word pay_life(n) = new PayLifeCost($n)
+# Take these counters off it.
+word remove_counters(counters) = new RemoveCountersSourceCost($counters)
+
+= Effects
+
+word draw(n: value, says_you = no) = new DrawCardSourceControllerEffect($n, $says_you)
+word damage(n: value) = new DamageTargetEffect($n)
+# Damage that is divided among the targets.
+word divided_damage = new DamageMultiEffect()
+word unpreventable(duration: duration) = new DamageCantBePreventedEffect($duration)
+word counter_spell = new CounterTargetEffect()
+word gain_life(n: value) = new GainLifeEffect($n)
+word boost(power: value, toughness: value, duration: duration = end_of_turn) = new BoostTargetEffect($power, $toughness, $duration)
+word boost_yours(power: value, toughness: value, duration: duration, who, not_itself = no) = new BoostControlledEffect($power, $toughness, $duration, $who, $not_itself)
+word boost_equipped(power: value, toughness: value, duration: duration = while_on_battlefield) = new BoostEquippedEffect($power, $toughness, $duration)
+word destroy(no_regeneration = no) = new DestroyTargetEffect($no_regeneration)
+word destroy_all(what, no_regeneration = no) = new DestroyAllEffect($what, $no_regeneration)
+word exile_target(pile = nothing, pile_name = "", from: zone = nothing) = new ExileTargetEffect($pile, $pile_name, $from)
+word exile_and_gain_power_as_life = new ExileAndGainLifeEqualPowerTargetEffect()
+word return_to_hand = new ReturnToHandTargetEffect()
+word tap_target = new TapTargetEffect()
+word tap_all(what) = new TapAllEffect($what)
+# Attach it to the target.
+word attach(outcome: outcome) = new AttachEffect($outcome)
+word cannot_attack_or_block(by: attachment) = new CantAttackBlockAttachedEffect($by)
+word gain_flashback = new GainFlashbackTargetEffect()
+# It gains an ability.
+word gain_ability(ability, duration: duration, on_card = no) = new GainAbilitySourceEffect($ability, $duration, $on_card)
+# It enters as a copy of something.
+word become_copy(what = a_creature, changes = no_changes, of_target = no) = new CopyPermanentEffect($what, $changes, $of_target)
+word no_changes = new EmptyCopyApplier()
+# It transforms. Its text says "it", or the name of the card.
+word transform(it = no) = new TransformSourceEffect($it)
+word create(token, n: value = 1, tapped = no, attacking = no) = new CreateTokenEffect($token, $n, $tapped, $attacking)
+word put_counters(counters) = new AddCountersSourceEffect($counters)
+word mill(n: value) = new MillCardsTargetEffect($n)
+# Draw, and then put cards back on top.
+word brainstorm(draw, put_back) = new BrainstormEffect($draw, $put_back)
+word skip_draw_step = new SkipDrawStepEffect()
+word search_onto_battlefield(for, tapped = no, says_that_card = no, optional = no) = new SearchLibraryPutInPlayEffect($for, $tapped, $says_that_card, $optional)
+word control_next_turn = new ControlTargetPlayerNextTurnEffect()
+word control_searching_opponents = new YouControlYourOpponentsWhileSearchingReplacementEffect()
+word nonbasic_lands_are_mountains = new NonbasicLandsAreMountainsEffect()
+# One of the things that can be chosen.
+word choice(does) = new Mode($does)
+
+= Targets
+
+word any_target(least = 1, most = 1) = new TargetAnyTarget($least, $most)
+# Targets to divide something among.
+word any_targets_dividing(n) = new TargetAnyTargetAmount($n)
+word target_creature(least = 1, most = 1) = new TargetCreaturePermanent($least, $most)
+word target_your_creature(least = 1, most = 1) = new TargetControlledCreaturePermanent($least, $most)
+word target_permanent(least = 1, most = 1, what = any_permanent, no_target = no) = new TargetPermanent($least, $most, $what, $no_target)
+word target_spell(least = 1, most = 1, what = any_spell) = new TargetSpell($least, $most, $what)
+word target_player(least = 1, most = 1, no_target = no, who = players_called("player")) = new TargetPlayer($least, $most, $no_target, $who)
+word target_card(least = 1, most = 1, zone: zone, what) = new TargetCard($least, $most, $zone, $what)
+word card_in_library(least = 1, most = 1, what) = new TargetCardInLibrary($least, $most, $what)
+word card_in_your_graveyard(least = 1, most = 1, what, no_target = no) = new TargetCardInYourGraveyard($least, $most, $what, $no_target)
+# This and nothing else.
+word just(id) = new FixedTarget($id)
+# This and nothing else, as it is now.
+word just_now(what, game) = new FixedTarget($what, $game)
+
+= What something can be
+
+word any_permanent = StaticFilters.FILTER_PERMANENT
+word a_creature = StaticFilters.FILTER_PERMANENT_CREATURE
+word creatures = StaticFilters.FILTER_PERMANENT_CREATURES
+word nonblack_creature = StaticFilters.FILTER_PERMANENT_CREATURE_NON_BLACK
+word opponents_creatures = StaticFilters.FILTER_OPPONENTS_PERMANENT_CREATURES
+word artifact_or_enchantment = StaticFilters.FILTER_PERMANENT_ARTIFACT_OR_ENCHANTMENT
+word any_spell = StaticFilters.FILTER_SPELL
+word a_spell = StaticFilters.FILTER_SPELL_A
+word any_card = StaticFilters.FILTER_CARD
+word basic_land_card = StaticFilters.FILTER_CARD_BASIC_LAND
+word instant_or_sorcery_card = StaticFilters.FILTER_CARD_INSTANT_OR_SORCERY
+# What a filter lets through, and what a text calls that.
+word cards_called(name, subtype: subtype = nothing) = new FilterCard($subtype, $name)
+word artifact_cards_called(name) = new FilterArtifactCard($name)
+word players_called(name) = new FilterPlayer($name)
+word not_that(is) = Predicates.not($is)
+word of_type(type: card_type) = $type.getPredicate()
+
+= Values
+
+word counters(kind: counter, n) = $kind.createInstance($n)
+word one_counter(kind: counter) = $kind.createInstance()
+word colorless(n) = Mana.ColorlessMana($n)
+word no_mana = new Mana()
+word treasure = new TreasureToken()
+word karn_construct = new KarnConstructToken()
+word shown(name, n) = new ValueHint($name, $n)
+word has_counters(kind: counter, compare: compare, n) = new SourceHasCounterCondition($kind, $compare, $n)
+word watch_first_draws = new CardsDrawnDuringDrawStepWatcher()
+# So much mana, as a cost to be paid now.
+word mana_to_pay(n, as_x) = ManaUtil.createManaCost($n, $as_x)
+word no_cards = new CardsImpl()
+word just_card(card) = new CardsImpl($card)
+word reference(id, game) = new MageObjectReference($id, $game)
+word list(of) = Arrays.asList($$of)
+word joined(by, texts) = String.join($by, $texts)
+word times(n, by) = CardUtil.overflowMultiply($n, $by)
+word maybe(x) = Optional.ofNullable($x)
+word is_there = Objects::nonNull
+word into_set = Collectors.toSet()
+# Text with the names of cards in it made to show them.
+word linked(text) = CardUtil.addToolTipMarkTags($text)
+word name_of(game, source) = CardUtil.getSourceLogName($game, $source)
+word title_of(source, game, more) = CardUtil.createObjectRelatedWindowTitle($source, $game, $more)
+word exile_pile(game, source) = CardUtil.getCardExileZoneId($game, $source)
+word cast_free(player, source, game, cards, what) = CardUtil.castMultipleWithAttributeForFree($player, $source, $game, $cards, $what)
+word let_play(game, source, card, cast_only, duration: duration, any_color, player, if) = CardUtil.makeCardPlayable($game, $source, $card, $cast_only, $duration, $any_color, $player, $if)
+
+= What can be asked and done in a game
+
+dot player(id) = $.getPlayer($id)
+dot opponents(id) = $.getOpponents($id)
+dot opponent_of(player, id) = $.isOpponent($player, $id)
+dot is_active(id) = $.isActivePlayer($id)
+dot permanent(id) = $.getPermanent($id)
+dot permanent_or_last(id) = $.getPermanentOrLKIBattlefield($id)
+dot permanent_entering(id) = $.getPermanentEntering($id)
+dot card(id) = $.getCard($id)
+dot object(id) = $.getObject($id)
+dot state = $.getState()
+dot battlefield = $.getBattlefield()
+dot combat = $.getCombat()
+dot phase = $.getPhase()
+dot step = $.getStep()
+dot inform(text) = $.informPlayers($text)
+dot process = $.processAction()
+dot begin_effect(effect, source) = $.addEffect($effect, $source)
+dot add_delayed(ability, source) = $.addDelayedTriggeredAbility($ability, $source)
+dot players_in_range(id, game) = $.getPlayersInRange($id, $game)
+dot zone(id) = $.getZone($id)
+dot value(name) = $.getValue($name)
+dot set_value(name, to) = $.setValue($name, $to)
+dot watcher(kind) = $.getWatcher($kind)
+dot drawn(id) = $.getAmountCardsDrawn($id)
+dot all_active(what, id, game) = $.getAllActivePermanents($what, $id, $game)
+dot defender(id, game) = $.getDefendingPlayerId($id, $game)
+
+dot library = $.getLibrary()
+dot hand = $.getHand()
+dot draw_cards(n, source, game) = $.drawCards($n, $source, $game)
+dot discard(n, random, as_cost, source, game) = $.discard($n, $random, $as_cost, $source, $game)
+dot move(what, to: zone, source, game) = $.moveCards($what, $to, $source, $game)
+dot exile(card, source, game, named, pile, pile_name) = $.moveCardsToExile($card, $source, $game, $named, $pile, $pile_name)
+dot exile_openly(card, pile, pile_name, source, game, from: zone, named) = $.moveCardToExileWithInfo($card, $pile, $pile_name, $source, $game, $from, $named)
+dot put_in_library(card, source, game, from: zone, on_top, named) = $.moveCardToLibraryWithInfo($card, $source, $game, $from, $on_top, $named)
+dot shuffle(source, game) = $.shuffleLibrary($source, $game)
+dot look_at(title, cards, game) = $.lookAtCards($title, $cards, $game)
+dot reveal(source, cards, game) = $.revealCards($source, $cards, $game)
+dot may(outcome: outcome, question, source, game) = $.chooseUse($outcome, $question, $source, $game)
+dot choose(outcome: outcome, target, source, game) = $.choose($outcome, $target, $source, $game)
+dot add_counters(counters, player, source, game) = $.addCounters($counters, $player, $source, $game)
+
+dot id = $.getId()
+dot name = $.getName()
+dot name_and_id = $.getIdName()
+dot log_name = $.getLogName()
+dot is_land(game) = $.isLand($game)
+dot is_instant_or_sorcery(game) = $.isInstantOrSorcery($game)
+dot is_controlled_by(id) = $.isControlledBy($id)
+dot turn_face_down(is, game) = $.setFaceDown($is, $game)
+dot transform_now(source, game) = $.transform($source, $game)
+dot note(name, text, game) = $.addInfo($name, $text, $game)
+dot cost_symbols = $.getManaCostSymbols()
+dot moves(game) = $.getZoneChangeCounter($game)
+dot moves_then = $.getZoneChangeCounter()
+dot card_now(game) = $.getCard($game)
+
+dot top(game) = $.getFromTop($game)
+dot top_cards(game, n) = $.getTopCards($game, $n)
+dot cards(game) = $.getCards($game)
+dot card_in(id, game) = $.getCard($id, $game)
+dot has_cards = $.hasCards()
+dot keep_in(zone: zone, game) = $.retainZone($zone, $game)
+
+dot controller = $.getControllerId()
+dot source_id = $.getSourceId()
+dot source_object(game) = $.getSourceObject($game)
+dot source_permanent(game) = $.getSourcePermanentIfItStillExists($game)
+dot effects = $.getEffects()
+dot first_target = $.getFirstTarget()
+dot targets = $.getTargets()
+dot pointer = $.getTargetPointer()
+dot first(game, source) = $.getFirst($game, $source)
+dot all_targets(game, source) = $.getTargets($game, $source)
+dot outcome = $.outcome
+dot do(game, source) = $.apply($game, $source)
+dot cost_to_pay = $.getManaCostsToPay()
+dot mana_used = $.getUsedManaToPay()
+dot pay_now(ability, game, source, player, no_mana, cost) = $.pay($ability, $game, $source, $player, $no_mana, $cost)
+
+dot kind = $.getType()
+dot player_id = $.getPlayerId()
+dot target_id = $.getTargetId()
+dot searched = $.getSearchedTarget()
+dot multiply_tokens(by) = $.multiplyTokens($by)
+dot entries = $.getCounters()
+dot n = $.getCount()
+dot from_effect = $.isEffect()
+dot set_n(n, from_effect) = $.setAmountForCounters($n, $from_effect)
+
+dot same_as(other) = $.equals($other)
+dot as_text = $.toString()
+dot is_empty = $.isEmpty()
+dot how_many = $.size()
+dot includes(x) = $.contains($x)
+dot add(x) = $.add($x)
+dot remove(x) = $.remove($x)
+dot remove_if(test) = $.removeIf($test)
+dot at(i) = $.get($i)
+dot find(id, game) = $.get($id, $game)
+dot each(do) = $.forEach($do)
+dot if_there(do) = $.ifPresent($do)
+dot stream = $.stream()
+dot map(to) = $.map($to)
+dot map_to_numbers(to) = $.mapToInt($to)
+dot filter(test) = $.filter($test)
+dot collect(into) = $.collect($into)
+dot sum = $.sum()

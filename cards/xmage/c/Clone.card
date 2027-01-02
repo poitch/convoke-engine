@@ -1,0 +1,5 @@
+card([creature], {3}{U})
+  subtype(shapeshifter)
+  power(0)
+  toughness(0)
+  ability(enters(become_copy, yes))

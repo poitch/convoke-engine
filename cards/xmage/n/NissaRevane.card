@@ -1,0 +1,24 @@
+card([planeswalker], {2}{G}{G})
+  supertype(legendary)
+  subtype(nissa)
+  loyalty(2)
+  ability(loyalty_ability(search_onto_battlefield(card_in_library(what: shared1)), 1))
+  ability(loyalty_ability(part1(), 1))
+  ability(loyalty_ability(search_onto_battlefield(card_in_library(0, integer_max_value, shared2)), -7))
+
+part1 = once(gain_life)
+  reads("You gain 2 life for each Elf you control")
+  on apply
+    a: player = game.player(source.controller())
+    b: int = 2 * game.battlefield().count_4(shared3, source.controller(), source, game)
+    if a != nothing
+      a.gain_life(b, game, source)
+    give yes
+
+shared1 = cards_called("card named Nissa's Chosen")
+  has(name_predicate("Nissa's Chosen"))
+
+shared2 = cards_called("Elf creature cards")
+  has(subtype.elf.predicate())
+
+shared3 = filter_controlled_permanent_1(elf)

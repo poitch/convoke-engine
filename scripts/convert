@@ -1,0 +1,33 @@
+#!/bin/bash
+# Write our definitions of XMage's cards again, and add those of the classes that are named.
+#
+#   scripts/convert                     all that are in cards/xmage
+#   scripts/convert MyrBattlesphere     and this one
+#
+# It makes up the words that are missing, and compares each card with XMage's. If one is another card, all of
+# them stay as they were, and so they do if one that is named cannot be converted, or none at all. If some that
+# were there cannot be any more, or XMage has no such card any more, their definitions go, and the engine plays
+# XMage's Java. In the end it builds the engine with the new ones.
+#
+# The new ones are made from a copy of cards/ in a directory of its own, where no other script that copies a
+# tree to the build host touches them, and come here only once all of them are there.
+cd "$(dirname "$0")/.."
+set -o pipefail
+NEW="$(mktemp -d)" || exit 1
+trap 'rm -rf "${NEW:?}"' EXIT
+cp -R cards "$NEW/before" || exit 1
+BUILD='build() { cargo build --release --message-format short 2>&1 | grep -E "^(error|src.*error)" -A12 | head -60; [ ${PIPESTATUS[0]} = 0 ]; }; build'
+export COPYFILE_DISABLE=1 # or the tar of a Mac puts more files in
+tar -cf - -C "$NEW/before" . | scripts/build-host "MORE=$(printf %q "$*")"'
+O="$(mktemp -d)" && trap "rm -rf \"${O:?}\"" EXIT && tar -xf - -C "$O" || exit 1
+'"$BUILD"' >&2 || exit 1
+export COPYFILE_DISABLE=1
+"$ENGINE" convert $MORE --again --add --check --quiet --words "$O" --out "$O/xmage" >&2 || exit 1
+tar -cf - -C "$O" more-words.txt xmage' | tar -xf - -C "$NEW" || exit 1
+if ! diff -r cards "$NEW/before"; then
+    echo "cards/ is not what it was when this began, so nothing was written" >&2
+    exit 1
+fi
+# The words first: with some that nothing uses yet an engine can be built, and not without one.
+cp "$NEW/more-words.txt" cards/ && rsync -rc --delete --include '*/' --include '*.card' --exclude '*' "$NEW/xmage/" cards/xmage/ || exit 1
+scripts/build-host "$BUILD"

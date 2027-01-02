@@ -26,7 +26,8 @@ cargo run --release -- serve            # 127.0.0.1:17200
 
 The cards are XMage's, at the version in `xmage.version`. `scripts/setup` gets them from its repository
 into `xmage/` (about 35 MB to download, 230 MB on disk), and is to be run again when that version has
-changed. The engine reads them as they are and needs no Java. It looks for them where it is started,
+changed. The engine reads them as they are, unless it has [a definition of its own](cards/xmage/README.md)
+for a card, and needs no Java. It looks for them where it is started,
 so start it at the top of this tree, or set `XMAGE_SRC` to the directory they are in, `xmage/<version>`.
 
 There is no password, unless you set `ENGINE_KEY`. Convoke and a router (see below) send it if
@@ -195,6 +196,7 @@ goes to the engine that is least busy, and stays there.
 | `bench <deck>...` | time per answer, with everything its players are sent |
 | `test [name part]...` | XMage's own tests, and ours, for 55 seconds or `--secs n`; `--known failing.txt` for those that may fail |
 | `cards [name part]...` | build every card |
+| `convert [class]...` | our definitions of XMage's cards, made from its Java: see [cards/xmage/README.md](cards/xmage/README.md). `--out dir` keeps them, `--again` takes those that are there already too, `--check` builds each card both ways and compares, and nothing is kept if one differs, `--add` makes up the words that are missing, `--words dir` takes the words from there, and `--java` shows what a definition is turned back into |
 | `check [package]...` | a list of the Java this engine does not understand |
 | `natives [--against natives.txt]` | the Java it stands in for, and what changed there |
 
@@ -243,12 +245,17 @@ XMage lacks some cards, among them those with stickers and Attractions. `cards/`
 written the way XMage writes its own, and they are built into the engine.
 [cards/README.md](cards/README.md) says how, and what they do not do yet.
 
+The cards that XMage has are getting definitions of our own. A tool writes them, and writes them again
+when XMage changes a card.
+[cards/xmage](cards/xmage/README.md) has the first 37.
+
 ## Following XMage
 
 `scripts/follow` fetches XMage's newest release beside the one in use, lists the
-cards that are new or changed, runs `cards`, `natives`, `check` and `test` on it, and writes a
+cards that are new or changed, runs `cards`, `natives`, `check`, `convert` and `test` on it, and writes a
 report. It changes nothing: a person reads the report and then moves
-`xmage.version`, `natives.txt` and `failing.txt`, and records `tests/games` again.
+`xmage.version`, `natives.txt` and `failing.txt`, writes our definitions again with `scripts/convert`, and
+records `tests/games` again.
 
 `tools/missing_cards.py` lists the cards that XMage lacks by group, and in each the most played first. It
 compares a checkout with Scryfall's "oracle cards" file, and its first lines say how.

@@ -34,6 +34,10 @@ pub fn read(path: &Path) -> Result<Option<String>> {
 pub fn text(path: &Path) -> Option<String> {
     read(path).unwrap_or_else(|e| down(path, &e))
 }
+/// What is in a file of which the engine knows since it started. One that is gone may be back soon.
+pub fn there(path: &Path) -> String {
+    text(path).unwrap_or_else(|| down(path, &"it was there when the engine started, and is not any more"))
+}
 /// What is in a directory, in order.
 pub fn all(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut all = patiently(|| std::fs::read_dir(dir)?.map(|f| Ok(f?.path())).collect::<Result<Vec<_>>>())?;

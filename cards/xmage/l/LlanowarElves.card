@@ -1,0 +1,6 @@
+card([creature], {G})
+  subtype(elf)
+  subtype(druid)
+  power(1)
+  toughness(1)
+  ability(tap_for_green)

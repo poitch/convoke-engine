@@ -1,0 +1,30 @@
+card([enchantment], {B}{B}{B})
+  ability(static(skip_draw_step))
+  ability(part1(exile_target(from: graveyard) with [says("exile that card from your graveyard")]))
+  ability(activated(part2(), pay_life(1)))
+
+part1(a: effect) = trigger(battlefield, a)
+  when("Whenever you discard a card, ")
+  on watches
+    give event.kind() == event_type.discarded_card
+  on triggers
+    if this.is_controlled_by(event.player_id())
+      this.effects().at(0).set_target_pointer(just(event.target_id()))
+      give yes
+    give no
+
+part2 = once(benefit)
+  reads("Exile the top card of your library face down. Put that card into your hand at the beginning of your next end step")
+  on apply
+    a: player = game.player(source.controller())
+    if a != nothing
+      b: card = a.library().top(game)
+      if b != nothing and a.exile(b, source, game, no, exile_pile(game, source), title_of(source, game, nothing))
+        b.turn_face_down(yes, game)
+        c: effect = return_to_hand
+        c.set_text("put that face down card into your hand")
+        c.set_target_pointer(just_now(b, game))
+        game.add_delayed(at_next_end_step(c, you), source)
+        give yes
+      give yes
+    give no

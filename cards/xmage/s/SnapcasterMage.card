@@ -1,0 +1,8 @@
+card([creature], {1}{U})
+  subtype(human)
+  subtype(wizard)
+  power(2)
+  toughness(1)
+  ability(flash)
+  ability(when_enters(gain_flashback))
+    target(card_in_your_graveyard(what: instant_or_sorcery_card))

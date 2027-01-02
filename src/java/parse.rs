@@ -20,6 +20,16 @@ pub fn body(text: &Arc<Text>, (from, to): (u32, u32)) -> R<Vec<Stmt>> {
     p.placed(b)
 }
 
+/// One expression by itself.
+pub fn single(src: &str) -> R<Expr> {
+    let mut p = P { t: lex(src)?, i: 0, text: Arc::new(Text { src: src.into(), lines: vec![0] }), marks: vec![] };
+    let e = p.expr();
+    match p.at(0) {
+        T::Eof => p.placed(e),
+        _ => p.placed(e.and(Err("more than one expression".into()))),
+    }
+}
+
 struct P {
     t: Vec<Tok>,
     i: usize,
@@ -188,11 +198,13 @@ impl P {
             out |= match n {
                 s::static_ => m::STATIC,
                 s::abstract_ => m::ABSTRACT,
+                s::public => m::PUBLIC,
                 s::private => m::PRIVATE,
+                s::protected => m::PROTECTED,
                 s::final_ => m::FINAL,
                 s::transient => m::TRANSIENT,
                 s::default if !self.isn(1, ":") => m::DEFAULT,
-                s::public | s::protected | s::synchronized | s::volatile | s::native | s::strictfp => 0,
+                s::synchronized | s::volatile | s::native | s::strictfp => 0,
                 _ => return Ok(out),
             };
             if n == s::synchronized && self.isn(1, "(") {

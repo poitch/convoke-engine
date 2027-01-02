@@ -1,0 +1,95 @@
+card([artifact], {4})
+  ability(activated_if(part1(), pay({X}), shared1))
+    cost(tap)
+    effect(put_counters(one_counter(charge)))
+    effect(part2())
+  ability(mana_effect_ability(part3(), tap, predictable: yes))
+    cost(remove_counters(one_counter(charge)))
+
+part1 = once(benefit)
+  reads("you may exile a nonland card from your hand. You may cast that card for as long as it remains exiled")
+  on apply
+    a: player = game.player(source.controller())
+    b: permanent = game.permanent_or_last(source.source_id())
+    if a != nothing and b != nothing
+      if a.hand().is_empty()
+        give yes
+      c: card_target = target_card(zone: hand, what: shared2)
+      c.with_not_target(yes)
+      d: card = nothing
+      if a.choose(benefit, c, source, game)
+        d = a.hand().find(c.first_target(), game)
+      if d != nothing
+        a.exile_openly(d, source.source_id(), b.name_and_id(), source, game, hand, yes)
+        e: as_though = part4()
+        e.set_target_pointer(just_now(d.id(), game))
+        game.begin_effect(e, source)
+        game.state().set_value("IceCauldronCard" + source.source_id().as_text(), reference(d.id(), game))
+        give yes
+    give no
+
+part2 = once(benefit)
+  my1: text
+  reads("and note the type and amount of mana spent to pay this activation cost")
+  on apply
+    a: player = game.player(source.controller())
+    b: permanent = game.permanent(source.source_id())
+    if a != nothing and b != nothing
+      game.state().set_value("IceCauldronMana" + source.source_id().as_text(), source.cost_to_pay().mana_used())
+      my1 = source.cost_to_pay().mana_used().as_text()
+      b.note("MANA USED", linked("Mana used last: " + my1), game)
+      give yes
+    give no
+
+part3 = makes_mana
+  my1: mana copied
+  my2: reference
+  reads("Add {this}'s last noted type and amount of mana. Spend this mana only to cast the last card exiled with {this}")
+  on mana
+    a: mana = no_mana
+    if game == nothing
+      give a
+    b: permanent = game.permanent(source.source_id())
+    c: player = game.player(source.controller())
+    if b != nothing and c != nothing
+      my1 = (game.state().value("IceCauldronMana" + source.source_id().as_text()) as mana)
+      my2 = (game.state().value("IceCauldronCard" + source.source_id().as_text()) as reference)
+      if my1 != nothing
+        d: card = my2.card(game)
+        if d == nothing
+          d = game.card(my2.source_id())
+          if d != nothing and not (d.moves(game) == my2.moves_then() + 1 and game.state().zone(d.id()) == zone.stack)
+            d = nothing
+        if d != nothing
+          give part5(my1, d)
+    give a
+
+part4 = as_though(cast_from_not_own_hand_zone, custom, benefit)
+  reads("You may cast that card for as long as it remains exiled")
+  on apply
+    give yes
+  on allows
+    if this.pointer().all_targets(game, source).includes(id) and game.state().zone(id) == zone.exiled
+      a: player = game.player(source.controller())
+      b: card = game.card(id)
+      give a != nothing and b != nothing
+    give no
+
+part5(a: mana, b: card) = mana_for_some(a)
+  no_copy
+  reads("Spend this mana only to cast the last card exiled with {this}")
+  only_if(part6(b))
+
+part6(a: card) = condition
+  my1: card
+  my1 = a
+  on apply
+    if source is spell_ability
+      a: card = game.card(source.source_id())
+      give a != nothing and a.same_as(my1)
+    give no
+
+shared1 = has_counters(charge, equal_to, 0)
+
+shared2 = cards_called("nonland card")
+  has(not_that(of_type(land)))

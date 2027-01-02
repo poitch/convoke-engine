@@ -30,9 +30,28 @@ pub fn engine(id: &str) -> Option<&str> {
         Some(_) => return None,
         None => ("", id),
     };
-    let b = id.as_bytes();
-    let whole = b.len() == 36 && b.iter().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { *c == b'-' } else { c.is_ascii_hexdigit() });
-    whole.then_some(name)
+    uuid(id.as_bytes()).then_some(name)
+}
+fn uuid(b: &[u8]) -> bool {
+    b.len() == 36 && b.iter().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { *c == b'-' } else { c.is_ascii_hexdigit() })
+}
+/// Gives `put` a text in pieces: each UUID in it with `true`, and what is between them. Ids are other ones each
+/// time, and this is for whoever compares two texts without them.
+pub fn cut<'a>(text: &'a str, mut put: impl FnMut(&'a str, bool)) {
+    let b = text.as_bytes();
+    // The first dash of an id comes after eight digits.
+    let (mut from, mut at) = (0, 8);
+    while at + 28 <= b.len() {
+        if b[at] == b'-' && uuid(&b[at - 8..at + 28]) {
+            put(&text[from..at - 8], false);
+            put(&text[at - 8..at + 28], true);
+            from = at + 28;
+            at = from + 8;
+        } else {
+            at += 1;
+        }
+    }
+    put(&text[from..], false);
 }
 /// The engine of this name, in a sentence.
 pub fn called(name: &str) -> String {
@@ -56,6 +75,17 @@ mod tests {
         assert_eq!(engine(id), Some(""));
         for no in ["", "east", "east.", &id[1..], &format!(".{id}"), &format!("../x.{id}"), &format!("a b.{id}"), &format!("é{}", &id[2..]), &format!("east.{id}0")] {
             assert_eq!(engine(no), None, "{no}");
+        }
+        let cuts = |text: &str| {
+            let mut out = vec![];
+            cut(text, |part, id| out.push((part.to_string(), id)));
+            out
+        };
+        let other = "00030003-0000-4000-8000-00000000000F";
+        let put = |s: &str, id| (s.to_string(), id);
+        assert_eq!(cuts(&format!("é {id}{other}-{id}")), [put("é ", false), put(id, true), put("", false), put(other, true), put("-", false), put(id, true), put("", false)]);
+        for no in ["", "é", "a-b", &id[1..], &id.replace("-4", "4-"), &id.replace("3-", "é-")] {
+            assert_eq!(cuts(no), [put(no, false)]);
         }
         assert!(!is_name("") && !is_name(&"x".repeat(33)) && !is_name("a.b") && !is_name("a/b"));
     }

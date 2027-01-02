@@ -1,0 +1,4 @@
+card([instant], {U}{U})
+  spell
+    effect(counter_spell)
+    target(target_spell)

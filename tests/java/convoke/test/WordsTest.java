@@ -434,6 +434,22 @@ public class WordsTest extends RichTestBase {
         assertLife(playerA, 20 - 8 - 8);
     }
 
+    /** This filter is a constant that nothing is added to. The card is played from our definition of it. */
+    @Test
+    public void testFilterThatIsMadeWhole() {
+        ready();
+        addCard(Zone.HAND, playerA, "Artificial Evolution");
+        addCard(Zone.BATTLEFIELD, playerA, "Nissa Revane");
+        addCard(Zone.BATTLEFIELD, playerA, "Llanowar Elves", 1);
+        addCard(Zone.BATTLEFIELD, playerA, "Raging Goblin", 3);
+        change("Artificial Evolution", "Nissa Revane", "Elf", "Goblin");
+        resolve();
+        activateAbility(1, MAIN, playerA, "+1: You gain");
+        stopAt(1, PhaseStep.BEGIN_COMBAT);
+
+        assertLife(playerA, 20 + 2 * 3);
+    }
+
     @Test
     public void testTokenOfItsOwnCode() {
         ready();

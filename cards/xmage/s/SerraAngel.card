@@ -1,0 +1,6 @@
+card([creature], {3}{W}{W})
+  subtype(angel)
+  power(4)
+  toughness(4)
+  ability(flying)
+  ability(vigilance)

@@ -9,6 +9,8 @@ pub mod m {
     pub const PRIVATE: u16 = 8;
     pub const FINAL: u16 = 16;
     pub const TRANSIENT: u16 = 32;
+    pub const PUBLIC: u16 = 64;
+    pub const PROTECTED: u16 = 128;
 }
 
 /// A type name with its generic arguments dropped. `name` may be dotted.
@@ -25,7 +27,7 @@ pub enum Kind {
     Enum,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ClassDecl {
     pub name: Sym,
     pub kind: Kind,
@@ -43,21 +45,21 @@ pub struct ClassDecl {
     pub marks: Vec<Sym>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct EnumConst {
     pub name: Sym,
     pub args: Vec<Expr>,
     pub body: Option<Arc<ClassDecl>>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Field {
     pub name: Sym,
     pub mods: Mods,
     pub ty: Ty,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Init {
     Field { idx: usize, value: Expr },
     Block { is_static: bool, body: Vec<Stmt> },
@@ -71,6 +73,7 @@ pub struct Text {
 
 /// What a method does. It is kept as text and read each time it is wanted, which is once, to compile
 /// it: a game runs a small part of the classes it loads, and the text takes far less room.
+#[derive(Clone)]
 pub struct Body {
     pub text: Arc<Text>,
     pub at: (u32, u32),
@@ -86,7 +89,7 @@ impl std::fmt::Debug for Body {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Method {
     /// `<init>` for constructors.
     pub name: Sym,
@@ -102,7 +105,7 @@ pub struct Method {
     pub marks: Vec<(Sym, Option<Sym>)>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Stmt {
     Local(Ty, Vec<(Sym, Option<Expr>)>),
     Expr(Expr),
@@ -124,13 +127,13 @@ pub enum Stmt {
     Empty,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Expr {
     pub k: E,
     pub line: u32,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum E {
     Null,
     Bool(bool),
@@ -167,13 +170,13 @@ pub enum E {
     Super,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum LambdaBody {
     Expr(Expr),
     Block(Vec<Stmt>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct File {
     pub package: Sym,
     /// Simple name and full name.

@@ -1,0 +1,3 @@
+card([sorcery], {1}{G})
+  spell
+    effect(search_onto_battlefield(card_in_library(what: basic_land_card), yes, yes))

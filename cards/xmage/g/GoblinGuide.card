@@ -1,0 +1,36 @@
+card([creature], {R})
+  subtype(goblin)
+  subtype(scout)
+  power(2)
+  toughness(2)
+  ability(haste)
+  ability(part1(part2(), no))
+
+part1(a: effect, b: boolean) = trigger(battlefield, a, b)
+  my1: text
+  on watches
+    give event.kind() == event_type.attacker_declared
+  on triggers
+    if event.source_id().same_as(this.source_id())
+      a: id = game.combat().defender(this.source_id(), game)
+      if a != nothing
+        for b: effect in this.effects()
+          b.set_target_pointer(just_now(a, game))
+        give yes
+    give no
+  on rule
+    give "Whenever {this} attacks, defending player reveals the top card of their library. If it's a land card, that player puts it into their hand."
+
+part2 = once(draw_card)
+  on apply
+    a: player = game.player(this.pointer().first(game, source))
+    b: object = game.object(source)
+    if b != nothing and a != nothing
+      c: card = a.library().top(game)
+      if c != nothing
+        d: cards = just_card(c)
+        a.reveal(b.name(), d, game)
+        if c.is_land(game)
+          a.move(c, hand, source, game)
+      give yes
+    give no

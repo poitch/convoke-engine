@@ -7,6 +7,8 @@ use crate::disk;
 use crate::java::ast::*;
 use crate::java::parse::parse;
 use crate::java::sym::{intern, s, Sym};
+use crate::own::lib::Lib;
+use crate::own::Definitions;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -145,6 +147,9 @@ pub struct Program {
     called: Box<[AtomicU32]>,
     pending: Mutex<FxHashMap<Cls, Pending>>,
     files: FxHashMap<Sym, PathBuf>,
+    /// Cards that are played from our definitions, and what it takes to read those.
+    own: Definitions,
+    lib: OnceLock<Lib>,
     packages: FxHashSet<Sym>,
     read: Mutex<FxHashSet<PathBuf>>,
     /// The files of a package that classes with another name are in, by name. Only of those that were
@@ -197,6 +202,10 @@ impl Found {
 impl Program {
     /// Each root is a directory laid out by package, as in `src/main/java`.
     pub fn new(roots: &[PathBuf]) -> Arc<Program> {
+        Program::with(roots, crate::own::definitions())
+    }
+    /// The same with these definitions of cards, whose classes are then not read from XMage's.
+    pub fn with(roots: &[PathBuf], own: Definitions) -> Arc<Program> {
         let mut files = FxHashMap::default();
         let mut packages = FxHashSet::default();
         for r in roots {
@@ -206,7 +215,13 @@ impl Program {
             files.insert(intern(class), PathBuf::from(class));
             packages.insert(intern(class.rsplit_once('.').unwrap().0));
         }
+        for class in own.keys() {
+            files.insert(*class, PathBuf::from(class.str()));
+            packages.insert(intern(class.str().rsplit_once('.').unwrap().0));
+        }
         let mut p = Program {
+            own,
+            lib: OnceLock::new(),
             classes: (0..MAX_CLASSES).map(|_| OnceLock::new()).collect(),
             names: Default::default(),
             found: Found::default(),
@@ -226,6 +241,18 @@ impl Program {
         };
         jdk::register(&mut p);
         Arc::new(p)
+    }
+
+    /// Reads what every game needs, while there is nothing else to do.
+    pub fn warm(&self) {
+        self.data.facts();
+        if !self.own.is_empty() {
+            crate::own::words::table();
+            self.lib();
+        }
+    }
+    fn lib(&self) -> &Lib {
+        self.lib.get_or_init(|| Lib::new(self))
     }
 
     /// Runs `f` as the only thread linking or compiling. Calls may nest.
@@ -370,11 +397,12 @@ impl Program {
     }
     /// Which file of a package each such class is in: the first, if there are several.
     fn seconds(&self, package: Sym) -> FxHashMap<Box<str>, Sym> {
-        let mut near: Vec<_> = self.files.iter().filter(|(f, _)| f.str().rsplit_once('.').is_some_and(|(p, _)| p == package.str())).collect();
+        // A definition has no class that another file could speak of.
+        let mut near: Vec<_> = self.files.iter().filter(|(f, _)| !self.own.contains_key(f)).filter(|(f, _)| f.str().rsplit_once('.').is_some_and(|(p, _)| p == package.str())).collect();
         near.sort_by_key(|(_, p)| *p);
         let mut all = FxHashMap::default();
         for (f, path) in near {
-            for (name, _) in text(path).split("\nclass ").skip(1).filter_map(|t| t.split_once(' ')) {
+            for (name, _) in self.text(path).unwrap_or_default().split("\nclass ").skip(1).filter_map(|t| t.split_once(' ')) {
                 all.entry(name.into()).or_insert(*f);
             }
         }
@@ -398,32 +426,48 @@ impl Program {
         [self.read.lock().unwrap().len(), self.names.read().unwrap().1.len(), linked.len(), linked.iter().map(methods).sum(), linked.iter().map(run).sum()]
     }
 
+    /// The Java of a class: ours if we have it, and else what is in the file.
+    fn text(&self, path: &Path) -> Result<String, String> {
+        let name = path.to_str().unwrap_or_default();
+        if let Some(java) = super::ours::java(name) {
+            return Ok(java.into());
+        }
+        // What has a definition goes by its class. The path of a file need not be kept as a name.
+        if let Some(def) = Some(name).filter(|n| !n.contains('/')).and_then(|n| self.own.get(&intern(n))) {
+            return crate::own::java(self.lib(), name, def);
+        }
+        Ok(disk::there(path))
+    }
+
     fn read_file(&self, path: &Path) {
         if self.read.lock().unwrap().contains(path) {
             return;
         }
-        let src = text(path);
+        let src = self.text(path);
         self.read.lock().unwrap().insert(path.to_path_buf());
         let stem = path.file_stem().map_or(String::new(), |s| format!(".{}", s.to_string_lossy()));
         let class = super::ours::PATCHES.iter().map(|p| p.class).find(|c| c.ends_with(&stem) && path.ends_with(format!("{}.java", c.replace('.', "/"))));
         let src = match class {
-            Some(c) => {
+            Some(c) => src.map(|src| {
                 let (src, lost) = super::ours::patched(c, src);
                 lost.into_iter().for_each(|l| self.note(l));
                 src
-            }
+            }),
             None => src,
         };
-        let f = match parse(&src) {
+        let f = match src.and_then(|src| parse(&src).map_err(|e| e.to_string())) {
             Ok(f) => f,
             Err(e) => return self.note(format!("{}: {e}", path.display())),
         };
+        // What is ours has the name of its class for a path.
+        let name = path.file_name().unwrap().to_string_lossy();
+        let name = if name.ends_with(".java") { name.into_owned() } else { format!("{}.java", name.rsplit('.').next().unwrap()) };
         let ctx = Arc::new(FileCtx {
             package: f.package,
             imports: f.imports.into_iter().collect(),
             stars: f.stars,
             statics: f.statics,
-            path: path.file_name().unwrap().to_string_lossy().into_owned(),
+            path: name,
         });
         for c in f.classes {
             let full = intern(&format!("{}.{}", f.package, c.name));
@@ -813,12 +857,6 @@ pub fn zero(t: Ct) -> V {
         Ct::Char => V::Char('\0'),
         _ => V::Null,
     }
-}
-
-/// What is in a file that was there when the engine started.
-fn text(path: &Path) -> String {
-    let ours = path.to_str().and_then(super::ours::java).map(String::from);
-    ours.or_else(|| disk::text(path)).unwrap_or_else(|| disk::down(path, &"it was there when the engine started, and is not any more"))
 }
 
 fn index(root: &Path, d: &Path, files: &mut FxHashMap<Sym, PathBuf>, packages: &mut FxHashSet<Sym>) {

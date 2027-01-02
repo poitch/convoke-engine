@@ -1,0 +1,4 @@
+card([instant], {R})
+  spell
+    effect(damage(3))
+    target(any_target)

@@ -1,0 +1,40 @@
+card([planeswalker], {2}{U}{U})
+  supertype(legendary)
+  subtype(jace)
+  loyalty(3)
+  ability(loyalty_ability(part1(), 2))
+    target(target_player)
+  ability(loyalty_ability(brainstorm(3, 2), 0))
+  ability(loyalty_ability(return_to_hand, -1))
+    target(target_creature)
+  ability(loyalty_ability(part2(), -12))
+    target(target_player)
+
+part1 = once(detriment)
+  reads("Look at the top card of target player's library. You may put that card on the bottom of that player's library")
+  on apply
+    a: player = game.player(source.controller())
+    b: player = game.player(source.first_target())
+    if a != nothing and b != nothing
+      c: card = b.library().top(game)
+      if c != nothing
+        d: cards = just_card(c)
+        a.look_at("Jace, the Mind Sculptor", d, game)
+        if a.may(this.outcome(), "Put that card on the bottom of its owner's library?", source, game)
+          a.put_in_library(c, source, game, library, no, no)
+        else
+          game.inform(a.log_name() + " puts the card back on top of the library.")
+        give yes
+    give no
+
+part2 = once(draw_card)
+  reads("Exile all cards from target player's library, then that player shuffles their hand into their library")
+  on apply
+    a: player = game.player(source.controller())
+    b: player = game.player(source.first_target())
+    if a != nothing and b != nothing
+      a.move(b.library().top_cards(game, b.library().how_many()), exiled, source, game)
+      b.move(b.hand(), library, source, game)
+      b.shuffle(source, game)
+      give yes
+    give no

@@ -277,7 +277,7 @@ pub fn shared(vm: &mut Vm, _: &V, a: &[V]) -> R<V> {
         let k = p.class(classes[i]);
         let file = k.file.package.str();
         if file.starts_with("mage.cards.") && file.len() == "mage.cards.x".len() || file.starts_with("convoke.") {
-            let card = k.file.path.rsplit('/').next().and_then(|n| p.find_str(&format!("{file}.{}", n.strip_suffix(".java")?)));
+            let card = k.file.path.strip_suffix(".java").and_then(|n| p.find_str(&format!("{file}.{n}")));
             for c in k.outer.into_iter().chain(card) {
                 if !classes.contains(&c) {
                     classes.push(c);

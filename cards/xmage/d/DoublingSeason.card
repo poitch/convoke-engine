@@ -1,0 +1,36 @@
+card([enchantment], {4}{G})
+  ability(static(part1()))
+  ability(static(part2()))
+
+part1 = instead(while_on_battlefield, copy, yes)
+  reads("If an effect would create one or more tokens under your control, it creates twice that many of those tokens instead")
+  on looks_at
+    give event.kind() == event_type.create_token
+  on applies
+    give event.player_id().same_as(source.controller())
+  on replace
+    if event is token_event
+      (event as token_event).multiply_tokens(2)
+    give no
+
+part2 = instead(while_on_battlefield, boost_creature)
+  reads("If an effect would put one or more counters on a permanent you control, it puts twice that many of those counters on that permanent instead")
+  on looks_at
+    give event.kind() == event_type.add_counters
+  on applies
+    a: boolean = no
+    for b: counters_entry in (event as counters_event).entries()
+      if b.n() > 0 and b.from_effect()
+        a = yes
+        break
+    if not a
+      give no
+    c: permanent = game.permanent(event.target_id())
+    if c == nothing
+      c = game.permanent_entering(event.target_id())
+    give c != nothing and c.is_controlled_by(source.controller())
+  on replace
+    for a: counters_entry in (event as counters_event).entries()
+      if a.n() > 0 and a.from_effect()
+        a.set_n(times(a.n(), 2), yes)
+    give no

@@ -1,0 +1,39 @@
+legendary_transforming_card([legendary], [creature], [elder, dinosaur], {5}{R}{R}, "Etali, Primal Sickness", [legendary], [creature], [phyrexian, elder, dinosaur], "RG")
+  left
+    size(7, 7)
+    ability(trample)
+    ability(when_enters(part1()))
+    ability(sorcery_activated(transform, pay({9}{G/P})))
+  right
+    size(11, 11)
+    ability(trample)
+    ability(indestructible)
+    ability(when_deals_combat_damage_to_player(part2(), points_to_player: yes))
+
+part1 = once(benefit)
+  reads("each player exiles cards from the top of their library until they exile a nonland card. You may cast any number of spells from among the nonland cards exiled this way without paying their mana costs")
+  on apply
+    a: player = game.player(source.controller())
+    if a == nothing
+      give no
+    b: cards = no_cards
+    for c: id in game.state().players_in_range(source.controller(), game)
+      d: player = game.player(c)
+      if d == nothing
+        next
+      for e: card in d.library().cards(game)
+        d.move(e, exiled, source, game)
+        if not e.is_land(game)
+          b.add(e)
+          break
+    game.process()
+    b.keep_in(exiled, game)
+    cast_free(a, source, game, b, any_card)
+    give yes
+
+part2 = once(benefit)
+  reads("they get that many poison counters")
+  on apply
+    a: player = game.player(this.pointer().first(game, source))
+    b: int = (this.value("damage") as integer)
+    give a != nothing and a.add_counters(counters(poison, b), source.controller(), source, game)
